@@ -41,7 +41,7 @@ func (i *Infra) claimOptions(ctx context.Context, opts infra.CreateSandboxOption
 	if err := validateUserMetadata(opts.Metadata, opts.OpenKruise.Labels); err != nil {
 		return claim.Options{}, err
 	}
-	mounts, err := i.resolveRequestMounts(ctx, opts.Mounts)
+	mounts, err := i.resolveRequestMounts(ctx, opts.Mounts, opts.Metadata)
 	if err != nil {
 		return claim.Options{}, err
 	}
@@ -56,6 +56,7 @@ func (i *Infra) claimOptions(ctx context.Context, opts infra.CreateSandboxOption
 			AccessToken: opts.AccessToken,
 		}
 	}
+	// Only extension labels propagate to Pods. E2B metadata stays on the Sandbox.
 	native, err := claim.ValidateAndInitClaimOptions(claim.Options{
 		RuntimeTLSBundle:           i.RuntimeTLSBundle,
 		CSIMount:                   mounts.options,
@@ -63,6 +64,7 @@ func (i *Infra) claimOptions(ctx context.Context, opts infra.CreateSandboxOption
 		User:                       opts.User,
 		Template:                   opts.Source,
 		ControlPlaneSource:         opts.ControlPlaneSource,
+		UserMetadataKeys:           claim.BuildUserMetadataKeys(opts.OpenKruise.Labels, nil),
 		Admission:                  opts.Admission,
 		ReserveFailedSandboxFor:    opts.OpenKruise.ReserveFailedSandboxFor,
 		InplaceUpdate:              inplace,

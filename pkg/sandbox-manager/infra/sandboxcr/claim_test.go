@@ -507,12 +507,14 @@ func TestInfra_ClaimSandbox(t *testing.T) {
 			name:      "claim with metadata",
 			available: 2,
 			options: infra.CreateSandboxOptions{
-				User:     user,
-				Source:   existTemplate,
-				Metadata: map[string]string{"test-annotation": "test-value"},
+				User:       user,
+				Source:     existTemplate,
+				Metadata:   map[string]string{"test-annotation": "test-value"},
+				OpenKruise: infra.OpenKruiseCreateOptions{Labels: map[string]string{"team": "alpha"}},
 			},
 			postCheck: func(t *testing.T, sbx *Sandbox) {
 				assert.Equal(t, "test-value", sbx.GetAnnotations()["test-annotation"])
+				assert.JSONEq(t, `{"labels":["team"]}`, sbx.GetAnnotations()[v1alpha1.AnnotationUpdatedMetadataInClaim])
 			},
 		},
 		{
@@ -869,6 +871,8 @@ func TestInfra_ClaimSandbox(t *testing.T) {
 				}
 			} else {
 				require.NoError(t, err)
+				assert.NoError(t, metrics.LastError,
+					"a successful claim must not carry an error recorded by an earlier attempt")
 				require.NotNil(t, sbx)
 				require.Len(t, metrics.ClaimResults, 1)
 				result := metrics.ClaimResults[0]

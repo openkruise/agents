@@ -24,6 +24,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -31,15 +32,21 @@ import (
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/cache"
 	cacheutils "github.com/openkruise/agents/pkg/cache/utils"
+	"github.com/openkruise/agents/pkg/sandbox-manager/consts"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/utils/logs"
+	"github.com/openkruise/agents/pkg/volumesize"
 )
 
 // CreateVolume creates a new PersistentVolumeClaim for the user
 func (i *Infra) CreateVolume(ctx context.Context, opts infra.CreateVolumeOptions) (*infra.VolumeInfo, error) {
 	log := klog.FromContext(ctx)
 	log.V(logs.DebugLogLevel).Info("create volume options", "options", opts)
+
+	if err := i.resolveVolumeOptions(ctx, &opts); err != nil {
+		return nil, err
+	}
 
 	// Create PVC
 	pvc := &corev1.PersistentVolumeClaim{
@@ -51,13 +58,13 @@ func (i *Infra) CreateVolume(ctx context.Context, opts infra.CreateVolumeOptions
 			},
 		},
 		Spec: corev1.PersistentVolumeClaimSpec{
-			AccessModes: []corev1.PersistentVolumeAccessMode{corev1.PersistentVolumeAccessMode(opts.AccessMode)},
+			AccessModes: []corev1.PersistentVolumeAccessMode{corev1.PersistentVolumeAccessMode(opts.OpenKruise.AccessMode)},
 			Resources: corev1.VolumeResourceRequirements{
 				Requests: corev1.ResourceList{
-					corev1.ResourceStorage: opts.StorageSize,
+					corev1.ResourceStorage: *resource.NewQuantity(opts.ByteSize, resource.BinarySI),
 				},
 			},
-			StorageClassName: &opts.StorageClass,
+			StorageClassName: &opts.OpenKruise.StorageClass,
 		},
 	}
 
@@ -95,7 +102,7 @@ func (i *Infra) CreateVolume(ctx context.Context, opts infra.CreateVolumeOptions
 
 	// Wait for PVC to be bound using cache-backed wait task
 	task := i.Cache.NewPVCTask(ctx, pvc)
-	if err := task.Wait(opts.WaitBoundTimeout); err != nil {
+	if err := task.Wait(opts.OpenKruise.WaitBoundTimeout); err != nil {
 		log.Error(err, "Failed to wait for PVC", "name", opts.Name, "namespace", opts.Namespace)
 		var waitErr *cacheutils.WaitNotSatisfiedError
 		if errors.As(err, &waitErr) {
@@ -120,7 +127,7 @@ func (i *Infra) CreateVolume(ctx context.Context, opts infra.CreateVolumeOptions
 }
 
 // ListVolumes lists all volumes for a user in a namespace
-func (i *Infra) ListVolumes(ctx context.Context, opts infra.ListVolumesOptions) ([]*infra.VolumeInfo, error) {
+func (i *Infra) ListVolumes(ctx context.Context, opts infra.ListVolumesOptions) ([]infra.VolumeInfo, error) {
 	log := klog.FromContext(ctx)
 	log.V(logs.DebugLogLevel).Info("list volumes", "userId", opts.UserID, "namespace", opts.Namespace)
 
@@ -135,9 +142,9 @@ func (i *Infra) ListVolumes(ctx context.Context, opts infra.ListVolumesOptions) 
 		return nil, fmt.Errorf("failed to list PVCs: %w", err)
 	}
 
-	volumes := make([]*infra.VolumeInfo, 0, len(pvcList.Items))
+	volumes := make([]infra.VolumeInfo, 0, len(pvcList.Items))
 	for _, pvc := range pvcList.Items {
-		volumes = append(volumes, &infra.VolumeInfo{
+		volumes = append(volumes, infra.VolumeInfo{
 			Name:     pvc.Name,
 			VolumeID: pvc.Spec.VolumeName,
 		})
@@ -234,21 +241,76 @@ func (i *Infra) DeleteVolume(ctx context.Context, opts infra.DeleteVolumeOptions
 	return nil
 }
 
-// GetStorageClass reads a cluster StorageClass by name through the informer
-// cache. Kubernetes API errors are returned unwrapped for caller classification.
-func (i *Infra) GetStorageClass(ctx context.Context, name string) (*storagev1.StorageClass, error) {
-	class := &storagev1.StorageClass{}
-	if err := i.Cache.GetClient().Get(ctx, client.ObjectKey{Name: name}, class); err != nil {
-		return nil, err
+const (
+	annotationDefaultStorageClass     = agentsv1alpha1.E2BPrefix + "default-storage-class"
+	annotationVolumeDefaultSize       = agentsv1alpha1.E2BPrefix + "default-volume-size"
+	annotationVolumeDefaultAccessMode = agentsv1alpha1.E2BPrefix + "default-volume-access-mode"
+)
+
+func (i *Infra) resolveVolumeOptions(ctx context.Context, opts *infra.CreateVolumeOptions) error {
+	settings := &opts.OpenKruise
+	class, err := i.resolveStorageClass(ctx, settings.StorageClass)
+	if err != nil {
+		return err
 	}
-	return class, nil
+	settings.StorageClass = class.Name
+	if class.VolumeBindingMode != nil && *class.VolumeBindingMode == storagev1.VolumeBindingWaitForFirstConsumer {
+		return managererrors.NewError(managererrors.ErrorBadRequest, "invalid storage class: storage class %q uses WaitForFirstConsumer binding mode, which is not supported. Please use a StorageClass with Immediate binding mode", class.Name)
+	}
+	if raw := class.Annotations[annotationVolumeDefaultSize]; opts.ByteSize == 0 && raw != "" {
+		opts.ByteSize, err = volumesize.Parse(raw)
+		if err != nil {
+			return managererrors.WrapError(managererrors.ErrorBadRequest, err, "invalid %s annotation on storage class %q: %v", annotationVolumeDefaultSize, class.Name, err)
+		}
+	}
+	if settings.AccessMode == "" {
+		settings.AccessMode = class.Annotations[annotationVolumeDefaultAccessMode]
+	}
+	switch corev1.PersistentVolumeAccessMode(settings.AccessMode) {
+	case "":
+		return managererrors.NewError(managererrors.ErrorBadRequest, "access mode is required")
+	case corev1.ReadWriteOnce, corev1.ReadOnlyMany, corev1.ReadWriteMany, corev1.ReadWriteOncePod:
+	default:
+		return managererrors.NewError(managererrors.ErrorBadRequest, "unsupported access mode %q, must be one of: ReadWriteOnce, ReadOnlyMany, ReadWriteMany, ReadWriteOncePod", settings.AccessMode)
+	}
+	if opts.ByteSize <= 0 {
+		return managererrors.NewError(managererrors.ErrorBadRequest, "invalid storage size: must be a positive value")
+	}
+	if settings.WaitBoundTimeout <= 0 {
+		settings.WaitBoundTimeout = consts.DefaultWaitBoundPVCTimeout
+	}
+	return nil
 }
 
-// ListStorageClasses lists cluster StorageClasses through the informer cache.
-func (i *Infra) ListStorageClasses(ctx context.Context) (*storagev1.StorageClassList, error) {
-	list := &storagev1.StorageClassList{}
-	if err := i.Cache.GetClient().List(ctx, list); err != nil {
-		return nil, err
+// resolveStorageClass reads the named class or the most recently created
+// class marked as the volume default. The cluster PVC default is independent.
+func (i *Infra) resolveStorageClass(ctx context.Context, name string) (*storagev1.StorageClass, error) {
+	var class *storagev1.StorageClass
+	if name != "" {
+		class = &storagev1.StorageClass{}
+		if err := i.Cache.GetClient().Get(ctx, client.ObjectKey{Name: name}, class); err != nil {
+			if apierrors.IsNotFound(err) {
+				return nil, managererrors.NewError(managererrors.ErrorBadRequest, "invalid storage class: storage class %q not found", name)
+			}
+			return nil, fmt.Errorf("%w: get %q: %w", managererrors.ErrVolumeConfigLookup, name, err)
+		}
+	} else {
+		var classes storagev1.StorageClassList
+		if err := i.Cache.GetClient().List(ctx, &classes); err != nil {
+			return nil, fmt.Errorf("%w: list: %w", managererrors.ErrVolumeConfigLookup, err)
+		}
+		for idx := range classes.Items {
+			candidate := &classes.Items[idx]
+			if candidate.Annotations[annotationDefaultStorageClass] != "true" {
+				continue
+			}
+			if class == nil || candidate.CreationTimestamp.After(class.CreationTimestamp.Time) {
+				class = candidate
+			}
+		}
+		if class == nil {
+			return nil, managererrors.NewError(managererrors.ErrorBadRequest, "invalid storage class: storage class is required: no default StorageClass (%s=\"true\") found", annotationDefaultStorageClass)
+		}
 	}
-	return list, nil
+	return class, nil
 }

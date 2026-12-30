@@ -17,11 +17,82 @@ limitations under the License.
 package sandbox
 
 import (
-	corev1 "k8s.io/api/core/v1"
+	"cmp"
+	"context"
+	"time"
 
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/controller/sandbox/core"
+	"github.com/openkruise/agents/pkg/utils"
+	"github.com/openkruise/agents/pkg/utils/expectations"
 )
 
 func (r *SandboxReconciler) getControl(_ *corev1.Pod) core.SandboxControl {
 	return r.controls[core.CommonControlName]
+}
+
+// resolveSandboxPod returns the cache observation and any wait for ownership.
+// Only a Pod eligible for lifecycle operations is assigned to args.Pod.
+func (r *SandboxReconciler) resolveSandboxPod(ctx context.Context, args *core.EnsureFuncArgs) (*corev1.Pod, *ctrl.Result, error) {
+	box := args.Box
+	// A replacement can exist before its binding is durable. Only look for
+	// it when the recorded name fails to locate our Pod.
+	name := agentsv1alpha1.PodNameFor(box)
+	pod, err := r.lookupPod(ctx, box.Namespace, name)
+	if err != nil || utils.IsPodOwnedBySandbox(pod, box) {
+		args.Pod = pod
+		return pod, nil, err
+	}
+	expected, _ := core.ScaleExpectation.GetExpectations(utils.GetControllerKey(box))[expectations.Create].PopAny()
+	if fallback := cmp.Or(expected, box.Name); fallback != name {
+		other, err := r.lookupPod(ctx, box.Namespace, fallback)
+		if err != nil || utils.IsPodOwnedBySandbox(other, box) {
+			args.Pod = other
+			return other, nil, err
+		}
+		if other != nil && fallback == box.Name {
+			pod = other
+		}
+	}
+	if pod == nil {
+		return nil, nil, nil
+	}
+	phase := box.Status.Phase
+	starting := phase == "" || phase == agentsv1alpha1.SandboxPending
+	waking := phase == agentsv1alpha1.SandboxPaused && !box.Spec.Paused
+	creating := starting || waking || phase == agentsv1alpha1.SandboxResuming || phase == agentsv1alpha1.SandboxUpgrading
+	owner := metav1.GetControllerOfNoCopy(pod)
+	switch {
+	case owner == nil && box.Status.PodInfo.Name == "" && (!creating || !box.DeletionTimestamp.IsZero()):
+		// Legacy unbound Sandboxes can have an ownerless, same-name Pod.
+		args.Pod = pod
+	case !box.DeletionTimestamp.IsZero() || (box.Spec.Paused && !creating):
+		return pod, nil, nil // Leave another owner's Pod alone during cleanup.
+	case !creating:
+		return pod, &ctrl.Result{}, nil
+	case pod.Name == box.Name && utils.IsSandboxOwnerReference(owner) && owner.Name != box.Name && pod.DeletionTimestamp.IsZero():
+		// A transferred Pod keeps its name even after its owner changes.
+		args.GenerateName = cmp.Or(box.GenerateName, utils.GenerateSandboxName(box.Name))
+	case starting && pod.Name == box.Name:
+		// A previous generation's delete event requeues this Sandbox (#756).
+		if owner != nil && owner.Name == box.Name {
+			r.recorder.Eventf(box, corev1.EventTypeWarning, "PodOwnerMismatch", "waiting for Pod %s to be garbage collected", pod.Name)
+			return pod, &ctrl.Result{}, nil
+		}
+		return pod, &ctrl.Result{RequeueAfter: time.Second}, nil
+	}
+	return pod, nil, nil
+}
+
+func (r *SandboxReconciler) lookupPod(ctx context.Context, namespace, name string) (*corev1.Pod, error) {
+	pod := &corev1.Pod{}
+	if err := r.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, pod); err != nil {
+		return nil, client.IgnoreNotFound(err)
+	}
+	return pod, nil
 }

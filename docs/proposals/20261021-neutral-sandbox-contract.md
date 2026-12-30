@@ -37,6 +37,15 @@ existing retry rules for exact names and ambiguous creates still apply.
 
 ## Sandbox views and operations
 
+E2B authenticates the API key without looking up a Sandbox or volume.
+Manager supplies the authenticated user and namespace scope. Infra applies
+both filters to single and list queries. A single lookup checks the final
+owner after any refresh and returns `ErrSandboxNotFound` for a mismatch.
+On an informer miss, OpenKruise waits for propagation only when a regular
+delivery route matches the caller's scope and owner. A cached Sandbox needs
+no local route. Missing and foreign Sandboxes have identical 404 responses. Deleting either
+returns 204 without deleting a resource, withdrawing a route or releasing quota.
+
 Manager returns a `SandboxView` for each authorized Sandbox. Its `Info()`
 method returns a copy of one observation. `Credentials()` reads the runtime
 and traffic credentials from that observation without issuing tokens.
@@ -118,6 +127,12 @@ source validation, ordering, delete fences and general duplicate-ID protection.
 
 ## Traffic token refresh
 
+The initial Sandbox lookup for a token refresh now has the same two-second
+limit as an ordinary lookup. Previously it could wait for the caller's full
+deadline. This bounds the wait when a route is present but the informer
+never observes the Sandbox. An earlier caller deadline still applies.
+If the lookup times out, the API returns 500 and issuance never starts.
+
 The Manager authorizes each refresh and calls the bound Sandbox handle.
 OpenKruise repeats the scoped public ID lookup before and after calling
 the issuer. Each observation must match the authorized instance's namespace,
@@ -141,10 +156,22 @@ It verifies ownership and uses UID and resource version preconditions when
 updating or deleting policies. Manager captures the view after installation
 so the response and route reflect the same observation.
 
+## Storage
+
+The volume API remains opt-in. With either setting the API resolves mount
+names in the caller's scope for both create and clone. Explicit CSI settings
+win on a shared path and can use the resolved ID when the PV name is absent.
+Volume creation takes `ByteSize` in whole bytes. Zero requests the backend
+default. OpenKruise resolves the storage class and validates the effective
+settings inside `CreateVolume`. It owns storage authorization, binding and
+CSI requests. Deletion requires an explicit owner match and uses the observed
+claim UID and version. Volume reads and deletes return 404 for a missing
+volume or a different owner. Unowned volumes remain readable.
+
 ## System Kubernetes dependencies
 
-Sandbox-manager assembles API-key storage, team namespace validation and short
-ID Lease allocation in `SystemKubernetes`. The Sandbox backend owns access to
+Sandbox-manager assembles API-key storage and short ID Lease allocation in
+`SystemKubernetes`. The Sandbox backend owns access to
 its resources, such as Sandbox CRs and Pods for sandboxcr. With sandboxcr, the
 system dependencies and the backend share one controller-runtime manager,
 whose lifecycle is owned by the Sandbox cache. A custom backend can own its
@@ -154,14 +181,15 @@ resources. This cache can start without the Sandbox CRDs.
 
 API-key Secret bootstrap uses the system API reader before the cache starts.
 Once the key storage starts, reload confirmation uses the system cache.
-Team validation uses a cached Namespace read for either authentication
-storage mode. The Manager's primary election keeps its own Kubernetes client.
+Before issuing a key for a non-admin team, Manager checks that the team's
+namespace exists through the OpenKruise backend cache. A missing namespace
+or a failed lookup prevents issuance in both key storage modes.
+The Manager's primary election keeps its own Kubernetes client.
 Worker ID allocation retains its live Lease reads and writes.
 
 The separate cache has 30 seconds to register and initially sync the required
-informers before startup continues. With authentication enabled, it syncs
-Namespaces and, in Secret storage mode, Secrets in the system
-namespace. A startup failure is returned to the caller. An unexpected cache
+informers before startup continues. In Secret storage mode, it syncs Secrets
+in the system namespace. A startup failure is returned to the caller. An unexpected cache
 exit after the startup check terminates the process, as for the shared
 controller manager.
 

@@ -63,15 +63,14 @@ type Controller struct {
 	peerSecurity     peersecurity.Inputs
 
 	// fields
-	mux                 *http.ServeMux
-	server              *http.Server
-	metricsServer       *http.Server
-	teamNamespaceReader client.Reader
-	adapter             *adapters.E2BAdapter
-	manager             *sandboxmanager.SandboxManager
-	keys                keys.KeyStorage
-	configSource        func(context.Context, *configreload.Dispatcher) error
-	configCancel        context.CancelFunc
+	mux           *http.ServeMux
+	server        *http.Server
+	metricsServer *http.Server
+	adapter       *adapters.E2BAdapter
+	manager       *sandboxmanager.SandboxManager
+	keys          keys.KeyStorage
+	configSource  func(context.Context, *configreload.Dispatcher) error
+	configCancel  context.CancelFunc
 	// configDone closes when the configuration observer goroutine returns. It
 	// bounds the Init wait and lets shutdown confirm the observer exited.
 	configDone <-chan struct{}
@@ -254,11 +253,7 @@ func (sc *Controller) initKeyStorage(kube sandboxmanager.SystemKubernetes) error
 	if err != nil {
 		return err
 	}
-	if kube.Client == nil {
-		return errors.New("team namespace validation requires a system Kubernetes client")
-	}
 	sc.keys = storage
-	sc.teamNamespaceReader = kube.Client
 	return nil
 }
 
@@ -404,14 +399,10 @@ func (sc *Controller) startManager(ctx context.Context) error {
 }
 
 func (sc *Controller) systemCacheObjects() []client.Object {
-	if sc.keyCfg == nil {
+	if sc.keyCfg == nil || sc.keyCfg.Mode == keys.StorageModeMySQL {
 		return nil
 	}
-	objects := []client.Object{&corev1.Namespace{}}
-	if sc.keyCfg.Mode != keys.StorageModeMySQL {
-		objects = append(objects, &corev1.Secret{})
-	}
-	return objects
+	return []client.Object{&corev1.Secret{}}
 }
 
 func (sc *Controller) businessReady() bool {

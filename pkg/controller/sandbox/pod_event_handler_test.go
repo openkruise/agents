@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -1957,23 +1958,32 @@ func TestSandboxPodEventHandler_EnqueuesOwningSandbox(t *testing.T) {
 		assert.Equal(t, wantKey, item.NamespacedName)
 	})
 
-	t.Run("Update", func(t *testing.T) {
-		q := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[reconcile.Request]())
-		defer q.ShutDown()
+	for _, change := range []string{"phase", "owner only", "readiness"} {
+		t.Run("Update/"+change, func(t *testing.T) {
+			q := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[reconcile.Request]())
+			defer q.ShutDown()
 
-		oldPod := newDonorPod()
-		newPod := newDonorPod()
-		// A phase change is what makes the update "active"; the key under test is
-		// independent of that decision.
-		newPod.Status.Phase = corev1.PodRunning
+			oldPod := newDonorPod()
+			newPod := newDonorPod()
+			switch change {
+			case "owner only":
+				oldPod.OwnerReferences[0].Name = "donor"
+				oldPod.OwnerReferences[0].UID = "donor-uid"
+			case "phase":
+				newPod.Status.Phase = corev1.PodRunning
+			case "readiness":
+				oldPod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionFalse}}
+				newPod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+			}
 
-		handler.Update(context.Background(), event.TypedUpdateEvent[client.Object]{ObjectOld: oldPod, ObjectNew: newPod}, q)
+			handler.Update(context.Background(), event.TypedUpdateEvent[client.Object]{ObjectOld: oldPod, ObjectNew: newPod}, q)
 
-		assert.Equal(t, 1, q.Len())
-		item, _ := q.Get()
-		defer q.Done(item)
-		assert.Equal(t, wantKey, item.NamespacedName)
-	})
+			require.Equal(t, 1, q.Len())
+			item, _ := q.Get()
+			defer q.Done(item)
+			assert.Equal(t, wantKey, item.NamespacedName)
+		})
+	}
 
 	t.Run("Delete", func(t *testing.T) {
 		q := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[reconcile.Request]())

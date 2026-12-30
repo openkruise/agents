@@ -43,6 +43,7 @@ import (
 	"github.com/openkruise/agents/pkg/sandbox-manager/consts"
 	"github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
+	infraid "github.com/openkruise/agents/pkg/sandbox-manager/infra/id"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra/sandboxcr"
 	"github.com/openkruise/agents/pkg/sandbox-manager/quota"
 	quotaspec "github.com/openkruise/agents/pkg/sandbox-manager/quota/spec"
@@ -236,6 +237,10 @@ func (b *SandboxManagerBuilder) Build() (*SandboxManager, error) {
 	if b.instance.infra == nil {
 		return nil, errors.NewError(errors.ErrorInternal, "sandbox infrastructure is not configured")
 	}
+	b.instance.infraID = ""
+	if _, ok := b.instance.infra.(*sandboxcr.Infra); ok {
+		b.instance.infraID = infraid.OpenKruise
+	}
 	routeSource := b.instance.infra.GetSandboxRouteSource()
 	if routeSource == nil {
 		return nil, errors.NewError(errors.ErrorInternal, "sandbox route source is not configured")
@@ -301,6 +306,7 @@ type SandboxManager struct {
 	peerReader         client.Reader
 
 	infra             infra.Infrastructure
+	infraID           infraid.ID
 	proxy             *proxy.Server
 	transportsStarted bool
 

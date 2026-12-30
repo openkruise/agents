@@ -2,28 +2,25 @@ name: E2E-1.32
 
 on:
   push:
+    # Release branches keep post-merge coverage; schedules fire only from master.
     branches:
-      - master
       - release-*
     paths-ignore:
       - 'docs/**'
       - '**/*.md'
       - 'examples/**'
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
-    paths-ignore:
-      - 'docs/**'
-      - '**/*.md'
-      - 'examples/**'
+      - '.agents/**'
+  schedule:
+    # Nightly at 05:00 UTC, staggered after the other nightly suites.
+    - cron: '0 5 * * *'
   workflow_dispatch: {}
 
 # Declare default permissions as read only.
 permissions: read-all
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
-  # Cancel superseded PR runs; push/dispatch runs get a per-commit group so they always run.
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # Push/schedule/dispatch runs get a per-commit group so they always run.
+  group: ${{ github.workflow }}-${{ github.sha }}
 
 env:
   # Common versions
@@ -34,7 +31,6 @@ env:
 
 jobs:
   sandbox:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:

@@ -33,8 +33,8 @@ import (
 
 const systemCacheSyncTimeout = 30 * time.Second
 
-// SystemKubernetes supplies API-key storage, team namespace validation and
-// short ID allocation independently of the Sandbox backend.
+// SystemKubernetes supplies API-key storage and short ID allocation
+// independently of the Sandbox backend.
 type SystemKubernetes struct {
 	Client    client.Client
 	APIReader client.Reader
@@ -55,8 +55,7 @@ func systemKubernetesFromCluster(kube cluster.Cluster) SystemKubernetes {
 }
 
 func newSystemCluster(cfg *rest.Config, systemNamespace string) (cluster.Cluster, error) {
-	// Use the standard Kubernetes scheme. The system namespace holds the key
-	// Secret. The cache also handles cluster-scoped resources such as Namespace.
+	// The system namespace holds the API-key Secret.
 	return cluster.New(cfg, func(opts *cluster.Options) {
 		opts.Cache.DefaultNamespaces = map[string]ctrlcache.Config{systemNamespace: {}}
 		opts.MapperProvider = func(cfg *rest.Config, httpClient *http.Client) (meta.RESTMapper, error) {

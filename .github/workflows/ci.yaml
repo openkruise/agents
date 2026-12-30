@@ -5,7 +5,16 @@ on:
     branches:
       - master
       - release-*
-  pull_request: { }
+    paths-ignore:
+      - '.agents/**'
+      - 'AGENTS.md'
+  pull_request:
+    # Docs-only PRs skip CI by design; master enforces no required status checks
+    # (merges are gated by tide labels), so skipped runs do not block merging.
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
+      - '.agents/**'
   workflow_dispatch: { }
 
 # Declare default permissions as read only.

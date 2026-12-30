@@ -219,6 +219,7 @@ func TestCommonControl_BuildCheckpointClaimSandbox(t *testing.T) {
 		configurationDelta bool
 		podDelta           string
 		mounts             []agentsv1alpha1.CSIMountConfig
+		emptyGeneratedAuth bool
 		memory             bool
 		withRuntime        bool
 		disableProbes      bool
@@ -267,6 +268,7 @@ func TestCommonControl_BuildCheckpointClaimSandbox(t *testing.T) {
 		{name: "apply configuration differences only to the Sandbox CR", configurationDelta: true, podDelta: `{"spec":{"containers":[{"name":"injected","image":"runtime:v1"}]}}`},
 		{name: "Claim does not decode or apply Pod patches", configurationDelta: true, podDelta: `{"spec":{"containers":"invalid"}}`},
 		{name: "empty mount list does not inherit Checkpoint annotations", mounts: []agentsv1alpha1.CSIMountConfig{}},
+		{name: "empty generated authorization preserves explicit Claim authorization", mounts: requestedMounts, emptyGeneratedAuth: true},
 		{name: "use explicit dynamic mounts from the Claim", mounts: requestedMounts},
 		{name: "memory snapshot uses explicit dynamic mounts from the Claim", mounts: requestedMounts, memory: true},
 		{name: "template-armed external webhook copied to sandbox metadata", wantWebhookTrigger: true, mutate: func(_ *agentsv1alpha1.SandboxClaim, _ *agentsv1alpha1.Checkpoint, spec *agentsv1alpha1.SandboxSpec) {
@@ -363,6 +365,15 @@ func TestCommonControl_BuildCheckpointClaimSandbox(t *testing.T) {
 				tt.mutate(claim, cp, spec)
 			}
 			before := spec.DeepCopy()
+			if tt.emptyGeneratedAuth {
+				original := csiutils.BuildStorageAuthAnnotation
+				called := false
+				t.Cleanup(func() { csiutils.BuildStorageAuthAnnotation = original; assert.True(t, called) })
+				csiutils.BuildStorageAuthAnnotation = func(context.Context, client.Client, []agentsv1alpha1.CSIMountConfig) (string, string, error) {
+					called = true
+					return agentsv1alpha1.AnnotationStorageAuth, "", nil
+				}
+			}
 			box, err := control.buildCheckpointClaimSandbox(context.Background(), claim, cp, spec)
 			assert.Equal(t, before, spec, "creating replicas must not modify the shared restore configuration")
 			if tt.wantInvalid {
@@ -5121,6 +5132,7 @@ func TestBuildClaimOptions_CSIMount_Test(t *testing.T) {
 				},
 				Spec: agentsv1alpha1.SandboxClaimSpec{
 					TemplateName: "test-template",
+					Annotations:  map[string]string{"security.agents.kruise.io/storage-auth": `[{"credentialProviderName":"custom"}]`},
 					DynamicVolumesMount: []agentsv1alpha1.CSIMountConfig{
 						{
 							PvName:     "test-pv-nas",
@@ -5132,6 +5144,12 @@ func TestBuildClaimOptions_CSIMount_Test(t *testing.T) {
 				},
 			},
 			setup: func(t *testing.T) {
+				originalMerge := csiutils.MergeStorageAuthAnnotation
+				csiutils.MergeStorageAuthAnnotation = func(explicit, generated string) (string, error) {
+					require.JSONEq(t, `[{"credentialProviderName":"custom"}]`, explicit)
+					return generated[:len(generated)-1] + `,{"credentialProviderName":"custom"}]`, nil
+				}
+				t.Cleanup(func() { csiutils.MergeStorageAuthAnnotation = originalMerge })
 				// Register the BuildStorageAuthAnnotation hook to simulate enterprise deployment
 				csiutils.BuildStorageAuthAnnotation = func(_ context.Context, _ client.Client, mounts []agentsv1alpha1.CSIMountConfig) (string, string, error) {
 					type storageAuthItem struct {
@@ -5192,7 +5210,8 @@ func TestBuildClaimOptions_CSIMount_Test(t *testing.T) {
 				var items []map[string]interface{}
 				err := json.Unmarshal([]byte(storageAuthVal), &items)
 				require.NoError(t, err, "storage-auth should be valid JSON")
-				assert.Len(t, items, 1, "Expected 1 storage auth item")
+				require.Len(t, items, 2)
+				assert.Equal(t, "custom", items[1]["credentialProviderName"])
 				assert.Equal(t, "my-cred-provider", items[0]["credentialProviderName"], "credentialProviderName mismatch")
 				attrs, ok := items[0]["attributes"].(map[string]interface{})
 				require.True(t, ok, "attributes should be a map")

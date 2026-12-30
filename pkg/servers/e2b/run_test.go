@@ -24,6 +24,7 @@ import (
 	"os"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -170,8 +171,7 @@ func TestControllerStartupWaitsForInitialSandboxRoutes(t *testing.T) {
 				default:
 				}
 			}
-			_, present := manager.GetOwnerOfSandbox("team-a--sandbox-a")
-			assert.False(t, present)
+			assert.False(t, informer.handled.Load())
 			conn, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(refresh.DefaultPort)), 100*time.Millisecond)
 			if conn != nil {
 				require.NoError(t, conn.Close())
@@ -199,9 +199,7 @@ func TestControllerStartupWaitsForInitialSandboxRoutes(t *testing.T) {
 				case <-time.After(3 * time.Second):
 					t.Fatal("startup did not finish after initial route sync")
 				}
-				owner, present := manager.GetOwnerOfSandbox("team-a--sandbox-a")
-				require.True(t, present)
-				assert.Equal(t, "owner-a", owner)
+				require.True(t, informer.handled.Load())
 				assert.False(t, managerCache.SandboxInformerHealthy(), "watch settle still protects quota maintenance")
 				select {
 				case addr := <-apiAddr:
@@ -227,6 +225,7 @@ type startupRouteInformer struct {
 	toolscache.SharedIndexInformer
 	entered chan struct{}
 	release chan struct{}
+	handled atomic.Bool
 }
 
 func (i *startupRouteInformer) AddEventHandler(handler toolscache.ResourceEventHandler) (toolscache.ResourceEventHandlerRegistration, error) {
@@ -235,6 +234,7 @@ func (i *startupRouteInformer) AddEventHandler(handler toolscache.ResourceEventH
 			close(i.entered)
 			<-i.release
 			handler.OnAdd(obj, initial)
+			i.handled.Store(true)
 		},
 		UpdateFunc: handler.OnUpdate, DeleteFunc: handler.OnDelete,
 	})

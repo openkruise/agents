@@ -37,19 +37,20 @@ import (
 )
 
 func TestCreateVolume(t *testing.T) {
-	c, fakeClient, err := cachetest.NewTestCache(t)
+	c, fakeClient, err := cachetest.NewTestCache(t, &storagev1.StorageClass{
+		ObjectMeta: metav1.ObjectMeta{Name: "standard"},
+	})
 	require.NoError(t, err)
-
-	// Create a valid StorageClass
-	immediateBinding := storagev1.VolumeBindingImmediate
-	sc := &storagev1.StorageClass{
-		ObjectMeta:        metav1.ObjectMeta{Name: "standard"},
-		Provisioner:       "kubernetes.io/no-provisioner",
-		VolumeBindingMode: &immediateBinding,
-	}
-	require.NoError(t, fakeClient.Create(context.Background(), sc))
-
 	i := &Infra{Cache: c}
+	baseOpts := infra.CreateVolumeOptions{
+		Namespace: "sandbox-system",
+		UserID:    "user-1",
+		ByteSize:  1 << 30,
+		OpenKruise: infra.OpenKruiseCreateVolumeOptions{
+			StorageClass: "standard",
+			AccessMode:   "ReadWriteOnce",
+		},
+	}
 
 	t.Run("PVC already exists owned by different user", func(t *testing.T) {
 		// Pre-create a PVC owned by a different user
@@ -72,15 +73,8 @@ func TestCreateVolume(t *testing.T) {
 		}
 		require.NoError(t, fakeClient.Create(context.Background(), existingPVC))
 
-		opts := infra.CreateVolumeOptions{
-			Namespace:        "sandbox-system",
-			Name:             "existing-volume",
-			UserID:           "user-1",
-			StorageSize:      resource.MustParse("1Gi"),
-			StorageClass:     "standard",
-			AccessMode:       "ReadWriteOnce",
-			WaitBoundTimeout: 1 * time.Second,
-		}
+		opts := baseOpts
+		opts.Name = existingPVC.Name
 		_, err := i.CreateVolume(context.Background(), opts)
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "owned by another user")
@@ -111,14 +105,8 @@ func TestCreateVolume(t *testing.T) {
 		}
 		require.NoError(t, fakeClient.Create(context.Background(), boundPVC))
 
-		opts := infra.CreateVolumeOptions{
-			Namespace:    "sandbox-system",
-			Name:         "bound-volume",
-			UserID:       "user-1",
-			StorageSize:  resource.MustParse("1Gi"),
-			StorageClass: "standard",
-			AccessMode:   "ReadWriteOnce",
-		}
+		opts := baseOpts
+		opts.Name = boundPVC.Name
 		info, err := i.CreateVolume(context.Background(), opts)
 		require.NoError(t, err)
 		assert.Equal(t, "bound-volume", info.Name)
@@ -151,15 +139,9 @@ func TestCreateVolume(t *testing.T) {
 		}
 		require.NoError(t, fakeClient.Create(context.Background(), pendingPVC))
 
-		opts := infra.CreateVolumeOptions{
-			Namespace:        "sandbox-system",
-			Name:             "pending-volume",
-			UserID:           "user-1",
-			StorageSize:      resource.MustParse("1Gi"),
-			StorageClass:     "standard",
-			AccessMode:       "ReadWriteOnce",
-			WaitBoundTimeout: 100 * time.Millisecond,
-		}
+		opts := baseOpts
+		opts.Name = pendingPVC.Name
+		opts.OpenKruise.WaitBoundTimeout = 100 * time.Millisecond
 		_, err := i.CreateVolume(context.Background(), opts)
 		assert.Error(t, err)
 		// Verify error message contains PVC namespace/name and timeout info
@@ -564,6 +546,11 @@ func TestDeleteVolume(t *testing.T) {
 		replacingClient := interceptor.NewClient(fakeClient.(client.WithWatch), interceptor.Funcs{
 			Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
 				if obj.GetName() == "pvc-del-replaced" {
+					preconditions := (&client.DeleteOptions{}).ApplyOptions(opts).Preconditions
+					require.NotNil(t, preconditions)
+					assert.Equal(t, &pvc.UID, preconditions.UID)
+					assert.Equal(t, &pvc.ResourceVersion, preconditions.ResourceVersion)
+
 					replacement := pvc.DeepCopy()
 					replacement.UID = "uid-new"
 					replacement.ResourceVersion = ""
@@ -704,4 +691,223 @@ func TestListVolumes(t *testing.T) {
 		require.NoError(t, err)
 		assert.Len(t, volumes, 0)
 	})
+}
+
+func TestResolveVolumeOptions_DefaultWaitBoundSeconds(t *testing.T) {
+	provider, _, err := cachetest.NewTestCache(t, &storagev1.StorageClass{
+		ObjectMeta: metav1.ObjectMeta{Name: "standard"},
+	})
+	require.NoError(t, err)
+	instance := &Infra{Cache: provider}
+
+	for _, tt := range []struct {
+		name                 string
+		timeout, wantTimeout time.Duration
+	}{
+		{name: "zero timeout uses default", wantTimeout: time.Minute},
+		{name: "negative timeout uses default", timeout: -5 * time.Second, wantTimeout: time.Minute},
+		{name: "positive timeout is preserved", timeout: 30 * time.Second, wantTimeout: 30 * time.Second},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			request := infra.CreateVolumeOptions{
+				ByteSize: 1 << 30,
+				OpenKruise: infra.OpenKruiseCreateVolumeOptions{
+					StorageClass: "standard", AccessMode: "ReadWriteOnce", WaitBoundTimeout: tt.timeout,
+				},
+			}
+			require.NoError(t, instance.resolveVolumeOptions(t.Context(), &request))
+			assert.Equal(t, tt.wantTimeout, request.OpenKruise.WaitBoundTimeout)
+		})
+	}
+}
+
+func TestResolveVolumeOptions_DefaultStorageClass(t *testing.T) {
+	wffc := storagev1.VolumeBindingWaitForFirstConsumer
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	defaultClass := func(name string, created time.Time, mode *storagev1.VolumeBindingMode) *storagev1.StorageClass {
+		return &storagev1.StorageClass{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              name,
+				Annotations:       map[string]string{annotationDefaultStorageClass: "true"},
+				CreationTimestamp: metav1.NewTime(created),
+			},
+			VolumeBindingMode: mode,
+		}
+	}
+
+	tests := []struct {
+		name         string
+		classes      []client.Object
+		inputClass   string
+		wantResolved string
+		expectError  string
+	}{
+		{
+			name:         "empty class resolves the only default",
+			classes:      []client.Object{defaultClass("default-sc", base, nil)},
+			wantResolved: "default-sc",
+		},
+		{
+			name:        "empty class without default fails",
+			classes:     []client.Object{&storagev1.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: "plain-sc"}}},
+			expectError: "storage class is required",
+		},
+		{
+			name: "kubernetes default annotation alone is not a default",
+			classes: []client.Object{&storagev1.StorageClass{ObjectMeta: metav1.ObjectMeta{
+				Name:        "k8s-default",
+				Annotations: map[string]string{"storageclass.kubernetes.io/is-default-class": "true"},
+			}}},
+			expectError: "storage class is required",
+		},
+		{
+			name:        "empty class with WFFC default fails",
+			classes:     []client.Object{defaultClass("wffc-default", base, &wffc)},
+			expectError: "WaitForFirstConsumer",
+		},
+		{
+			// The newest class sorts between the older ones by name, so
+			// picking the first or last listed class cannot pass.
+			name: "multiple defaults pick the most recent",
+			classes: []client.Object{
+				defaultClass("a-older-default", base, nil),
+				defaultClass("m-newest-default", base.Add(2*time.Hour), nil),
+				defaultClass("z-older-default", base.Add(time.Hour), nil),
+			},
+			wantResolved: "m-newest-default",
+		},
+		{
+			name: "explicit class ignores the default",
+			classes: []client.Object{
+				defaultClass("wffc-default", base, &wffc),
+				&storagev1.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: "explicit-sc"}},
+			},
+			inputClass:   "explicit-sc",
+			wantResolved: "explicit-sc",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			provider, _, err := cachetest.NewTestCache(t, tt.classes...)
+			require.NoError(t, err)
+			instance := &Infra{Cache: provider}
+			request := infra.CreateVolumeOptions{
+				ByteSize: 1 << 30,
+				OpenKruise: infra.OpenKruiseCreateVolumeOptions{
+					StorageClass: tt.inputClass, AccessMode: "ReadWriteOnce",
+				},
+			}
+			err = instance.resolveVolumeOptions(t.Context(), &request)
+			if tt.expectError != "" {
+				require.ErrorContains(t, err, tt.expectError)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantResolved, request.OpenKruise.StorageClass)
+		})
+	}
+}
+
+func TestResolveVolumeOptions_StorageClassDefaults(t *testing.T) {
+	defaults := map[string]string{
+		annotationVolumeDefaultSize:       "2Gi",
+		annotationVolumeDefaultAccessMode: "ReadWriteMany",
+	}
+
+	tests := []struct {
+		name        string
+		annotations map[string]string
+		size        int64
+		accessMode  string
+		wantSize    int64
+		wantMode    string
+		expectError string
+	}{
+		{
+			name:        "omitted size and mode filled from annotations",
+			annotations: defaults,
+			wantSize:    2 << 30,
+			wantMode:    "ReadWriteMany",
+		},
+		{
+			name:        "explicit values override invalid defaults",
+			annotations: map[string]string{annotationVolumeDefaultSize: "bad", annotationVolumeDefaultAccessMode: "bad"},
+			size:        1 << 30,
+			accessMode:  "ReadWriteOnce",
+			wantSize:    1 << 30,
+			wantMode:    "ReadWriteOnce",
+		},
+		{
+			name:        "only the omitted field is defaulted",
+			annotations: defaults,
+			accessMode:  "ReadWriteOnce",
+			wantSize:    2 << 30,
+			wantMode:    "ReadWriteOnce",
+		},
+		{
+			name:        "fractional default rounds up",
+			annotations: map[string]string{annotationVolumeDefaultSize: "1.1"},
+			accessMode:  "ReadWriteOnce",
+			wantSize:    2,
+			wantMode:    "ReadWriteOnce",
+		},
+		{
+			name:        "overflowing default fails",
+			annotations: map[string]string{annotationVolumeDefaultSize: "9223372036854775808"},
+			accessMode:  "ReadWriteOnce",
+			expectError: "exceeds",
+		},
+		{
+			name:        "invalid size annotation fails",
+			annotations: map[string]string{annotationVolumeDefaultSize: "not-a-size"},
+			accessMode:  "ReadWriteOnce",
+			expectError: "default-volume-size",
+		},
+		{
+			name:        "zero size annotation fails",
+			annotations: map[string]string{annotationVolumeDefaultSize: "0"},
+			accessMode:  "ReadWriteOnce",
+			expectError: "positive value",
+		},
+		{
+			name:        "invalid access mode annotation fails",
+			annotations: map[string]string{annotationVolumeDefaultAccessMode: "ReadWriteAll"},
+			size:        1 << 30,
+			expectError: "unsupported access mode",
+		},
+		{
+			name:        "omitted mode without annotation fails",
+			size:        1 << 30,
+			expectError: "access mode is required",
+		},
+		{
+			name:        "omitted size without annotation fails",
+			accessMode:  "ReadWriteOnce",
+			expectError: "invalid storage size",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			class := &storagev1.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: "defaults-sc", Annotations: tt.annotations}}
+			provider, _, err := cachetest.NewTestCache(t, class)
+			require.NoError(t, err)
+			instance := &Infra{Cache: provider}
+			request := infra.CreateVolumeOptions{
+				ByteSize: tt.size,
+				OpenKruise: infra.OpenKruiseCreateVolumeOptions{
+					StorageClass: class.Name, AccessMode: tt.accessMode,
+				},
+			}
+			err = instance.resolveVolumeOptions(t.Context(), &request)
+			if tt.expectError != "" {
+				require.ErrorContains(t, err, tt.expectError)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantSize, request.ByteSize)
+			assert.Equal(t, tt.wantMode, request.OpenKruise.AccessMode)
+		})
+	}
 }

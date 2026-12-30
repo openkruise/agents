@@ -775,7 +775,7 @@ func collectCandidates(ctx context.Context, opts Options, objects []*v1alpha1.Sa
 			continue
 		}
 		if len(opts.Probes) > 0 {
-			if checkErr := checkCandidateProbeUpdates(ctx, obj, opts.ProbeUpdatesEnabled, cache.GetClient()); checkErr != nil {
+			if checkErr := checkCandidateProbeUpdates(ctx, obj.Status.NodeName, opts.ProbeUpdatesEnabled, cache.GetClient()); checkErr != nil {
 				if err := ctx.Err(); err != nil {
 					return candidateSelection{}, err
 				}
@@ -894,12 +894,7 @@ type probeUpdateSkipTally struct {
 	unread      int
 }
 
-func (t *probeUpdateSkipTally) add(err error) {
-	var skip *probeUpdateSkipError
-	if !errors.As(err, &skip) {
-		t.unread++
-		return
-	}
+func (t *probeUpdateSkipTally) add(skip *probeUpdateSkipError) {
 	switch skip.kind {
 	case probeUpdateSkipDisabled:
 		t.disabled++
@@ -935,18 +930,18 @@ func (t *probeUpdateSkipTally) Error() string {
 
 // checkCandidateProbeUpdates rejects pool candidates whose existing Pods cannot
 // receive claim probes. Node reads use the caller's informer-backed client.
-func checkCandidateProbeUpdates(ctx context.Context, sbx *v1alpha1.Sandbox, enabled bool, c client.Client) error {
+func checkCandidateProbeUpdates(ctx context.Context, nodeName string, enabled bool, c client.Client) *probeUpdateSkipError {
 	if !enabled {
 		return &probeUpdateSkipError{kind: probeUpdateSkipDisabled, msg: "probe updates are disabled"}
 	}
-	if sbx.Status.NodeName == "" {
+	if nodeName == "" {
 		return &probeUpdateSkipError{kind: probeUpdateSkipUnscheduled, msg: "sandbox has no scheduled node"}
 	}
 	node := &corev1.Node{}
-	if err := c.Get(ctx, client.ObjectKey{Name: sbx.Status.NodeName}, node); err != nil {
+	if err := c.Get(ctx, client.ObjectKey{Name: nodeName}, node); err != nil {
 		return &probeUpdateSkipError{
 			kind:  probeUpdateSkipUnread,
-			msg:   fmt.Sprintf("cannot determine probe update support for node %s: %v", sbx.Status.NodeName, err),
+			msg:   fmt.Sprintf("cannot determine probe update support for node %s: %v", nodeName, err),
 			cause: err,
 		}
 	}
@@ -1035,9 +1030,8 @@ func newSandboxFromSandboxSet(ctx context.Context, opts Options, cache infracach
 		}, refTemplate); err != nil {
 			return nil, "", NoAvailableError(opts.Template, "cannot resolve sandbox template: "+err.Error())
 		}
-		if refTemplate.Spec.Template == nil {
-			return nil, "", NoAvailableError(opts.Template,
-				fmt.Sprintf("sandbox template %s/%s has no pod template", sbs.Namespace, sbs.Spec.TemplateRef.Name))
+		if err := pool.ValidateResolvedTemplate(sbs, refTemplate); err != nil {
+			return nil, "", NoAvailableError(opts.Template, err.Error())
 		}
 	}
 	sbx := pool.NewSandboxFromSandboxSet(sbs, refTemplate)

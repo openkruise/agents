@@ -24,13 +24,10 @@ import (
 	"strings"
 
 	"github.com/prometheus/client_golang/prometheus/promhttp"
-	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/klog/v2"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
+	sandboxmanager "github.com/openkruise/agents/pkg/sandbox-manager"
 	"github.com/openkruise/agents/pkg/sandboxid"
 	"github.com/openkruise/agents/pkg/servers/e2b/adapters"
 	"github.com/openkruise/agents/pkg/servers/e2b/keys"
@@ -202,7 +199,7 @@ var AnonymousUser = &models.CreatedTeamAPIKey{
 	Team: models.AdminTeam(),
 }
 
-// CheckApiKey implements common ApiKey validation
+// CheckApiKey authenticates the caller. Resource handlers authorize their own operations.
 func (sc *Controller) CheckApiKey(ctx context.Context, r *http.Request) (context.Context, *web.ApiError) {
 	logger := klog.FromContext(ctx)
 	middleWareLog := logger.WithValues("middleware", "CheckApiKey")
@@ -223,50 +220,6 @@ func (sc *Controller) CheckApiKey(ctx context.Context, r *http.Request) (context
 			return ctx, &web.ApiError{
 				Code:    http.StatusUnauthorized,
 				Message: "Invalid API Key",
-			}
-		}
-	}
-	if sandboxID := r.PathValue("sandboxID"); sandboxID != "" {
-		middleWareLog = middleWareLog.WithValues("sandboxID", sandboxID)
-		owner, ok := sc.manager.GetOwnerOfSandbox(sandboxID)
-		if !ok {
-			middleWareLog.V(logs.DebugLogLevel).Info("failed to get owner of sandbox")
-			return ctx, &web.ApiError{
-				Code:    http.StatusNotFound,
-				Message: fmt.Sprintf("Sandbox route not found, maybe it is crashed or killed: %s", sandboxID),
-			}
-		}
-		// An ownership mismatch returns the same not-found response as a missing route so
-		// authenticated callers cannot probe which sandbox IDs exist. That makes this log
-		// the only signal separating a denial from a genuine miss.
-		if owner != user.ID.String() {
-			middleWareLog.Info("sandbox owner mismatch", "owner", owner, "user", user.ID.String())
-			return ctx, &web.ApiError{
-				Code:    http.StatusNotFound,
-				Message: fmt.Sprintf("Sandbox route not found, maybe it is crashed or killed: %s", sandboxID),
-			}
-		}
-	}
-	if volumeID := r.PathValue("volumeID"); volumeID != "" {
-		middleWareLog = middleWareLog.WithValues("volumeID", volumeID)
-		namespace := sc.getNamespaceOfUser(user)
-		if namespace == "" {
-			namespace = sc.mgrOpts.SystemNamespace
-		}
-		// GetVolume enforces the ownership rule: a missing volume yields an
-		// ErrorNotFound, and a foreign-owned volume yields a nil result with
-		// the denial logged by Infra. Both map to the same not-found response
-		// so authenticated callers cannot probe which volume IDs exist.
-		volume, err := sc.manager.GetVolume(ctx, namespace, volumeID, user.ID.String())
-		if err != nil || volume == nil {
-			if err != nil && managererrors.GetErrCode(err) != managererrors.ErrorNotFound {
-				middleWareLog.Error(err, "failed to get volume")
-			} else if err == nil {
-				middleWareLog.V(logs.DebugLogLevel).Info("volume not accessible")
-			}
-			return ctx, &web.ApiError{
-				Code:    http.StatusNotFound,
-				Message: fmt.Sprintf("Volume not found: %s", volumeID),
 			}
 		}
 	}
@@ -397,17 +350,18 @@ func (sc *Controller) validateTeamNamespace(ctx context.Context, teamName string
 			),
 		}
 	}
-	namespace := &corev1.Namespace{}
-	if err := sc.teamNamespaceReader.Get(ctx, client.ObjectKey{Name: teamName}, namespace); err != nil {
-		if apierrors.IsNotFound(err) || apierrors.IsInvalid(err) || apierrors.IsBadRequest(err) {
-			return &web.ApiError{
-				Code:    http.StatusBadRequest,
-				Message: fmt.Sprintf("Kubernetes namespace %q does not exist", teamName),
-			}
-		}
+	exists, err := sc.manager.NamespaceExists(ctx, sandboxmanager.InfraOpenKruise, teamName)
+	if err != nil {
+		klog.FromContext(ctx).Error(err, "Failed to validate team namespace", "team", teamName, "infra", sandboxmanager.InfraOpenKruise)
 		return &web.ApiError{
 			Code:    http.StatusInternalServerError,
 			Message: fmt.Sprintf("Failed to validate Kubernetes namespace %q: %v", teamName, err),
+		}
+	}
+	if !exists {
+		return &web.ApiError{
+			Code:    http.StatusBadRequest,
+			Message: fmt.Sprintf("Team %q does not exist", teamName),
 		}
 	}
 

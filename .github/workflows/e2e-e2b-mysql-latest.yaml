@@ -9,6 +9,7 @@ on:
       - 'docs/**'
       - '**/*.md'
       - 'examples/**'
+      - '.agents/**'
   schedule:
     # Nightly at 04:00 UTC, staggered after the E2B-latest suite (02:00).
     - cron: '0 4 * * *'
@@ -18,6 +19,7 @@ on:
       - 'docs/**'
       - '**/*.md'
       - 'examples/**'
+      - '.agents/**'
   workflow_dispatch: { }
 
 # Declare default permissions as read only.

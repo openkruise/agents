@@ -21,6 +21,7 @@ import (
 	"errors"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -34,6 +35,7 @@ import (
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/sandboxid"
+	"github.com/openkruise/agents/pkg/sandboxroute"
 	utilruntime "github.com/openkruise/agents/pkg/utils/runtime"
 )
 
@@ -119,6 +121,21 @@ func (*panickingTrafficTokenTestProvider) PropagateSecurityToken(context.Context
 	return nil
 }
 
+func TestTrafficTokenInitialLookupDeadline(t *testing.T) {
+	manager, _ := setupTestManager(t)
+	route := sandboxroute.Route{ID: "pending", Namespace: "team-a", Name: "pending", UID: "pending-uid", Owner: testUser, ResourceVersion: "1"}
+	manager.proxy.SetRoute(route)
+	// The caller has a route, but the informer never receives the object.
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		_, err := manager.RefreshTrafficAccessToken(ctx, RefreshTrafficAccessTokenOptions{User: testUser, SandboxID: route.ID})
+		require.Equal(t, managererrors.ErrorInternal, managererrors.GetErrCode(err))
+		assert.Equal(t, 2*time.Second, time.Since(start))
+	})
+}
+
 func TestSandboxManagerRefreshTrafficAccessToken(t *testing.T) {
 	providerErr := errors.New("issuer unavailable")
 	tests := []struct {
@@ -128,12 +145,15 @@ func TestSandboxManagerRefreshTrafficAccessToken(t *testing.T) {
 		providerError error
 		retryOnError  bool
 		stopped       bool
+		expired       bool
 		expectCode    managererrors.ErrorCode
 		expectCalls   int32
 	}{
 		{name: "running sandbox", expectCalls: 1},
+		{name: "cache hit after lookup deadline", expired: true, expectCode: managererrors.ErrorInternal},
+		{name: "foreign cache hit after lookup deadline", user: "other", expired: true, expectCode: managererrors.ErrorInternal},
 		{name: "paused sandbox", mutate: func(s *v1alpha1.Sandbox) { s.Status.Phase = v1alpha1.SandboxPaused }, expectCalls: 1},
-		{name: "owner mismatch", user: "other", expectCode: managererrors.ErrorNotAllowed},
+		{name: "owner mismatch", user: "other", expectCode: managererrors.ErrorNotFound},
 		{name: "JWT disabled", mutate: func(s *v1alpha1.Sandbox) { delete(s.Annotations, identity.AnnotationEnableJwtAuth) }, expectCode: managererrors.ErrorConflict},
 		{name: "provisioning", mutate: func(s *v1alpha1.Sandbox) { s.Status.Conditions = nil }, expectCode: managererrors.ErrorConflict},
 		{name: "unsupported state", mutate: func(s *v1alpha1.Sandbox) { s.Status.Phase = v1alpha1.SandboxFailed }, expectCode: managererrors.ErrorConflict},
@@ -179,7 +199,13 @@ func TestSandboxManagerRefreshTrafficAccessToken(t *testing.T) {
 					return nil
 				},
 			}
-			result, err := manager.RefreshTrafficAccessToken(t.Context(), opts)
+			ctx := t.Context()
+			if tt.expired {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, 0)
+				defer cancel()
+			}
+			result, err := manager.RefreshTrafficAccessToken(ctx, opts)
 			if tt.expectCode != "" {
 				require.Error(t, err)
 				assert.Equal(t, tt.expectCode, managererrors.GetErrCode(err))

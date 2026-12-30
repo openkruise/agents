@@ -23,7 +23,6 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/cache"
@@ -42,7 +41,19 @@ import (
 )
 
 func TestCreateVolume(t *testing.T) {
-	controller, _, teardown := Setup(t)
+	controller, fc, teardown := setupWithInfraCache(t, nil, false, func(p cache.Provider) cache.Provider {
+		// Simulate immediate binding without a running volume provisioner.
+		bindingClient := interceptor.NewClient(p.GetClient().(ctrlclient.WithWatch), interceptor.Funcs{
+			Create: func(ctx context.Context, c ctrlclient.WithWatch, obj ctrlclient.Object, opts ...ctrlclient.CreateOption) error {
+				if pvc, ok := obj.(*corev1.PersistentVolumeClaim); ok {
+					pvc.Spec.VolumeName = "pv-" + pvc.Name
+					pvc.Status.Phase = corev1.ClaimBound
+				}
+				return c.Create(ctx, obj, opts...)
+			},
+		})
+		return &listFailingCacheProvider{Provider: p, client: bindingClient}
+	})
 	defer teardown()
 
 	user := &models.CreatedTeamAPIKey{
@@ -52,7 +63,6 @@ func TestCreateVolume(t *testing.T) {
 	}
 
 	// Create StorageClass for validation tests
-	fc := getTestCRClient(controller)
 	immediateBinding := storagev1.VolumeBindingImmediate
 	sc := &storagev1.StorageClass{
 		ObjectMeta: metav1.ObjectMeta{
@@ -64,12 +74,23 @@ func TestCreateVolume(t *testing.T) {
 	err := fc.Create(context.Background(), sc)
 	require.NoError(t, err)
 
+	const exactSize = "1073741824.5"
 	tests := []struct {
 		name        string
 		setupReq    func(t *testing.T) *http.Request
 		expectError string
 		errorCode   int
 	}{
+		{
+			name: "fractional size rounds up to whole bytes",
+			setupReq: func(t *testing.T) *http.Request {
+				req := NewRequest(t, nil, models.NewVolumeRequest{Name: "precise-size"}, nil, user)
+				req.Header.Set(models.ExtensionHeaderVolumeStorageClass, "standard")
+				req.Header.Set(models.ExtensionHeaderVolumeAccessMode, "ReadWriteOnce")
+				req.Header.Set(models.ExtensionHeaderVolumeSize, exactSize)
+				return req
+			},
+		},
 		{
 			name: "user not authenticated",
 			setupReq: func(t *testing.T) *http.Request {
@@ -231,9 +252,15 @@ func TestCreateVolume(t *testing.T) {
 			} else {
 				require.Nil(t, apiErr, "unexpected error: %v", apiErr)
 				require.NotNil(t, resp.Body, "response body should not be nil")
-				assert.NotEmpty(t, resp.Body.VolumeID, "VolumeID should not be empty")
-				assert.NotEmpty(t, resp.Body.Name, "Name should not be empty")
+				assert.Equal(t, "pv-precise-size", resp.Body.VolumeID)
+				assert.Equal(t, "precise-size", resp.Body.Name)
 				assert.Equal(t, http.StatusCreated, resp.Code)
+				var pvc corev1.PersistentVolumeClaim
+				require.NoError(t, fc.Get(t.Context(), ctrlclient.ObjectKey{Namespace: "sandbox-system", Name: resp.Body.Name}, &pvc))
+				assert.True(t, pvc.Spec.Resources.Requests.Storage().Equal(resource.MustParse("1073741825")))
+				assert.Equal(t, &sc.Name, pvc.Spec.StorageClassName)
+				assert.Equal(t, []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}, pvc.Spec.AccessModes)
+				assert.Equal(t, user.ID.String(), pvc.Annotations[v1alpha1.AnnotationOwner])
 			}
 		})
 	}
@@ -304,9 +331,9 @@ func TestCreateVolumeRouteRestriction(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "default-sc",
 			Annotations: map[string]string{
-				models.AnnotationDefaultStorageClass:     "true",
-				models.AnnotationVolumeDefaultSize:       "1Gi",
-				models.AnnotationVolumeDefaultAccessMode: "ReadWriteOnce",
+				v1alpha1.E2BPrefix + "default-storage-class":      "true",
+				v1alpha1.E2BPrefix + "default-volume-size":        "1Gi",
+				v1alpha1.E2BPrefix + "default-volume-access-mode": "ReadWriteOnce",
 			},
 		},
 		Provisioner:       "kubernetes.io/no-provisioner",
@@ -673,266 +700,4 @@ func TestMergeVolumeMountsUnownedVolume(t *testing.T) {
 	require.NotNil(t, apiErr)
 	assert.Equal(t, http.StatusBadRequest, apiErr.Code)
 	assert.Contains(t, apiErr.Message, `volume "pvc-merge-unowned" not found`)
-}
-
-func TestValidateVolumeRequest_DefaultWaitBoundSeconds(t *testing.T) {
-	controller, _, teardown := Setup(t)
-	defer teardown()
-
-	// Create StorageClass for validation tests
-	fc := getTestCRClient(controller)
-	immediateBinding := storagev1.VolumeBindingImmediate
-	sc := &storagev1.StorageClass{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: "standard",
-		},
-		Provisioner:       "kubernetes.io/no-provisioner",
-		VolumeBindingMode: &immediateBinding,
-	}
-	err := fc.Create(context.Background(), sc)
-	require.NoError(t, err)
-
-	tests := []struct {
-		name                 string
-		waitBoundSeconds     int
-		expectedWaitBoundSec int
-	}{
-		{
-			name:                 "zero WaitBoundSeconds gets default",
-			waitBoundSeconds:     0,
-			expectedWaitBoundSec: 60,
-		},
-		{
-			name:                 "negative WaitBoundSeconds gets default",
-			waitBoundSeconds:     -5,
-			expectedWaitBoundSec: 60,
-		},
-		{
-			name:                 "positive WaitBoundSeconds remains unchanged",
-			waitBoundSeconds:     30,
-			expectedWaitBoundSec: 30,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			request := models.NewVolumeRequest{
-				Name: "test-volume",
-			}
-			request.Extensions.StorageSize = resource.MustParse("1Gi")
-			request.Extensions.StorageClass = "standard"
-			request.Extensions.AccessMode = "ReadWriteOnce"
-			request.Extensions.WaitBoundSeconds = time.Duration(tt.waitBoundSeconds) * time.Second
-
-			err := controller.validateVolumeRequest(context.Background(), &request)
-			require.NoError(t, err)
-			assert.Equal(t, time.Duration(tt.expectedWaitBoundSec)*time.Second, request.Extensions.WaitBoundSeconds)
-		})
-	}
-}
-
-func TestValidateVolumeRequest_DefaultStorageClass(t *testing.T) {
-	controller, _, teardown := Setup(t)
-	defer teardown()
-
-	fc := getTestCRClient(controller)
-	immediate := storagev1.VolumeBindingImmediate
-	wffc := storagev1.VolumeBindingWaitForFirstConsumer
-	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	newClass := func(name string, mode *storagev1.VolumeBindingMode, isDefault bool, created time.Time) *storagev1.StorageClass {
-		annotations := map[string]string{}
-		if isDefault {
-			annotations[models.AnnotationDefaultStorageClass] = "true"
-		}
-		return &storagev1.StorageClass{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:              name,
-				Annotations:       annotations,
-				CreationTimestamp: metav1.NewTime(created),
-			},
-			Provisioner:       "kubernetes.io/no-provisioner",
-			VolumeBindingMode: mode,
-		}
-	}
-
-	tests := []struct {
-		name         string
-		classes      []*storagev1.StorageClass
-		inputClass   string
-		wantResolved string
-		expectError  string
-	}{
-		{
-			name:         "empty class resolves the only default",
-			classes:      []*storagev1.StorageClass{newClass("default-sc", &immediate, true, base)},
-			wantResolved: "default-sc",
-		},
-		{
-			name:        "empty class without default fails",
-			classes:     []*storagev1.StorageClass{newClass("plain-sc", &immediate, false, base)},
-			expectError: "storage class is required",
-		},
-		{
-			name: "kubernetes default annotation alone is not a default",
-			classes: []*storagev1.StorageClass{func() *storagev1.StorageClass {
-				class := newClass("k8s-default", &immediate, false, base)
-				class.Annotations["storageclass.kubernetes.io/is-default-class"] = "true"
-				return class
-			}()},
-			expectError: "storage class is required",
-		},
-		{
-			name:        "empty class with WFFC default fails",
-			classes:     []*storagev1.StorageClass{newClass("wffc-default", &wffc, true, base)},
-			expectError: "WaitForFirstConsumer",
-		},
-		{
-			// The newest class sorts between the older ones by name, so
-			// picking the first or last listed class cannot pass.
-			name: "multiple defaults pick the most recent",
-			classes: []*storagev1.StorageClass{
-				newClass("a-older-default", &immediate, true, base),
-				newClass("m-newest-default", &immediate, true, base.Add(2*time.Hour)),
-				newClass("z-older-default", &immediate, true, base.Add(time.Hour)),
-			},
-			wantResolved: "m-newest-default",
-		},
-		{
-			name: "explicit class ignores the default",
-			classes: []*storagev1.StorageClass{
-				newClass("wffc-default", &wffc, true, base),
-				newClass("explicit-sc", &immediate, false, base),
-			},
-			inputClass:   "explicit-sc",
-			wantResolved: "explicit-sc",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			for _, class := range tt.classes {
-				require.NoError(t, fc.Create(context.Background(), class))
-				t.Cleanup(func() {
-					require.NoError(t, fc.Delete(context.Background(), class))
-				})
-			}
-			request := models.NewVolumeRequest{Name: "test-volume"}
-			request.Extensions.StorageSize = resource.MustParse("1Gi")
-			request.Extensions.StorageClass = tt.inputClass
-			request.Extensions.AccessMode = "ReadWriteOnce"
-
-			err := controller.validateVolumeRequest(context.Background(), &request)
-			if tt.expectError != "" {
-				require.Error(t, err)
-				assert.Contains(t, err.Error(), tt.expectError)
-				return
-			}
-			require.NoError(t, err)
-			assert.Equal(t, tt.wantResolved, request.Extensions.StorageClass)
-		})
-	}
-}
-
-func TestValidateVolumeRequest_StorageClassDefaults(t *testing.T) {
-	controller, _, teardown := Setup(t)
-	defer teardown()
-
-	fc := getTestCRClient(controller)
-	immediate := storagev1.VolumeBindingImmediate
-	defaults := map[string]string{
-		models.AnnotationVolumeDefaultSize:       "2Gi",
-		models.AnnotationVolumeDefaultAccessMode: "ReadWriteMany",
-	}
-
-	tests := []struct {
-		name        string
-		annotations map[string]string
-		size        string
-		accessMode  string
-		wantSize    string
-		wantMode    string
-		expectError string
-	}{
-		{
-			name:        "omitted size and mode filled from annotations",
-			annotations: defaults,
-			wantSize:    "2Gi",
-			wantMode:    "ReadWriteMany",
-		},
-		{
-			name:        "explicit headers win over annotations",
-			annotations: defaults,
-			size:        "1Gi",
-			accessMode:  "ReadWriteOnce",
-			wantSize:    "1Gi",
-			wantMode:    "ReadWriteOnce",
-		},
-		{
-			name:        "only the omitted field is defaulted",
-			annotations: defaults,
-			accessMode:  "ReadWriteOnce",
-			wantSize:    "2Gi",
-			wantMode:    "ReadWriteOnce",
-		},
-		{
-			name:        "invalid size annotation fails",
-			annotations: map[string]string{models.AnnotationVolumeDefaultSize: "not-a-size"},
-			accessMode:  "ReadWriteOnce",
-			expectError: "default-volume-size",
-		},
-		{
-			name:        "zero size annotation fails",
-			annotations: map[string]string{models.AnnotationVolumeDefaultSize: "0"},
-			accessMode:  "ReadWriteOnce",
-			expectError: "positive value",
-		},
-		{
-			name:        "invalid access mode annotation fails",
-			annotations: map[string]string{models.AnnotationVolumeDefaultAccessMode: "ReadWriteAll"},
-			size:        "1Gi",
-			expectError: "unsupported access mode",
-		},
-		{
-			name:        "omitted mode without annotation fails",
-			size:        "1Gi",
-			expectError: "access mode is required",
-		},
-		{
-			name:        "omitted size without annotation fails",
-			accessMode:  "ReadWriteOnce",
-			expectError: "invalid storage size",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			class := &storagev1.StorageClass{
-				ObjectMeta:        metav1.ObjectMeta{Name: "defaults-sc", Annotations: tt.annotations},
-				Provisioner:       "kubernetes.io/no-provisioner",
-				VolumeBindingMode: &immediate,
-			}
-			require.NoError(t, fc.Create(context.Background(), class))
-			t.Cleanup(func() {
-				require.NoError(t, fc.Delete(context.Background(), class))
-			})
-
-			request := models.NewVolumeRequest{Name: "test-volume"}
-			if tt.size != "" {
-				request.Extensions.StorageSize = resource.MustParse(tt.size)
-			}
-			request.Extensions.StorageClass = class.Name
-			request.Extensions.AccessMode = tt.accessMode
-
-			err := controller.validateVolumeRequest(context.Background(), &request)
-			if tt.expectError != "" {
-				require.Error(t, err)
-				assert.Contains(t, err.Error(), tt.expectError)
-				return
-			}
-			require.NoError(t, err)
-			assert.True(t, request.Extensions.StorageSize.Equal(resource.MustParse(tt.wantSize)),
-				"expected %s, got %s", tt.wantSize, request.Extensions.StorageSize.String())
-			assert.Equal(t, tt.wantMode, request.Extensions.AccessMode)
-		})
-	}
 }

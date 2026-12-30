@@ -27,6 +27,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/time/rate"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/wait"
@@ -215,6 +216,11 @@ func (i *Infra) claimSandbox(ctx context.Context, request createOptions) (*Sandb
 			metrics.LastError = managerErrorFromClaim(tryMetrics.LastError)
 		}
 		if claimErr == nil {
+			// A successful retry is this claim's outcome: an error recorded by an
+			// earlier attempt no longer describes the result, and it cannot be
+			// serialized into a metrics snapshot anyway. Failures stay visible
+			// through PickSandboxFailures and the returned error.
+			metrics.LastError = nil
 			// The neutral engine returns a *claim.Sandbox; wrap it back into the
 			// fat sandboxcr.Sandbox the Manager/API layers consume, carrying over
 			// the transient traffic token that is never persisted to the CR.
@@ -289,7 +295,7 @@ func (i *Infra) cloneSandbox(ctx context.Context, opts createOptions) (*Sandbox,
 		return nil, metrics, err
 	}
 	log.V(logs.DebugLogLevel).Info("starting clone", "namespace", opts.Namespace, "checkpointID", opts.Source)
-	mounts, err := i.resolveRequestMounts(ctx, opts.Mounts)
+	mounts, err := i.resolveRequestMounts(ctx, opts.Mounts, opts.Metadata)
 	if err != nil {
 		return nil, metrics, err
 	}
@@ -403,6 +409,27 @@ func (i *Infra) DeleteCheckpoint(ctx context.Context, opts infra.DeleteCheckpoin
 
 func (i *Infra) GetCache() cache.Provider {
 	return i.Cache
+}
+
+func (i *Infra) NamespaceExists(ctx context.Context, namespace string) (bool, error) {
+	if i.Cache == nil {
+		return false, managererrors.NewError(managererrors.ErrorUnavailable, "namespace cache unavailable")
+	}
+	// The first lookup may need to synchronize a lazily registered informer.
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	var resource corev1.Namespace
+	err := i.Cache.GetClient().Get(ctx, client.ObjectKey{Name: namespace}, &resource)
+	if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 func (i *Infra) HasTemplate(ctx context.Context, opts infra.HasTemplateOptions) (bool, error) {
@@ -562,7 +589,7 @@ func (i *Infra) readClaimedSandbox(ctx context.Context, opts infra.GetSandboxOpt
 		return fmt.Errorf("%w: sandbox %s is reserved after failure", infra.ErrSandboxNotFound, opts.SandboxID)
 	}
 	lookup.sandbox = got
-	lookup.observeRoute(i.Routes, opts.SandboxID)
+	lookup.observeRoute(i.Routes, opts)
 	return nil
 }
 
@@ -578,7 +605,7 @@ func (i *Infra) lookupSandbox(ctx context.Context, opts infra.GetSandboxOptions)
 	if err == nil || errors.Is(err, cache.ErrSandboxIDAmbiguous) || errors.Is(err, infra.ErrSandboxNotFound) {
 		return lookup, err
 	}
-	if errors.Is(err, cache.ErrSandboxNotFound) && !lookup.observeRoute(i.Routes, opts.SandboxID) {
+	if errors.Is(err, cache.ErrSandboxNotFound) && !lookup.observeRoute(i.Routes, opts) {
 		return lookup, err
 	}
 	return i.pollClaimedSandbox(ctx, opts, lookup)
@@ -595,7 +622,7 @@ func (i *Infra) pollClaimedSandbox(ctx context.Context, opts infra.GetSandboxOpt
 			return true, nil
 		}
 		if errors.Is(err, cache.ErrSandboxNotFound) {
-			if lookup.observeRoute(i.Routes, opts.SandboxID) {
+			if lookup.observeRoute(i.Routes, opts) {
 				return false, nil
 			}
 			return false, err
@@ -608,13 +635,20 @@ func (i *Infra) pollClaimedSandbox(ctx context.Context, opts infra.GetSandboxOpt
 // observeRoute retains the newest route resourceVersion seen during lookup.
 // A route disappearing while the informer catches up must not erase evidence
 // that the cache-hit object is stale.
-func (l *claimedSandboxLookup) observeRoute(reader sandboxroute.Reader, sandboxID string) bool {
+func (l *claimedSandboxLookup) observeRoute(reader sandboxroute.Reader, opts infra.GetSandboxOptions) bool {
 	if reader == nil {
 		return l.hasRoute
 	}
-	route, ok := reader.LoadRoute(sandboxID)
-	if !ok || (l.sandbox == nil && route.TemplateBuild) {
+	route, ok := reader.LoadRoute(opts.SandboxID)
+	if !ok {
 		return l.hasRoute
+	}
+	// Only an in-scope user route can justify waiting on a miss. On a hit,
+	// retain version evidence even if the cached owner is stale.
+	if l.sandbox == nil && (route.Owner == "" || route.TemplateBuild ||
+		(opts.Namespace != "" && route.Namespace != opts.Namespace) ||
+		(opts.User != "" && route.Owner != opts.User)) {
+		return false
 	}
 	if !l.hasRoute || expectations.IsResourceVersionStrictlyNewer(l.routeResourceVersion, route.ResourceVersion) {
 		l.routeResourceVersion = route.ResourceVersion
@@ -681,6 +715,9 @@ func (i *Infra) GetSandbox(ctx context.Context, opts infra.GetSandboxOptions) (i
 		return nil, err
 	}
 	bound := AsSandbox(sandbox, i.Cache)
+	if opts.User != "" && bound.GetOwner() != opts.User {
+		return nil, infra.ErrSandboxNotFound
+	}
 	bound.boundInfra = i
 	return bound, nil
 }

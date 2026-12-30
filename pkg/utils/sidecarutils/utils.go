@@ -80,9 +80,12 @@ func InjectSandboxRuntimes(ctx context.Context, sandbox *agentsv1alpha1.Sandbox,
 	return doSidecarInjection(ctx, sandbox, pod, merged)
 }
 
-// fixedOrderRuntimes starts CSI before the runtime; it does not guarantee socket readiness.
+// fixedOrderRuntimes starts CSI and customfuse before the runtime.
+// Keep csi before csi-customfuse for templates that reuse its plugin.
+// Injection order alone does not guarantee socket readiness.
 var fixedOrderRuntimes = []string{
 	agentsv1alpha1.RuntimeConfigForInjectCsiMount,
+	agentsv1alpha1.RuntimeConfigForInjectCsiCustomFuse,
 	agentsv1alpha1.RuntimeConfigForInjectAgentRuntime,
 }
 
@@ -127,13 +130,22 @@ func injectRuntimeSidecars(ctx context.Context, sandbox *agentsv1alpha1.Sandbox,
 		injectedRuntimes.Insert(runtime)
 		switch runtime {
 		case agentsv1alpha1.RuntimeConfigForInjectAgentRuntime:
-			if !isContainersExists(pod.Spec.InitContainers, runtimeInjectConfig.Sidecars) && !isContainersExists(pod.Spec.Containers, runtimeInjectConfig.Sidecars) {
+			if isContainersExists(pod.Spec.InitContainers, runtimeInjectConfig.Sidecars) || isContainersExists(pod.Spec.Containers, runtimeInjectConfig.Sidecars) {
+				logger.Info("skipping runtime injection: sidecar name conflict with existing container", "runtime", runtime)
+			} else {
 				setAgentRuntimeContainer(ctx, &pod.Spec, runtimeInjectConfig)
 			}
 		case agentsv1alpha1.RuntimeConfigForInjectCsiMount:
-			if !isContainersExists(pod.Spec.InitContainers, runtimeInjectConfig.Sidecars) && !isContainersExists(pod.Spec.Containers, runtimeInjectConfig.Sidecars) {
+			if isContainersExists(pod.Spec.InitContainers, runtimeInjectConfig.Sidecars) || isContainersExists(pod.Spec.Containers, runtimeInjectConfig.Sidecars) {
+				logger.Info("skipping runtime injection: sidecar name conflict with existing container", "runtime", runtime)
+			} else {
 				setCSIMountContainer(ctx, &pod.Spec, runtimeInjectConfig)
 			}
+		case agentsv1alpha1.RuntimeConfigForInjectCsiCustomFuse:
+			if err := validateCustomFuseTemplate(pod, runtimeInjectConfig); err != nil {
+				return injectedRuntimes, fmt.Errorf("%s: %w", runtime, err)
+			}
+			setCSIMountContainer(ctx, &pod.Spec, runtimeInjectConfig)
 		}
 	}
 
@@ -194,5 +206,22 @@ func finalizeRuntimeInjection(ctx context.Context, sandbox *agentsv1alpha1.Sandb
 		identity.InjectAllCAIntoContainers(ctx, sandbox, pod)
 	}
 
+	return nil
+}
+
+// The CSI injector consumes only the workload mounts, sidecars and volumes.
+// Reject misplaced generic fields before a template can silently inject nothing.
+func validateCustomFuseTemplate(pod *corev1.Pod, config SidecarInjectConfig) error {
+	if len(config.InitContainers) > 0 || len(config.Containers) > 0 || len(config.Labels) > 0 || len(config.Annotations) > 0 {
+		return fmt.Errorf("initContainers, containers, labels and annotations are unsupported; use csiSidecar for sidecars")
+	}
+	// A shared plugin must be declared once. Names cannot establish driver or socket ownership.
+	seen := sets.New[string]()
+	for _, sidecar := range config.Sidecars {
+		if seen.Has(sidecar.Name) || utils.FindContainer(sidecar.Name, pod.Spec.InitContainers) != nil || utils.FindContainer(sidecar.Name, pod.Spec.Containers) != nil {
+			return fmt.Errorf("sidecar %q conflicts with another container", sidecar.Name)
+		}
+		seen.Insert(sidecar.Name)
+	}
 	return nil
 }

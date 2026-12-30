@@ -47,6 +47,23 @@ func TruncateConditionMessage(msg string) string {
 	return msg[:MaxConditionMessageLen] + "..."
 }
 
+// SandboxHasPVCVolumes reports whether a Sandbox uses generated or existing PVCs.
+func SandboxHasPVCVolumes(box *agentsv1alpha1.Sandbox) bool {
+	return len(box.Spec.VolumeClaimTemplates) > 0 || PodTemplateHasPVC(box.Spec.Template)
+}
+
+// PodTemplateHasPVC reports whether the template directly references a claim.
+func PodTemplateHasPVC(template *corev1.PodTemplateSpec) bool {
+	return template != nil && PodVolumesHavePVC(template.Spec.Volumes)
+}
+
+// PodVolumesHavePVC checks the actual volume sources, including claims added at Pod creation.
+func PodVolumesHavePVC(volumes []corev1.Volume) bool {
+	return slices.ContainsFunc(volumes, func(volume corev1.Volume) bool {
+		return volume.PersistentVolumeClaim != nil
+	})
+}
+
 func SetSandboxCondition(status *agentsv1alpha1.SandboxStatus, condition metav1.Condition) {
 	currentCond := sandboxobservation.Condition(status, condition.Type)
 	if currentCond != nil && currentCond.Status == condition.Status && currentCond.Reason == condition.Reason &&

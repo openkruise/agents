@@ -64,9 +64,7 @@ func (sc *Controller) getSandboxOfUser(ctx context.Context, sandboxID string, ex
 			Message: "User not found",
 		}
 	}
-	getCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	sbx, err := sc.manager.GetSandbox(getCtx, user.ID.String(), expectedStates, infra.GetSandboxOptions{
+	sbx, err := sc.manager.GetSandbox(ctx, user.ID.String(), expectedStates, infra.GetSandboxOptions{
 		Namespace: sc.getNamespaceOfUser(user),
 		SandboxID: sandboxID,
 	})
@@ -85,8 +83,6 @@ func (sc *Controller) getSandboxOfUser(ctx context.Context, sandboxID string, ex
 // boundary. Inconclusive reads and detected ID conflicts become 500. A claimed
 // sandbox that is still provisioning becomes 409, so clients can tell "not
 // ready yet" from "gone". Other classified failures stay 404 on purpose:
-//   - ErrorNotAllowed: another team owns the sandbox, so its existence must not
-//     leak through a distinguishable status.
 //   - ErrorBadRequest: the sandbox exists but is not in an accepted state; the
 //     E2B contract has no 400 on these endpoints and SDK clients treat the
 //     sandbox as gone.

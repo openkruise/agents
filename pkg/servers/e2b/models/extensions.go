@@ -29,6 +29,7 @@ import (
 	"github.com/openkruise/agents/pkg/sandbox-manager/consts"
 	annotationutils "github.com/openkruise/agents/pkg/utils/annotations"
 	"github.com/openkruise/agents/pkg/utils/timeout"
+	"github.com/openkruise/agents/pkg/volumesize"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	apivalidation "k8s.io/apimachinery/pkg/api/validation"
@@ -92,15 +93,6 @@ const (
 	ExtensionHeaderVolumeAccessMode             = ExtensionHeaderPrefix + "volume-access-mode"
 	ExtensionHeaderVolumeWaitSuccessSeconds     = ExtensionHeaderPrefix + "volume-wait-success-seconds"
 	ExtensionHeaderReservePausedSandboxDuration = ExtensionHeaderPrefix + "reserve-paused-sandbox-duration"
-)
-
-// StorageClass annotations: the default marker selects the class used when
-// the storage-class header is omitted; the size and access-mode defaults fill
-// the corresponding omitted headers. Explicit header values always win.
-const (
-	AnnotationDefaultStorageClass     = v1alpha1.E2BPrefix + "default-storage-class"
-	AnnotationVolumeDefaultSize       = v1alpha1.E2BPrefix + "default-volume-size"
-	AnnotationVolumeDefaultAccessMode = v1alpha1.E2BPrefix + "default-volume-access-mode"
 )
 
 const sandboxGenerateNameValidationSuffix = "abcde"
@@ -484,17 +476,13 @@ func (s *NewSnapshotRequest) ParseExtensions(headers http.Header) error {
 
 // ParseExtensions parses volume-related headers into Extensions.
 func (r *NewVolumeRequest) ParseExtensions(headers http.Header) error {
-	// Size: an absent header leaves the zero quantity so the storage class
-	// default can apply; an explicit value must be positive.
+	// Leave ByteSize at zero for the storage class default. Explicit sizes must be positive.
 	if size := headers.Get(ExtensionHeaderVolumeSize); size != "" {
-		storageSize, err := resource.ParseQuantity(size)
+		byteSize, err := volumesize.Parse(size)
 		if err != nil {
-			return fmt.Errorf("invalid storage size %q", size)
+			return err
 		}
-		if storageSize.IsZero() || storageSize.Cmp(resource.Quantity{}) < 0 {
-			return fmt.Errorf("invalid storage size: must be a positive value")
-		}
-		r.Extensions.StorageSize = storageSize
+		r.Extensions.ByteSize = byteSize
 	}
 
 	// StorageClass

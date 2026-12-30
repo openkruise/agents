@@ -147,10 +147,9 @@ func (sc *Controller) UpdateSandboxNetwork(r *http.Request) (web.ApiResponse[str
 	}
 	if err := sc.manager.UpdateNetworkPolicy(ctx, sbx, policy); err != nil {
 		if errors.Is(err, infra.ErrSandboxNotFound) {
-			return web.ApiResponse[struct{}]{}, &web.ApiError{
-				Code:    http.StatusNotFound,
-				Message: fmt.Sprintf("Cannot get sandbox %s: %v", sandboxID, infra.ErrSandboxNotFound),
-			}
+			return web.ApiResponse[struct{}]{}, withSandboxResourceContext(&web.ApiError{
+				Code: http.StatusNotFound, Message: err.Error(),
+			}, sbx)
 		}
 		if managererrors.GetErrCode(err) == managererrors.ErrorConflict {
 			return web.ApiResponse[struct{}]{}, withSandboxResourceContext(&web.ApiError{

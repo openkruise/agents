@@ -1351,6 +1351,35 @@ func TestSandbox_ResumeConflictsWithActivePauseWaitHookBeforeMutation(t *testing
 	}
 }
 
+func TestSandbox_ResumeRequiresObservedVersion(t *testing.T) {
+	observed := &v1alpha1.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "paused", UID: "original", ResourceVersion: "10"},
+		Spec:       v1alpha1.SandboxSpec{Paused: true},
+		Status: v1alpha1.SandboxStatus{
+			Phase: v1alpha1.SandboxPaused,
+			Conditions: []metav1.Condition{
+				{Type: string(v1alpha1.SandboxConditionPaused), Status: metav1.ConditionTrue},
+			},
+		},
+	}
+	// A newer version already exists before Resume starts. Neither the initial
+	// read nor a conflict retry may apply options computed from version 10 to it.
+	latest := observed.DeepCopy()
+	latest.ResourceVersion = "11"
+	provider, client, err := cachetest.NewTestCache(t, latest)
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	err = AsSandbox(observed, provider).Resume(ctx, infra.ResumeOptions{
+		OpenKruise: infra.OpenKruiseResumeOptions{RequireObservedVersion: true},
+		Timeout:    &timeout.Options{PauseTime: time.Now().Add(time.Hour)},
+	})
+	require.True(t, apierrors.IsConflict(err), "expected a version conflict, got %v", err)
+	require.NoError(t, client.Get(ctx, ctrl.ObjectKeyFromObject(observed), latest))
+	assert.True(t, latest.Spec.Paused)
+	assert.Nil(t, latest.Spec.PauseTime)
+}
+
 func TestSandbox_ResumeRefreshesBeforePreconditionChecksAndUpdatesLatest(t *testing.T) {
 	tests := []struct {
 		name string
@@ -1763,7 +1792,7 @@ func TestSandbox_ResumeMutatorAtomicity(t *testing.T) {
 			// IsSandboxResumable passes and the mutator runs (released by the
 			// Ready-flip AfterFunc below). Losers (initialPaused=false):
 			// Phase=Running + ConditionReady so Resume() hits the
-			// "sandbox is already resumed" early-return before retryPatch.
+			// "sandbox is already resumed" early-return before the patch.
 			phase := v1alpha1.SandboxPaused
 			conds := []metav1.Condition{
 				{Type: string(v1alpha1.SandboxConditionPaused), Status: metav1.ConditionTrue, Reason: "Paused"},
