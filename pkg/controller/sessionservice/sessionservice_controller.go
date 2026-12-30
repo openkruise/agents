@@ -63,6 +63,9 @@ const drainAction expectations.ScaleAction = "drain"
 
 const revisionUIDIndex = "sessionServiceUID"
 
+// revisionHistoryLimit bounds the unused ControllerRevisions kept per SessionService.
+const revisionHistoryLimit = 10
+
 // Add registers the SessionService controller when its API is available.
 func Add(mgr manager.Manager) error {
 	if !discovery.DiscoverGVK(controllerKind) {
@@ -134,7 +137,7 @@ func (r *Reconciler) parentExpectationCleanup() predicate.Funcs {
 // +kubebuilder:rbac:groups=agents.kruise.io,resources=sessionservices/scale,verbs=get;update;patch
 // +kubebuilder:rbac:groups=agents.kruise.io,resources=sandboxes,verbs=get;list;watch;create;delete;patch
 // +kubebuilder:rbac:groups=core,resources=events,verbs=create;update;patch
-// +kubebuilder:rbac:groups=apps,resources=controllerrevisions,verbs=get;list;watch;create
+// +kubebuilder:rbac:groups=apps,resources=controllerrevisions,verbs=get;list;watch;create;delete
 
 func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	parent := &agents.SessionService{}
@@ -197,7 +200,13 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	if !expiry.IsZero() {
 		untilExpiry = max(time.Nanosecond, time.Until(expiry))
 	}
-	if err := errors.Join(sessionErr, replicaErr, r.updateStatus(ctx, parent, status)); err != nil {
+	statusErr := r.updateStatus(ctx, parent, status)
+	var pruneErr error
+	// Prune only after the revisions to keep are committed to status.
+	if replicaErr == nil && statusErr == nil {
+		pruneErr = r.pruneRevisions(ctx, parent, members, status)
+	}
+	if err := errors.Join(sessionErr, replicaErr, statusErr, pruneErr); err != nil {
 		if ctx.Err() != nil {
 			return ctrl.Result{}, err
 		}

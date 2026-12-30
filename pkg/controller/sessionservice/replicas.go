@@ -179,6 +179,52 @@ func templateRevision(parent *agents.SessionService) (string, []byte, error) {
 	return provisionRevisionName(parent, data), data, nil
 }
 
+// pruneRevisions deletes the oldest unused revisions beyond revisionHistoryLimit.
+// Revisions in status or on any observed member, including deleting ones, are kept.
+// Age follows creation order: a rollback reuses its revision without renumbering it.
+// Pruning a revision that was rolled back to is safe because ensureRevision recreates it.
+func (r *Reconciler) pruneRevisions(ctx context.Context, parent *agents.SessionService, snapshot []agents.Sandbox, status *agents.SessionServiceStatus) error {
+	if satisfied, _, _ := r.Expectations.SatisfiedExpectations(expectationKey(parent)); !satisfied {
+		return nil
+	}
+	var revisions appsv1.ControllerRevisionList
+	if err := r.List(ctx, &revisions, client.InNamespace(parent.Namespace), client.MatchingFields{revisionUIDIndex: string(parent.UID)}); err != nil {
+		return fmt.Errorf("list SessionService revisions: %w", err)
+	}
+	inUse := sets.NewString(status.CurrentRevision, status.UpdateRevision)
+	for i := range snapshot {
+		inUse.Insert(snapshot[i].Labels[sessionbinding.SessionServiceRevisionLabel])
+	}
+	var unused []*appsv1.ControllerRevision
+	for i := range revisions.Items {
+		revision := &revisions.Items[i]
+		if owned(parent, revision) && revision.DeletionTimestamp.IsZero() && !inUse.Has(revision.Name) {
+			unused = append(unused, revision)
+		}
+	}
+	if len(unused) <= revisionHistoryLimit {
+		return nil
+	}
+	sort.Slice(unused, func(i, j int) bool {
+		if unused[i].Revision != unused[j].Revision {
+			return unused[i].Revision > unused[j].Revision
+		}
+		return unused[i].Name < unused[j].Name
+	})
+	var err error
+	for _, revision := range unused[revisionHistoryLimit:] {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return errors.Join(err, ctxErr)
+		}
+		if deleteErr := r.Delete(ctx, revision, client.Preconditions{UID: &revision.UID}); client.IgnoreNotFound(deleteErr) != nil {
+			err = errors.Join(err, fmt.Errorf("delete SessionService revision %s: %w", revision.Name, deleteErr))
+			continue
+		}
+		logf.FromContext(ctx).V(1).Info("Pruned SessionService revision", "revision", revision.Name)
+	}
+	return err
+}
+
 func provisionRevisionName(parent *agents.SessionService, data []byte) string {
 	hash := sha256.Sum256(append([]byte(string(parent.UID)+"\x00"), data...))
 	return revisionPrefix(parent) + fmt.Sprintf("%x", hash[:6])
