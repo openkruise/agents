@@ -75,6 +75,17 @@ func init() {
 // per Version key runs a build synchronously, so this is the build fan-out.
 var concurrentReconciles = 10
 
+// Downstream builds may replace this factory in init. An accelerator
+// supplied in Options always takes precedence.
+var newArtifactsAccelerator = defaultArtifactsAccelerator
+
+func defaultArtifactsAccelerator(c client.Client) ArtifactsAccelerator {
+	if !utilfeature.DefaultFeatureGate.Enabled(features.KruiseIntegrationGate) {
+		return nil
+	}
+	return imagePullJobAccelerator{client: c}
+}
+
 type Options struct {
 	Timeout              time.Duration
 	RuntimeTLSBundle     *runtimeclient.TLSBundle
@@ -108,10 +119,10 @@ func Add(m manager.Manager, options Options) error {
 	if err := validateBuildSandboxImage(buildSandboxImage); err != nil {
 		return err
 	}
-	if options.ArtifactsAccelerator == nil && utilfeature.DefaultFeatureGate.Enabled(features.KruiseIntegrationGate) {
-		options.ArtifactsAccelerator = imagePullJobAccelerator{client: m.GetClient()}
-	}
 	r := &Reconciler{Client: m.GetClient(), Options: options, Recorder: m.GetEventRecorderFor("sandbox-template-version")}
+	if r.Options.ArtifactsAccelerator == nil {
+		r.Options.ArtifactsAccelerator = newArtifactsAccelerator(r.Client)
+	}
 	return ctrl.NewControllerManagedBy(m).Named("sandbox-template-version").
 		For(&api.SandboxTemplate{}, builder.WithPredicates(managedVersionEvents())).
 		Watches(&api.SandboxTemplate{}, handler.Funcs{CreateFunc: r.enqueueOlderDrafts}).
