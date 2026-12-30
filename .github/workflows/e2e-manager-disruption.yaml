@@ -1,0 +1,93 @@
+name: Nightly Sandbox Manager Disruption
+
+on:
+  schedule:
+    - cron: '17 2 * * *'
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+env:
+  KIND_CLUSTER_NAME: manager-disruption
+  CONTROLLER_IMG: agent-sandbox-controller:latest
+  MANAGER_IMG: sandbox-manager:latest
+  PROBE_IMG: python:3.13-slim
+
+jobs:
+  disruption:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: true
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Create Kind cluster
+        uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          version: v0.33.0
+          kubectl_version: v1.35.8
+          node_image: kindest/node:v1.35.8@sha256:07b2536e30b803ed61d1677a79df6115f798ce64c80f9e22f6ed45afd09323c0
+          cluster_name: ${{ env.KIND_CLUSTER_NAME }}
+          config: ./test/kind-conf.yaml
+      - name: Build images from this checkout
+        run: |
+          make docker-build-controller docker-build-manager
+          docker pull "$PROBE_IMG"
+          kind load docker-image --name "$KIND_CLUSTER_NAME" "$CONTROLLER_IMG" "$MANAGER_IMG" "$PROBE_IMG"
+      - name: Install KWOK with a fixed Pod Ready delay
+        run: |
+          release=https://github.com/kubernetes-sigs/kwok/releases/download/v0.8.0
+          curl -fsSL --retry 3 --max-time 60 "$release/kwok.yaml" -o "$RUNNER_TEMP/kwok.yaml"
+          curl -fsSL --retry 3 --max-time 60 "$release/stage-fast.yaml" -o "$RUNNER_TEMP/stage-fast.yaml"
+          (
+            cd "$RUNNER_TEMP"
+            sha256sum -c <<'CHECKSUMS'
+          a4c16e6431e382dcb5c1903139344b7a68652f16a6460337fe17a678a426f405  kwok.yaml
+          2f28d95564ec43056c0873f7a25ac7d2a5bba4c8496c72f8b3ee73fd4f54ee24  stage-fast.yaml
+          CHECKSUMS
+          )
+          kubectl apply -f "$RUNNER_TEMP/kwok.yaml"
+          kubectl wait --for=condition=Established crd/stages.kwok.x-k8s.io --timeout=90s
+          kubectl apply -f "$RUNNER_TEMP/stage-fast.yaml"
+          # KWOK v0.8.0 uses jitterDurationMilliseconds as the upper bound. Equal bounds fix the delay at 15 s.
+          kubectl patch stage pod-ready --type=merge -p '{"spec":{"delay":{"durationMilliseconds":15000,"jitterDurationMilliseconds":15000}}}'
+          kubectl apply -f test/kwok_loadtest/manifests/fake-node.yaml
+          kubectl rollout status -n kube-system deployment/kwok-controller --timeout=120s
+          kubectl wait --for=condition=Ready node/kwok-node-0 --timeout=120s
+      - name: Deploy the controller and a highly available Manager
+        run: |
+          make deploy-agent-sandbox-controller
+          bash hack/wait-agent-sandbox-controller.sh
+          make deploy-sandbox-manager
+          kubectl -n sandbox-system patch deployment sandbox-manager --type=strategic -p '{
+            "spec": {
+              "replicas": 2,
+              "strategy": {"type": "RollingUpdate", "rollingUpdate": {"maxUnavailable": 0, "maxSurge": 1}},
+              "template": {"spec": {"containers": [
+                {"name": "controller", "resources": {"requests": {"cpu": "200m", "memory": "256Mi"}}},
+                {"name": "envoy-proxy", "resources": {"requests": {"cpu": "50m", "memory": "128Mi"}}}
+              ]}}
+            }
+          }'
+          kubectl -n sandbox-system rollout status deployment/sandbox-manager --timeout=300s
+      - name: Run same-image rollout and single-Pod eviction
+        run: |
+          python3 test/e2b/manager_disruption.py --context "kind-$KIND_CLUSTER_NAME" \
+            --probe-image "$PROBE_IMG" --source-sha "$GITHUB_SHA" --report-dir "$RUNNER_TEMP/manager-disruption"
+      - name: Upload disruption evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: manager-disruption-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/manager-disruption/report.json
+            ${{ runner.temp }}/manager-disruption/*.jsonl
+            ${{ runner.temp }}/manager-disruption/*.drain.json
+            ${{ runner.temp }}/manager-disruption/*.stderr
+          if-no-files-found: warn
