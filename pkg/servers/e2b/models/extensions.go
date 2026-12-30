@@ -457,6 +457,14 @@ func (s *NewSnapshotRequest) ParseExtensions(headers http.Header) error {
 	if err != nil {
 		return err
 	}
+	// Explicit contents take precedence over the body flag. If neither is set,
+	// keep the sandbox's default.
+	if len(contents) == 0 && s.Memory != nil {
+		if *s.Memory {
+			contents = append(contents, v1alpha1.CheckpointPersistentContentMemory)
+		}
+		contents = append(contents, v1alpha1.CheckpointPersistentContentFilesystem)
+	}
 	s.Extensions.PersistentContents = contents
 	// WaitSuccessSeconds
 	if waitSuccessSeconds := headers.Get(ExtensionHeaderWaitSuccessSeconds); waitSuccessSeconds != "" {

@@ -26,7 +26,6 @@ import (
 
 	"k8s.io/klog/v2"
 
-	"github.com/openkruise/agents/api/v1alpha1"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/sandboxstate"
@@ -140,20 +139,6 @@ func (sc *Controller) parseCreateSnapshotRequest(r *http.Request) (models.NewSna
 		return request, &web.ApiError{
 			Code:    http.StatusBadRequest,
 			Message: fmt.Sprintf("Bad extension param: %s", err.Error()),
-		}
-	}
-	// The persistent-contents header takes precedence: the body memory flag
-	// only applies when no contents header is present. memory=true keeps memory
-	// and filesystem, memory=false keeps filesystem only, and an omitted memory
-	// keeps the sandbox default untouched.
-	if len(request.Extensions.PersistentContents) == 0 && request.Memory != nil {
-		if *request.Memory {
-			request.Extensions.PersistentContents = []string{
-				v1alpha1.CheckpointPersistentContentMemory,
-				v1alpha1.CheckpointPersistentContentFilesystem,
-			}
-		} else {
-			request.Extensions.PersistentContents = []string{v1alpha1.CheckpointPersistentContentFilesystem}
 		}
 	}
 	return request, nil
