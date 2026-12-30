@@ -16,11 +16,7 @@ limitations under the License.
 
 package timeout
 
-import (
-	"time"
-
-	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
-)
+import "time"
 
 // DefaultMinResumeTimeoutSeconds floors the timeout carried by a Resume of a
 // paused sandbox (E2B Connect/Resume and gateway wake-on-traffic), so the
@@ -37,17 +33,6 @@ func ApplyResumeTimeoutFloor(requested, floor int) int {
 		return requested
 	}
 	return floor
-}
-
-func GetTimeoutFromSandbox(sbx *agentsv1alpha1.Sandbox) Options {
-	opts := Options{}
-	if sbx.Spec.ShutdownTime != nil {
-		opts.ShutdownTime = NormalizeTime(sbx.Spec.ShutdownTime.Time)
-	}
-	if sbx.Spec.PauseTime != nil {
-		opts.PauseTime = NormalizeTime(sbx.Spec.PauseTime.Time)
-	}
-	return opts
 }
 
 // Equal compares timeout options after normalizing time precision.

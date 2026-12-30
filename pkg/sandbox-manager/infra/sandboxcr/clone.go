@@ -40,17 +40,19 @@ import (
 	infracache "github.com/openkruise/agents/pkg/cache"
 	cacheutils "github.com/openkruise/agents/pkg/cache/utils"
 	"github.com/openkruise/agents/pkg/identity"
+	"github.com/openkruise/agents/pkg/lifecycle"
 	"github.com/openkruise/agents/pkg/lifecycle/claim"
-	"github.com/openkruise/agents/pkg/sandbox-manager/config"
 	"github.com/openkruise/agents/pkg/sandbox-manager/consts"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/sandboxid"
+	k8sresource "github.com/openkruise/agents/pkg/sandboxresource/kubernetes"
 	"github.com/openkruise/agents/pkg/sandboxtemplate"
 	"github.com/openkruise/agents/pkg/templatebuild"
 	"github.com/openkruise/agents/pkg/tracing"
 	"github.com/openkruise/agents/pkg/utils"
 	"github.com/openkruise/agents/pkg/utils/runtime"
+	"github.com/openkruise/agents/pkg/utils/runtime/config"
 
 	"go.opentelemetry.io/otel/attribute"
 )
@@ -78,7 +80,7 @@ func ValidateAndInitCloneOptions(opts infra.CreateSandboxOptions) (infra.CreateS
 		return infra.CreateSandboxOptions{}, fmt.Errorf("name and generateName are mutually exclusive")
 	}
 	if opts.WaitReadyTimeout <= 0 {
-		opts.WaitReadyTimeout = consts.DefaultWaitReadyTimeout
+		opts.WaitReadyTimeout = lifecycle.DefaultWaitReadyTimeout
 	}
 	if opts.CreateTimeout <= 0 {
 		opts.CreateTimeout = DefaultCloneTimeout
@@ -154,14 +156,15 @@ func (i *Infra) tryCloneSandbox(ctx context.Context, opts createOptions,
 		return nil, metrics, err
 	}
 	lockString := utils.NewLockString()
-	if admission := opts.Admission; admission != nil && admission.Acquire != nil {
-		if err := admission.Acquire(ctx, lockString, sbx.GetResource()); err != nil {
+	admission := opts.Admission
+	if admission != nil && admission.Acquire != nil {
+		if err := admission.Acquire(ctx, lockString, k8sresource.ResourceUnits(sbx.Spec.Template)); err != nil {
 			log.Error(err, "failed to acquire sandbox admission", "lockString", lockString)
 			return nil, metrics, err
 		}
 	}
 	if err := ctx.Err(); err != nil {
-		claim.ReleaseAdmission(ctx, opts.Admission, lockString)
+		claim.ReleaseAdmission(ctx, admission, lockString)
 		return nil, metrics, err
 	}
 	utils.LockSandbox(sbx.Sandbox, lockString, opts.User)
@@ -169,7 +172,7 @@ func (i *Infra) tryCloneSandbox(ctx context.Context, opts createOptions,
 	created, metrics, err = createPreparedSandbox(ctx, opts, sbx, cache, metrics)
 	if err != nil {
 		if claim.IsSandboxWriteRejected(err) {
-			claim.ReleaseAdmission(ctx, opts.Admission, lockString)
+			claim.ReleaseAdmission(ctx, admission, lockString)
 		}
 		// Preserve the explicit-name collision mapping in buildCloneError.
 		if opts.OpenKruise.Name != "" && apierrors.IsAlreadyExists(err) {
@@ -179,7 +182,7 @@ func (i *Infra) tryCloneSandbox(ctx context.Context, opts createOptions,
 	}
 	sbx = created
 	defer func() {
-		err = clearFailedSandbox(ctx, created, err, opts.OpenKruise.ReserveFailedSandboxFor, opts.Admission, lockString)
+		err = clearFailedSandbox(ctx, created, err, opts.OpenKruise.ReserveFailedSandboxFor, admission, lockString)
 		err = cloneErrorAfterCreate(err, opts.OpenKruise.Name, created)
 	}()
 
@@ -256,7 +259,7 @@ func (i *Infra) tryCloneSandbox(ctx context.Context, opts createOptions,
 	// csiMount was resolved once before create; only the mount happens here.
 	if csiMount != nil {
 		log.Info("starting to perform csi mount")
-		metrics.CSIMount, err = traceCSIMounts(ctx, sbx.Sandbox, *csiMount, rtOpts...)
+		metrics.CSIMount, err = claim.TraceCSIMounts(ctx, sbx.Sandbox, *csiMount, rtOpts...)
 		metrics.Total += metrics.CSIMount
 		if err != nil {
 			log.Error(err, "failed to perform csi mount")
@@ -472,7 +475,7 @@ func createPreparedSandbox(ctx context.Context, opts createOptions, sbx *Sandbox
 func cloneWaitSandboxReady(ctx context.Context, sbx *Sandbox, opts createOptions, cache infracache.Provider, metrics CloneAttemptMetrics) (CloneAttemptMetrics, error) {
 	log := klog.FromContext(ctx).WithValues("checkpointID", opts.Source, "step", "4.waitSandboxReady")
 	var err error
-	var creation *infra.SandboxCreationResult
+	var creation *claim.SandboxCreationResult
 	metrics.WaitReady, creation, err = waitForSandboxReady(ctx, sbx, opts.WaitReadyTimeout, cache, true)
 	if creation != nil {
 		metrics.CreationResults = append(metrics.CreationResults, *creation)
@@ -609,7 +612,7 @@ func newSandboxFromTemplate(opts createOptions, tmpl *v1alpha1.SandboxTemplate, 
 	labels[v1alpha1.LabelSandboxIsClaimed] = v1alpha1.True
 	// A clone is delivered straight to its caller, so the cloning control plane owns
 	// the new instance and exposes its operation metrics.
-	labels[v1alpha1.LabelSandboxSource] = ControlPlaneSourceOrDefault(opts.ControlPlaneSource)
+	labels[v1alpha1.LabelSandboxSource] = v1alpha1.SandboxSourceE2B
 	sbx.SetLabels(labels)
 
 	annotations := sbx.GetAnnotations()

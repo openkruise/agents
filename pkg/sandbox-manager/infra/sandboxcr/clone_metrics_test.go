@@ -24,7 +24,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 
-	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
+	"github.com/openkruise/agents/pkg/lifecycle/claim"
 )
 
 func TestCloneAttemptMetrics_String(t *testing.T) {
@@ -100,8 +100,8 @@ func TestCloneAttemptMetrics_String(t *testing.T) {
 }
 
 func TestCloneAttemptMetrics_Merge(t *testing.T) {
-	failed := infra.SandboxCreationResult{UID: "first", Namespace: "default"}
-	ready := infra.SandboxCreationResult{UID: "second", Namespace: "default", Ready: true}
+	failed := claim.SandboxCreationResult{UID: "first", Namespace: "default"}
+	ready := claim.SandboxCreationResult{UID: "second", Namespace: "default", Ready: true}
 	tests := []struct {
 		name     string
 		initial  CloneAttemptMetrics
@@ -121,7 +121,7 @@ func TestCloneAttemptMetrics_Merge(t *testing.T) {
 				CSIMount:        7 * time.Second,
 				Total:           28 * time.Second,
 				LastError:       errors.New("outer retry error"),
-				CreationResults: []infra.SandboxCreationResult{failed},
+				CreationResults: []claim.SandboxCreationResult{failed},
 			},
 			src: CloneAttemptMetrics{
 				Retries:         9,
@@ -134,7 +134,7 @@ func TestCloneAttemptMetrics_Merge(t *testing.T) {
 				CSIMount:        70 * time.Millisecond,
 				Total:           280 * time.Millisecond,
 				LastError:       errors.New("per-attempt error"),
-				CreationResults: []infra.SandboxCreationResult{ready},
+				CreationResults: []claim.SandboxCreationResult{ready},
 			},
 			expected: CloneAttemptMetrics{
 				Retries:         3,
@@ -147,7 +147,7 @@ func TestCloneAttemptMetrics_Merge(t *testing.T) {
 				CSIMount:        7*time.Second + 70*time.Millisecond,
 				Total:           28*time.Second + 280*time.Millisecond,
 				LastError:       errors.New("outer retry error"),
-				CreationResults: []infra.SandboxCreationResult{failed, ready},
+				CreationResults: []claim.SandboxCreationResult{failed, ready},
 			},
 		},
 		{

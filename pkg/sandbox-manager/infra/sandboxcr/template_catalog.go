@@ -29,6 +29,7 @@ import (
 	infracache "github.com/openkruise/agents/pkg/cache"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
+	k8sresource "github.com/openkruise/agents/pkg/sandboxresource/kubernetes"
 	"github.com/openkruise/agents/pkg/sandboxtemplate"
 	"github.com/openkruise/agents/pkg/templatebuild"
 	"github.com/openkruise/agents/pkg/utils/fieldindex"
@@ -266,7 +267,7 @@ func templateBuildFromVersion(version *v1alpha1.SandboxTemplate) infra.TemplateB
 		CreatedAt: version.CreationTimestamp.Time,
 	}
 	build.State, build.Deliverable = buildReadiness(version)
-	build.Resources = templateResources(version.Spec.Template)
+	build.Resources = k8sresource.ResourceUnits(version.Spec.Template)
 	if version.Status.ObservedGeneration != version.Generation {
 		return build
 	}

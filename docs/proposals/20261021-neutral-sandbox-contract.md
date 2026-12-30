@@ -168,6 +168,34 @@ CSI requests. Deletion requires an explicit owner match and uses the observed
 claim UID and version. Volume reads and deletes return 404 for a missing
 volume or a different owner. Unowned volumes remain readable.
 
+## Backend access
+
+Manager keeps its Infra instance private. Neither the service API nor the
+neutral Infra contract exposes a backend cache. Only the OpenKruise backend,
+the independent controller and `pkg/sandbox-gateway/wake` may import
+`pkg/lifecycle/claim`, including in tests. Gateway wake reuses
+`claim.RefreshFromInformer` to reject replacements and retain a newer
+observation.
+
+OpenKruise records the control plane at the creation entry point. Manager
+claims and clones use the `e2b` label. Independent SandboxClaim operations
+keep the `k8s` label. The neutral creation request carries no such label.
+
+Templates, instance views, admission and quota observations share the
+resource units defined in `pkg/sandboxresource`. OpenKruise uses
+`ResourceUnits` from `pkg/sandboxresource/kubernetes` to read each regular
+container's requests and limits in millicores and bytes. Claim and clone pass the final units
+to the same admission callback after resource overrides and before persistence.
+E2B keeps separate template and instance display rules. Quota admission and
+reconciliation both sum CPU limits and round each memory limit up to MiB
+before summing.
+
+Public Sandbox IDs must be globally unique, immutable and never reused.
+The standard short ID generator assigns a fresh ID at each delivery.
+The legacy OpenKruise `namespace--name` format repeats an ID when a name
+is reused in the same namespace. Operators retaining that format for
+compatibility accept the risk that an old ID can address a new instance.
+
 ## System Kubernetes dependencies
 
 Sandbox-manager assembles API-key storage and short ID Lease allocation in

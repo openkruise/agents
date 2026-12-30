@@ -19,27 +19,9 @@ package infra
 import (
 	"time"
 
-	claim "github.com/openkruise/agents/pkg/lifecycle/claim"
+	"github.com/openkruise/agents/pkg/sandboxresource"
 	"github.com/openkruise/agents/pkg/templatebuild"
 	"github.com/openkruise/agents/pkg/utils/timeout"
-)
-
-// The neutral claim metrics and admission types are defined once in
-// pkg/lifecycle/claim so the claim engine and the independent Sandbox
-// controller can share them without depending on sandbox-manager. These aliases
-// keep the established infra.* names for sandbox-manager callers.
-type (
-	SandboxAdmission      = claim.SandboxAdmission
-	PickSandboxFailure    = claim.PickSandboxFailure
-	LockType              = claim.LockType
-	SandboxCreationResult = claim.SandboxCreationResult
-)
-
-const (
-	SandboxAdmissionReleaseTimeout = claim.SandboxAdmissionReleaseTimeout
-	LockTypeCreate                 = claim.LockTypeCreate
-	LockTypeUpdate                 = claim.LockTypeUpdate
-	LockTypeSpeculate              = claim.LockTypeSpeculate
 )
 
 type TemplateBuild struct {
@@ -60,7 +42,7 @@ type TemplateBuild struct {
 	// FinishedAt is the terminal BuildReady condition transition time;
 	// nil while the Build is unfinished or no transition is recorded.
 	FinishedAt *time.Time
-	Resources  []ResourceUnit
+	Resources  []sandboxresource.ResourceUnit
 }
 
 type OpenKruiseTemplateBuildOptions struct {
@@ -106,26 +88,11 @@ type TemplateEntry struct {
 	BuildCount  int
 }
 
-// ResourceUnit describes an independently sized part of a template.
-// Name is optional. Requests and limits may be specified independently.
-type ResourceUnit struct {
-	Name     string
-	Requests ResourceAmounts
-	Limits   ResourceAmounts
-}
-
-// ResourceAmounts holds non-negative template quantities. Zero means unspecified.
-type ResourceAmounts struct {
-	CPUMilli    int64
-	MemoryBytes int64
-	DiskBytes   int64
-}
-
 // TemplateInfo describes a template without exposing the backend workload.
 type TemplateInfo struct {
 	Namespace   string
 	Name        string
-	Resources   []ResourceUnit
+	Resources   []sandboxresource.ResourceUnit
 	CreatedAt   time.Time
 	Terminating bool
 }
@@ -196,7 +163,7 @@ type OpenKruiseCreateOptions struct {
 	// ReserveFailedSandboxFor controls OpenKruise failed-instance handling for
 	// this attempt. Nil adopts the backend default.
 	//   nil                         — backend default
-	//   negative                    — reserve forever
+	//   negative                    — retain without adding a deadline
 	//   positive                    — reserve for that duration, then delete
 	//   zero                        — delete immediately
 	ReserveFailedSandboxFor *time.Duration `json:"reserveFailedSandboxFor"`
@@ -214,10 +181,8 @@ type CreateSandboxOptions struct {
 	Namespace string
 	User      string
 	Source    string
-	// ControlPlaneSource identifies the caller for operation metrics.
-	ControlPlaneSource string
 	// Admission optionally reserves quota before persistence.
-	Admission *SandboxAdmission `json:"-"`
+	Admission *sandboxresource.SandboxAdmission `json:"-"`
 	// Metadata carries user-visible key/value data propagated to the instance.
 	// The implementation maps it onto its own backend storage; callers never
 	// receive a mutable backend object. Protected identity and credential keys

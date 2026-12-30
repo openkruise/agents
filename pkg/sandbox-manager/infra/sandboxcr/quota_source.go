@@ -18,13 +18,14 @@ package sandboxcr
 
 import (
 	"context"
+	"slices"
 
 	toolscache "k8s.io/client-go/tools/cache"
 
 	"github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/cache"
-	"github.com/openkruise/agents/pkg/lifecycle/claim"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
+	k8sresource "github.com/openkruise/agents/pkg/sandboxresource/kubernetes"
 	"github.com/openkruise/agents/pkg/sandboxtemplate"
 	"github.com/openkruise/agents/pkg/utils"
 )
@@ -105,7 +106,10 @@ func quotaEventFromUpdateObject(oldObj, newObj any) (infra.QuotaSandboxEvent, bo
 		return infra.QuotaSandboxEvent{}, false
 	}
 	oldSnapshot, oldOK := quotaSnapshotFromSandbox(sandboxFromQuotaEvent(oldObj, false))
-	if oldOK && oldSnapshot == event.Snapshot {
+	current := event.Snapshot
+	if oldOK && oldSnapshot.Owner == current.Owner && oldSnapshot.AllocationID == current.AllocationID &&
+		oldSnapshot.Live == current.Live && oldSnapshot.Running == current.Running &&
+		slices.Equal(oldSnapshot.Resources, current.Resources) {
 		return infra.QuotaSandboxEvent{}, false
 	}
 	return event, true
@@ -136,10 +140,10 @@ func quotaSnapshotFromSandbox(sbx *v1alpha1.Sandbox) (infra.QuotaSandboxSnapshot
 	}
 	live := utils.IsLiveForQuota(sbx)
 	return infra.QuotaSandboxSnapshot{
-		Owner:      sbx.GetAnnotations()[v1alpha1.AnnotationOwner],
-		LockString: quotaLockStringOf(sbx),
-		Resource:   quotaSandboxResourceOf(sbx),
-		Live:       live,
+		Owner:        sbx.GetAnnotations()[v1alpha1.AnnotationOwner],
+		AllocationID: quotaLockStringOf(sbx),
+		Resources:    k8sresource.ResourceUnits(sbx.Spec.Template),
+		Live:         live,
 		// Do not change this predicate during the refactor.
 		Running: live && !sbx.Spec.Paused,
 	}, true
@@ -150,11 +154,4 @@ func quotaLockStringOf(sbx *v1alpha1.Sandbox) string {
 		return ""
 	}
 	return sbx.GetAnnotations()[v1alpha1.AnnotationLock]
-}
-
-func quotaSandboxResourceOf(sbx *v1alpha1.Sandbox) infra.SandboxResource {
-	if sbx == nil {
-		return infra.SandboxResource{}
-	}
-	return claim.GetResource(sbx)
 }

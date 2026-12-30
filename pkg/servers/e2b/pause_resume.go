@@ -29,7 +29,6 @@ import (
 	"k8s.io/klog/v2"
 	"k8s.io/utils/ptr"
 
-	cacheutils "github.com/openkruise/agents/pkg/cache/utils"
 	"github.com/openkruise/agents/pkg/pausedretention"
 	sandboxmanager "github.com/openkruise/agents/pkg/sandbox-manager"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
@@ -65,7 +64,7 @@ func (sc *Controller) PauseSandbox(r *http.Request) (web.ApiResponse[struct{}], 
 	pauseOpts := buildPauseOptions(ctx, sbx, now, headerRetention, reservePausedFor)
 	if err := sc.manager.PauseSandbox(ctx, sbx, pauseOpts); err != nil {
 		return web.ApiResponse[struct{}]{}, withSandboxResourceContext(&web.ApiError{
-			Code:    pauseSandboxErrorCode(err),
+			Code:    pauseResumeErrorCode(err),
 			Message: fmt.Sprintf("Failed to pause sandbox: %v", err),
 		}, sbx)
 	}
@@ -75,29 +74,18 @@ func (sc *Controller) PauseSandbox(r *http.Request) (web.ApiResponse[struct{}], 
 	}, nil
 }
 
-func pauseSandboxErrorCode(err error) int {
+// Pause and legacy Resume report both invalid state and competing operations
+// as 409. Connect only maps invalid state to 400 and leaves the latter at 500.
+func pauseResumeErrorCode(err error) int {
 	if apierrors.IsNotFound(err) {
 		return http.StatusNotFound
 	}
-	if managererrors.GetErrCode(err) == managererrors.ErrorConflict ||
-		errors.Is(err, cacheutils.ErrWaitTaskConflict) {
+	switch managererrors.GetErrCode(err) {
+	case managererrors.ErrorConflict, managererrors.ErrorOperationInProgress:
 		return http.StatusConflict
+	default:
+		return http.StatusInternalServerError
 	}
-	return http.StatusInternalServerError
-}
-
-// resumeSandboxErrorCode mirrors pauseSandboxErrorCode. The E2B /resume spec
-// permits 401 / 404 / 409 / 500 (no 400), so non-pausable / non-resumable
-// state errors from the infra layer surface as 409 rather than 400.
-func resumeSandboxErrorCode(err error) int {
-	if apierrors.IsNotFound(err) {
-		return http.StatusNotFound
-	}
-	if managererrors.GetErrCode(err) == managererrors.ErrorConflict ||
-		errors.Is(err, cacheutils.ErrWaitTaskConflict) {
-		return http.StatusConflict
-	}
-	return http.StatusInternalServerError
 }
 
 func resolvePersistedPauseRetention(ctx context.Context, info infra.SandboxInfo) (time.Duration, *string) {
@@ -183,7 +171,7 @@ func (sc *Controller) ResumeSandbox(r *http.Request) (web.ApiResponse[struct{}],
 	resumed, err := sc.manager.ResumeSandbox(ctx, sbx, resumeOpts)
 	if err != nil {
 		return web.ApiResponse[struct{}]{}, withSandboxResourceContext(&web.ApiError{
-			Code:    resumeSandboxErrorCode(err),
+			Code:    pauseResumeErrorCode(err),
 			Message: fmt.Sprintf("Failed to resume sandbox: %v", err),
 		}, sbx)
 	}

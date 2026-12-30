@@ -19,6 +19,8 @@ package claim
 import (
 	"math"
 	"time"
+
+	"github.com/openkruise/agents/pkg/lifecycle"
 )
 
 var (
@@ -27,15 +29,11 @@ var (
 	DefaultClaimTimeout = time.Minute
 	// DefaultReserveFailedSandboxFor is the backend default for how long a
 	// failed sandbox is kept before deletion.
-	DefaultReserveFailedSandboxFor = ReserveFailedSandboxNever
+	DefaultReserveFailedSandboxFor = lifecycle.ReserveFailedSandboxNever
 	// DefaultCleanupTimeout bounds the detached context used to clean up or
 	// reserve a failed sandbox after a claim error.
 	DefaultCleanupTimeout = 30 * time.Second
 )
-
-// quotaReleaseTimeout bounds the detached context used to release admission
-// after a failed claim so a slow quota backend cannot block cleanup.
-const quotaReleaseTimeout = SandboxAdmissionReleaseTimeout
 
 // CSIMountCountLimit caps the number of CSI mounts allowed in a single batch.
 // It defaults to math.MaxInt (no limit). Tests lower it to exercise the guard.

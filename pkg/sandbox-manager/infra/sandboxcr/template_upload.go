@@ -36,7 +36,7 @@ import (
 
 	api "github.com/openkruise/agents/api/v1alpha1"
 	cacheutils "github.com/openkruise/agents/pkg/cache/utils"
-	"github.com/openkruise/agents/pkg/sandbox-manager/consts"
+	"github.com/openkruise/agents/pkg/lifecycle"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandboxobservation"
 	"github.com/openkruise/agents/pkg/sandboxroute"
@@ -248,7 +248,7 @@ func (s *templateUploadSandbox) waitForReadySandbox(ctx context.Context) error {
 	}
 	task := s.infra.Cache.NewBuildSandboxReadyTask(ctx, box)
 	// The upload request owns the deadline, including runtime initialization.
-	ready, err := task.WaitForObject(box, consts.DefaultWaitReadyTimeout)
+	ready, err := task.WaitForObject(box, lifecycle.DefaultWaitReadyTimeout)
 	if errors.Is(err, cacheutils.ErrWaitNotSatisfied) {
 		return s.uploadTimeout(ctx, errors.Join(err, context.DeadlineExceeded))
 	}

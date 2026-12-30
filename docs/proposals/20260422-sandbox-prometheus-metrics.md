@@ -407,7 +407,7 @@ sandbox-manager is an optional layer above agent-sandbox-controller. Since the c
 layer, every instance it alone handles belongs to it, and the label marks only the exception.
 
 - The label is written on the claimed sandbox by `TryClaimSandbox` (hot-start and cold-start alike) and on the new CR by Clone. Its values are the `source` values, `e2b` and `k8s`.
-- The driving control plane is passed explicitly through `ClaimSandboxOptions.ControlPlaneSource` / `CloneSandboxOptions.ControlPlaneSource`: sandbox-manager passes `e2b`, the SandboxClaim controller passes `k8s`.
+- The OpenKruise backend sets `e2b` for sandbox-manager claims and clones. The independent SandboxClaim controller passes `k8s` to the native claim engine.
 - An absent or unknown value is treated as `k8s`. SandboxSet pool replenishment does not write the label, so a pooled CR starts out attributed to the controller.
 - The label controls Claim/Create attribution, not lifecycle metrics. The controller records pause, resume and delete completions for all instances, including those labelled `e2b`; gauges stay unconditional.
 - Create uses creation origin rather than current lifecycle ownership: `source=e2b` skips controller Create only when `claim-method` is not `hot-start`. Clone clears `claim-method`, including values injected by a modifier or post-processing hook, because cloning is a creation, not a pool claim.

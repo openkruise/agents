@@ -32,6 +32,7 @@ import (
 	"github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/cache"
 	"github.com/openkruise/agents/pkg/identity"
+	"github.com/openkruise/agents/pkg/sandboxobservation"
 	"github.com/openkruise/agents/pkg/tracing"
 	"github.com/openkruise/agents/pkg/utils/expectations"
 	"github.com/openkruise/agents/pkg/utils/logs"
@@ -126,7 +127,7 @@ func (s *Sandbox) Kill(ctx context.Context) error {
 
 func (s *Sandbox) SetTimeout(opts timeout.Options) { ApplyTimeout(s.Sandbox, opts) }
 
-func (s *Sandbox) GetTimeout() timeout.Options { return timeout.GetTimeoutFromSandbox(s.Sandbox) }
+func (s *Sandbox) GetTimeout() timeout.Options { return sandboxobservation.Timeout(s.Sandbox) }
 
 func (s *Sandbox) EnableWakeOnIngressTraffic(pauseTimeout time.Duration) {
 	EnableWakeOnIngressTraffic(s.Sandbox, pauseTimeout)
@@ -147,8 +148,6 @@ func (s *Sandbox) SetPodAnnotations(annotations map[string]string) {
 func (s *Sandbox) SetImage(image string) { SetImage(s.Sandbox, image) }
 
 func (s *Sandbox) GetImage() string { return GetImage(s.Sandbox) }
-
-func (s *Sandbox) GetResource() SandboxResource { return GetResource(s.Sandbox) }
 
 // SetResources applies in-place resource resize to the first container.
 func (s *Sandbox) SetResources(requests, limits corev1.ResourceList) error {
@@ -485,13 +484,4 @@ func GetImage(sbx *v1alpha1.Sandbox) string {
 		return sbx.Spec.Template.Spec.Containers[0].Image
 	}
 	return ""
-}
-
-// GetResource summarizes the sandbox's CPU/memory/disk footprint from its pod
-// template containers.
-func GetResource(sbx *v1alpha1.Sandbox) SandboxResource {
-	if sbx.Spec.Template == nil {
-		return SandboxResource{}
-	}
-	return CalculateResourceFromContainers(sbx.Spec.Template.Spec.Containers)
 }

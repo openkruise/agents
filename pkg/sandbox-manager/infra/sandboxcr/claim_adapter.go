@@ -25,10 +25,12 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/utils/ptr"
 
+	"github.com/openkruise/agents/api/v1alpha1"
 	infracache "github.com/openkruise/agents/pkg/cache"
 	"github.com/openkruise/agents/pkg/lifecycle/claim"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
+	"github.com/openkruise/agents/pkg/sandboxresource"
 	"github.com/openkruise/agents/pkg/utils/runtime/config"
 )
 
@@ -63,7 +65,7 @@ func (i *Infra) claimOptions(ctx context.Context, opts infra.CreateSandboxOption
 		Namespace:                  opts.Namespace,
 		User:                       opts.User,
 		Template:                   opts.Source,
-		ControlPlaneSource:         opts.ControlPlaneSource,
+		ControlPlaneSource:         v1alpha1.SandboxSourceE2B,
 		UserMetadataKeys:           claim.BuildUserMetadataKeys(opts.OpenKruise.Labels, nil),
 		Admission:                  opts.Admission,
 		ReserveFailedSandboxFor:    opts.OpenKruise.ReserveFailedSandboxFor,
@@ -139,19 +141,19 @@ func parseQuantityMap(values map[string]string) (corev1.ResourceList, error) {
 // intercept creation.
 var DefaultCreateSandbox = claim.CreateSandbox
 
-// waitForSandboxReady delegates to the neutral engine and copies the refreshed
+// waitForSandboxReady delegates to the native engine and copies the refreshed
 // CR back onto the sandboxcr wrapper so subsequent clone steps observe the
 // ready pod's capabilities (see the transport-resolution ordering in tryCloneSandbox).
-func waitForSandboxReady(ctx context.Context, sbx *Sandbox, waitReadyTimeout time.Duration, cache infracache.Provider, observeCreation bool) (time.Duration, *infra.SandboxCreationResult, error) {
+func waitForSandboxReady(ctx context.Context, sbx *Sandbox, waitReadyTimeout time.Duration, cache infracache.Provider, observeCreation bool) (time.Duration, *claim.SandboxCreationResult, error) {
 	view := claim.NewSandbox(sbx.Sandbox, sbx.Cache)
 	cost, creation, err := claim.WaitForSandboxReady(ctx, view, waitReadyTimeout, cache, observeCreation)
 	sbx.Sandbox = view.Sandbox
 	return cost, creation, err
 }
 
-// clearFailedSandbox delegates cleanup/reserve of a failed clone to the neutral
+// clearFailedSandbox delegates cleanup/reserve of a failed clone to the native
 // engine so both paths share one admission-release and retention policy.
-func clearFailedSandbox(ctx context.Context, sbx *Sandbox, err error, reserveFor *time.Duration, admission *infra.SandboxAdmission, lockString string) error {
+func clearFailedSandbox(ctx context.Context, sbx *Sandbox, err error, reserveFor *time.Duration, admission *sandboxresource.SandboxAdmission, lockString string) error {
 	if sbx == nil {
 		return err
 	}

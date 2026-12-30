@@ -618,10 +618,6 @@ func (m *SandboxManager) Stop(ctx context.Context) {
 	}
 }
 
-func (m *SandboxManager) GetInfra() infra.Infrastructure {
-	return m.infra
-}
-
 func (m *SandboxManager) IsPrimary() bool {
 	if m == nil || m.primary == nil {
 		return true

@@ -22,8 +22,6 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
-
-	"github.com/openkruise/agents/api/v1alpha1"
 )
 
 // The SandboxState constants mirror the upstream E2B API state schema, which
@@ -176,8 +174,19 @@ type InplaceUpdateResourcesExtension struct {
 	Limits   corev1.ResourceList
 }
 
+// CSIMountConfig is the JSON value accepted by the E2B CSI extension.
+type CSIMountConfig struct {
+	MountID   string `json:"mountID,omitempty"`
+	PvName    string `json:"pvName"`
+	MountPath string `json:"mountPath"`
+	SubPath   string `json:"subPath,omitempty"`
+	ReadOnly  bool   `json:"readOnly,omitempty"`
+	// Attributes are persisted with the mount. Do not include credentials.
+	Attributes map[string]string `json:"attributes,omitempty"`
+}
+
 type CSIMountExtension struct {
-	MountConfigs []v1alpha1.CSIMountConfig `json:"mountConfigs"` // list of CSI mount configurations
+	MountConfigs []CSIMountConfig `json:"mountConfigs"` // list of CSI mount configurations
 }
 
 // SandboxMetadata represents metadata for a sandbox

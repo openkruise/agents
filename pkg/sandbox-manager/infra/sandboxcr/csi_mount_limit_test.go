@@ -39,6 +39,7 @@ import (
 	"github.com/openkruise/agents/pkg/sandbox-manager/config"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
+	runtimeconfig "github.com/openkruise/agents/pkg/utils/runtime/config"
 )
 
 func withCSIMountCountLimit(t *testing.T, limit int) {
@@ -48,8 +49,8 @@ func withCSIMountCountLimit(t *testing.T, limit int) {
 	t.Cleanup(func() { claim.CSIMountCountLimit = orig })
 }
 
-func csiMountOptionsWithCount(n int) *config.CSIMountOptions {
-	return &config.CSIMountOptions{MountOptionList: make([]config.MountConfig, n)}
+func csiMountOptionsWithCount(n int) *runtimeconfig.CSIMountOptions {
+	return &runtimeconfig.CSIMountOptions{MountOptionList: make([]runtimeconfig.MountConfig, n)}
 }
 
 func csiMountConfigAnnotation(t *testing.T, n int) string {
@@ -70,13 +71,13 @@ func TestValidateAndInitClaimOptions_CSIMountLimit(t *testing.T) {
 	base := claim.Options{
 		User:        "test-user",
 		Template:    "test-template",
-		InitRuntime: &config.InitRuntimeOptions{},
+		InitRuntime: &runtimeconfig.InitRuntimeOptions{},
 	}
 
 	tests := []struct {
 		name      string
 		limit     int
-		mount     *config.CSIMountOptions
+		mount     *runtimeconfig.CSIMountOptions
 		wantError bool
 	}{
 		{name: "max int limit allows 11 mounts", limit: math.MaxInt, mount: csiMountOptionsWithCount(11)},

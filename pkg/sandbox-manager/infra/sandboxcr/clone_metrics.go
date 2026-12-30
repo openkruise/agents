@@ -21,7 +21,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
+	"github.com/openkruise/agents/pkg/lifecycle/claim"
 )
 
 // CloneAttemptMetrics is the implementation-level recording of one clone
@@ -38,7 +38,7 @@ type CloneAttemptMetrics struct {
 	CSIMount        time.Duration
 	Total           time.Duration
 	LastError       error
-	CreationResults []infra.SandboxCreationResult
+	CreationResults []claim.SandboxCreationResult
 }
 
 // Merge accumulates per-attempt durations from src into m. Retries and

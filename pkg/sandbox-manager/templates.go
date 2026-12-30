@@ -25,7 +25,7 @@ import (
 	"github.com/distribution/reference"
 	"k8s.io/klog/v2"
 
-	"github.com/openkruise/agents/pkg/sandbox-manager/consts"
+	"github.com/openkruise/agents/pkg/lifecycle"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/templatebuild"
@@ -92,7 +92,7 @@ func (m *SandboxManager) PrepareTemplateUpload(ctx context.Context, namespace, n
 		return "", "", managererrors.ErrTemplateBuildUnsupported
 	}
 	// Upload preparation includes a cold start of the Build Sandbox.
-	ctx, cancel := context.WithTimeout(ctx, consts.DefaultWaitReadyTimeout)
+	ctx, cancel := context.WithTimeout(ctx, lifecycle.DefaultWaitReadyTimeout)
 	defer cancel()
 	start := time.Now()
 	route, err := provider.PrepareBuildSandboxForUpload(ctx, namespace, name)

@@ -25,7 +25,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -43,11 +42,8 @@ import (
 	"github.com/openkruise/agents/api/v1alpha1"
 	infracache "github.com/openkruise/agents/pkg/cache"
 	"github.com/openkruise/agents/pkg/cache/cachetest"
-	"github.com/openkruise/agents/pkg/cache/controllers"
-	"github.com/openkruise/agents/pkg/lifecycle/claim"
 	"github.com/openkruise/agents/pkg/sandbox-manager/config"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
-	"github.com/openkruise/agents/pkg/sandbox-manager/infra/sandboxcr"
 	crroute "github.com/openkruise/agents/pkg/sandboxroute/projection"
 	"github.com/openkruise/agents/pkg/servers/e2b/adapters"
 	"github.com/openkruise/agents/pkg/servers/e2b/models"
@@ -369,40 +365,6 @@ func TestTemplateBuildAPIError(t *testing.T) {
 
 func TestTemplateBuildCreateDispatch(t *testing.T) {
 	runtimeURL, snapshotInit := testutils.NewInitRecorder(t, nil)
-	var mockMu sync.Mutex
-	var currentMock *controllers.MockManager
-	original := sandboxcr.DefaultCreateSandbox
-	claimOriginal := claim.DefaultCreateSandbox
-	createStub := func(ctx context.Context, sbx *v1alpha1.Sandbox, c client.Client) (*v1alpha1.Sandbox, error) {
-		if sbx.Name == "" {
-			sbx.Name = sbx.GenerateName + uuid.NewString()[:8]
-		}
-		sbx.UID = types.UID(uuid.NewString())
-		sbx.Annotations[v1alpha1.AnnotationRuntimeURL] = runtimeURL
-		created, err := original(ctx, sbx, c)
-		if err != nil {
-			return nil, err
-		}
-		created.Status = v1alpha1.SandboxStatus{Phase: v1alpha1.SandboxRunning, ObservedGeneration: created.Generation, Conditions: []metav1.Condition{{Type: string(v1alpha1.SandboxConditionReady), Status: metav1.ConditionTrue}}, PodInfo: v1alpha1.PodInfo{PodIP: "1.2.3.4"}}
-		if err := c.Status().Update(ctx, created); err != nil {
-			return nil, err
-		}
-		// The ready wait resolves through the mock wait simulation; the
-		// sandbox is created mid-request, so register it from here.
-		mockMu.Lock()
-		mock := currentMock
-		mockMu.Unlock()
-		if mock != nil {
-			mock.AddWaitReconcileKey(created)
-		}
-		return created, nil
-	}
-	sandboxcr.DefaultCreateSandbox = createStub
-	claim.DefaultCreateSandbox = createStub
-	t.Cleanup(func() {
-		sandboxcr.DefaultCreateSandbox = original
-		claim.DefaultCreateSandbox = claimOriginal
-	})
 	tests := []struct {
 		name                                   string
 		captured, pin, pending, withPool, skip bool
@@ -417,10 +379,23 @@ func TestTemplateBuildCreateDispatch(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			sc, c, cleanup := setupWithInfraCache(t, nil, false, func(p infracache.Provider) infracache.Provider {
-				mockMu.Lock()
-				currentMock = p.(*cachetest.Cache).GetMockManager()
-				mockMu.Unlock()
 				return cachetest.InterceptClient(p, interceptor.Funcs{
+					Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+						sbx, ok := obj.(*v1alpha1.Sandbox)
+						if !ok {
+							return c.Create(ctx, obj, opts...)
+						}
+						if sbx.Name == "" {
+							sbx.Name = sbx.GenerateName + uuid.NewString()[:8]
+						}
+						sbx.UID = types.UID(uuid.NewString())
+						sbx.Annotations[v1alpha1.AnnotationRuntimeURL] = runtimeURL
+						if err := c.Create(ctx, sbx, opts...); err != nil {
+							return err
+						}
+						sbx.Status = v1alpha1.SandboxStatus{Phase: v1alpha1.SandboxRunning, ObservedGeneration: sbx.Generation, Conditions: []metav1.Condition{{Type: string(v1alpha1.SandboxConditionReady), Status: metav1.ConditionTrue}}, PodInfo: v1alpha1.PodInfo{PodIP: "1.2.3.4"}}
+						return c.Status().Update(ctx, sbx)
+					},
 					Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
 						if _, ok := obj.(*v1alpha1.SandboxTemplate); ok {
 							return errors.New("delivery must only read the source Build")

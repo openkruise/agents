@@ -28,17 +28,17 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	"k8s.io/klog/v2"
 
-	"github.com/openkruise/agents/api/v1alpha1"
-	"github.com/openkruise/agents/pkg/sandbox-manager/config"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	infraid "github.com/openkruise/agents/pkg/sandbox-manager/infra/id"
 	"github.com/openkruise/agents/pkg/sandbox-manager/quota"
 	quotaspec "github.com/openkruise/agents/pkg/sandbox-manager/quota/spec"
+	"github.com/openkruise/agents/pkg/sandboxresource"
 	"github.com/openkruise/agents/pkg/sandboxroute"
 	"github.com/openkruise/agents/pkg/sandboxstate"
 	"github.com/openkruise/agents/pkg/tracing"
 	"github.com/openkruise/agents/pkg/utils/pagination"
+	"github.com/openkruise/agents/pkg/utils/runtime/config"
 	"github.com/openkruise/agents/pkg/utils/timeout"
 )
 
@@ -58,18 +58,18 @@ type DeleteSandboxOptions struct {
 
 // quotaAdmission builds a SandboxAdmission that enforces the given quota spec via
 // the manager's QuotaEnforcer. Returns nil when enforcement is not applicable.
-func (m *SandboxManager) quotaAdmission(user string, spec *quotaspec.QuotaSpec) *infra.SandboxAdmission {
+func (m *SandboxManager) quotaAdmission(user string, spec *quotaspec.QuotaSpec) *sandboxresource.SandboxAdmission {
 	if m == nil || m.quota == nil || spec == nil || !spec.IsLimited() {
 		return nil
 	}
 	quotaSpec := spec.DeepCopy()
-	return &infra.SandboxAdmission{
-		Acquire: func(ctx context.Context, lockString string, resource infra.SandboxResource) error {
+	return &sandboxresource.SandboxAdmission{
+		Acquire: func(ctx context.Context, allocationID string, resources []sandboxresource.ResourceUnit) error {
 			err := m.quota.Acquire(ctx, quota.AcquireRequest{
 				User:       user,
-				LockString: lockString,
+				LockString: allocationID,
 				Quota:      quotaSpec,
-				Footprint:  quota.FootprintFromResource(resource),
+				Footprint:  quota.FootprintFromResources(resources),
 				Scopes:     []quotaspec.QuotaScope{quotaspec.ScopeRunning},
 			})
 			if errors.Is(err, quota.ErrQuotaExceeded) {
@@ -77,8 +77,8 @@ func (m *SandboxManager) quotaAdmission(user string, spec *quotaspec.QuotaSpec) 
 			}
 			return err
 		},
-		Release: func(ctx context.Context, lockString string) error {
-			return m.quota.Release(ctx, quota.ReleaseRequest{User: user, LockString: lockString})
+		Release: func(ctx context.Context, allocationID string) error {
+			return m.quota.Release(ctx, quota.ReleaseRequest{User: user, LockString: allocationID})
 		},
 	}
 }
@@ -94,7 +94,7 @@ func (m *SandboxManager) releaseQuotaAfterDelete(ctx context.Context, sbx infra.
 	if allocationID == "" {
 		return
 	}
-	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), infra.SandboxAdmissionReleaseTimeout)
+	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sandboxresource.ReleaseTimeout)
 	defer cancel()
 	if err := m.quota.Release(releaseCtx, quota.ReleaseRequest{User: user, LockString: allocationID}); err != nil {
 		klog.FromContext(releaseCtx).Error(err, "failed to release quota after accepted sandbox delete", "owner", user, "lockString", allocationID)
@@ -111,7 +111,6 @@ func (m *SandboxManager) CreateSandbox(ctx context.Context, opts CreateSandboxOp
 	request.GenerateID = m.identityGenerator()
 	request.AccessToken = config.NewDefaultAccessToken()
 	request.TrafficAccessTokenValidity = m.trafficTokenOptions.RequestedValidity
-	request.ControlPlaneSource = v1alpha1.SandboxSourceE2B
 
 	sandbox, err := m.infra.CreateSandbox(ctx, request)
 	if err != nil {

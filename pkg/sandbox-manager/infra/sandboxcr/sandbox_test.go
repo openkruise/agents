@@ -30,7 +30,6 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -252,7 +251,7 @@ func TestSandbox_SaveTimeoutWithPolicy(t *testing.T) {
 
 			var updated v1alpha1.Sandbox
 			require.NoError(t, fc.Get(t.Context(), client.ObjectKeyFromObject(sbx), &updated))
-			assert.True(t, timeout.Equal(tt.expectTimeout, timeout.GetTimeoutFromSandbox(&updated)))
+			assert.True(t, timeout.Equal(tt.expectTimeout, sandboxobservation.Timeout(&updated)))
 			if tt.wantRetention == "" {
 				assert.NotContains(t, updated.Annotations, retentionKey)
 			} else {
@@ -371,7 +370,7 @@ func TestSandbox_SaveTimeoutWithPolicy_OnConflict(t *testing.T) {
 
 	var updated v1alpha1.Sandbox
 	require.NoError(t, fc.Get(t.Context(), types.NamespacedName{Namespace: sbx.Namespace, Name: sbx.Name}, &updated))
-	assert.True(t, timeout.Equal(requested, timeout.GetTimeoutFromSandbox(&updated)))
+	assert.True(t, timeout.Equal(requested, sandboxobservation.Timeout(&updated)))
 }
 
 type countingReader struct {
@@ -743,169 +742,6 @@ func TestSandbox_GetTemplate(t *testing.T) {
 			if got := s.GetTemplate(); got != tt.want {
 				t.Errorf("GetTemplate() = %v, want %v", got, tt.want)
 			}
-		})
-	}
-}
-
-func TestSandbox_GetResource(t *testing.T) {
-	cpuQuantity1, _ := resource.ParseQuantity("1000m")
-	cpuQuantity2, _ := resource.ParseQuantity("500m")
-	memoryQuantity1, _ := resource.ParseQuantity("1024Mi")
-	memoryQuantity2, _ := resource.ParseQuantity("512Mi")
-
-	tests := []struct {
-		name string
-		pod  *corev1.Pod
-		want infra.SandboxResource
-	}{
-		{
-			name: "single container with resources",
-			pod: &corev1.Pod{
-				Spec: corev1.PodSpec{
-					Containers: []corev1.Container{
-						{
-							Resources: corev1.ResourceRequirements{
-								Requests: corev1.ResourceList{
-									corev1.ResourceCPU:    cpuQuantity1,
-									corev1.ResourceMemory: memoryQuantity1,
-								},
-							},
-						},
-					},
-				},
-			},
-			want: infra.SandboxResource{
-				Requests: infra.ResourceList{
-					CPUMilli: 1000,
-					MemoryMB: 1024,
-				},
-			},
-		},
-		{
-			name: "requests and limits are reported separately",
-			pod: &corev1.Pod{
-				Spec: corev1.PodSpec{
-					Containers: []corev1.Container{{
-						Resources: corev1.ResourceRequirements{
-							Requests: corev1.ResourceList{
-								corev1.ResourceCPU:    resource.MustParse("500m"),
-								corev1.ResourceMemory: resource.MustParse("512Mi"),
-							},
-							Limits: corev1.ResourceList{
-								corev1.ResourceCPU:    resource.MustParse("1500m"),
-								corev1.ResourceMemory: resource.MustParse("1537Mi"),
-							},
-						},
-					}},
-				},
-			},
-			want: infra.SandboxResource{
-				Requests: infra.ResourceList{
-					CPUMilli: 500,
-					MemoryMB: 512,
-				},
-				Limits: infra.ResourceList{
-					CPUMilli: 1500,
-					MemoryMB: 1537,
-				},
-			},
-		},
-		{
-			name: "request memory floors while limit memory ceilings",
-			pod: &corev1.Pod{
-				Spec: corev1.PodSpec{
-					Containers: []corev1.Container{{
-						Resources: corev1.ResourceRequirements{
-							Requests: corev1.ResourceList{
-								corev1.ResourceMemory: *resource.NewQuantity(1024*1024+1, resource.BinarySI),
-							},
-							Limits: corev1.ResourceList{
-								corev1.ResourceMemory: *resource.NewQuantity(1024*1024+1, resource.BinarySI),
-							},
-						},
-					}},
-				},
-			},
-			want: infra.SandboxResource{
-				Requests: infra.ResourceList{
-					MemoryMB: 1,
-				},
-				Limits: infra.ResourceList{
-					MemoryMB: 2,
-				},
-			},
-		},
-		{
-			name: "multiple containers with resources",
-			pod: &corev1.Pod{
-				Spec: corev1.PodSpec{
-					Containers: []corev1.Container{
-						{
-							Resources: corev1.ResourceRequirements{
-								Requests: corev1.ResourceList{
-									corev1.ResourceCPU:              cpuQuantity1,
-									corev1.ResourceMemory:           memoryQuantity1,
-									corev1.ResourceEphemeralStorage: resource.MustParse("1Gi"),
-								},
-								Limits: corev1.ResourceList{
-									corev1.ResourceMemory:           resource.MustParse("0"),
-									corev1.ResourceEphemeralStorage: resource.MustParse("2Gi"),
-								},
-							},
-						},
-						{
-							Resources: corev1.ResourceRequirements{
-								Requests: corev1.ResourceList{
-									corev1.ResourceCPU:              cpuQuantity2,
-									corev1.ResourceMemory:           memoryQuantity2,
-									corev1.ResourceEphemeralStorage: resource.MustParse("256Mi"),
-								},
-							},
-						},
-					},
-				},
-			},
-			want: infra.SandboxResource{
-				Requests: infra.ResourceList{
-					CPUMilli:   1500,
-					MemoryMB:   1536,
-					DiskSizeMB: 1280,
-				},
-				Limits: infra.ResourceList{DiskSizeMB: 2048},
-			},
-		},
-		{
-			name: "no containers",
-			pod: &corev1.Pod{
-				Spec: corev1.PodSpec{
-					Containers: []corev1.Container{},
-				},
-			},
-			want: infra.SandboxResource{},
-		},
-		{
-			name: "containers without resources",
-			pod: &corev1.Pod{
-				Spec: corev1.PodSpec{
-					Containers: []corev1.Container{
-						{
-							Resources: corev1.ResourceRequirements{
-								Requests: corev1.ResourceList{},
-							},
-						},
-					},
-				},
-			},
-			want: infra.SandboxResource{},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			s := AsSandbox(ConvertPodToSandboxCR(tt.pod), nil)
-			got := s.GetResource()
-			assert.Equal(t, tt.want.Requests, got.Requests)
-			assert.Equal(t, tt.want.Limits, got.Limits)
 		})
 	}
 }

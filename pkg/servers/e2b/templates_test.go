@@ -232,7 +232,7 @@ func TestDeleteTemplate(t *testing.T) {
 			}
 			var lookupCache *templateLookupTestCache
 			if tt.templateLookupError != nil {
-				instance := controller.manager.GetInfra().(*sandboxcr.Infra)
+				instance := getTestBackend(controller)
 				lookupCache = &templateLookupTestCache{Provider: instance.Cache, templateErr: tt.templateLookupError}
 				instance.Cache = lookupCache
 			}
@@ -762,7 +762,7 @@ func TestGetTemplate(t *testing.T) {
 			}
 
 			if tt.cacheErr != nil {
-				instance := controller.manager.GetInfra().(*sandboxcr.Infra)
+				instance := getTestBackend(controller)
 				instance.Cache = &templateViewCacheSpy{Provider: instance.Cache, pickErr: tt.cacheErr}
 			}
 			req := NewRequest(t, nil, nil, map[string]string{

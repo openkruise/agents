@@ -188,7 +188,7 @@ func wakeTimeout(box *agentsv1alpha1.Sandbox) *timeout.Options {
 	}
 	now := time.Now()
 	// Direct creations keep an absent shutdown deadline, regardless of retention.
-	opts := &timeout.Options{ShutdownTime: timeout.GetTimeoutFromSandbox(box).ShutdownTime}
+	opts := &timeout.Options{ShutdownTime: sandboxobservation.Timeout(box).ShutdownTime}
 	_, hasRetention := box.Annotations[agentsv1alpha1.AnnotationReservePausedSandboxDuration]
 	if utils.IsSandboxDelivered(box) || (hasRetention && box.Spec.ShutdownTime != nil) {
 		opts.ShutdownTime = pausedretention.PausedShutdownTime(now, timeout.ForeverReservePausedSandboxDuration)

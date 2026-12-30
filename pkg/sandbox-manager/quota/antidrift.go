@@ -60,7 +60,7 @@ type AntiDriftDriver struct {
 	subscription infra.QuotaSandboxSubscription
 	// runDone closes when the background loop exits, allowing Stop to wait.
 	runDone chan struct{}
-	// eventQueue coalesces quota events by owner and lock string.
+	// eventQueue coalesces quota events by owner and allocation ID.
 	eventQueue *workqueue.Typed[string]
 	// eventWorkerDone closes when the event worker exits, allowing Stop to wait.
 	eventWorkerDone chan struct{}
@@ -68,7 +68,7 @@ type AntiDriftDriver struct {
 	cycleCancel context.CancelFunc
 	// seenLeaked tracks backend entries missing from observed state until grace expires.
 	seenLeaked map[string]leakedObservation
-	// pendingEvents stores the latest event payload for each queued owner and lock string.
+	// pendingEvents stores the latest event payload for each queued owner and allocation ID.
 	pendingEvents map[string]infra.QuotaSandboxEvent
 	// limitedOwners is a small event-path cache to skip unlimited owners.
 	limitedOwners map[string]struct{}
@@ -325,15 +325,15 @@ func (d *AntiDriftDriver) reconcileLimitedSubject(ctx context.Context, subject q
 	nextLeaked := map[string]leakedObservation{}
 	// Phase 1: every observed live Sandbox must have a matching backend entry.
 	for _, snapshot := range liveSandboxes {
-		lockString := snapshot.LockString
-		if lockString == "" {
+		allocationID := snapshot.AllocationID
+		if allocationID == "" {
 			continue
 		}
-		observedLiveSandboxes[lockString] = struct{}{}
+		observedLiveSandboxes[allocationID] = struct{}{}
 
 		// Missing or stale backend entries are corrected immediately.
 		want := entryForSnapshot(snapshot)
-		have, ok := listedEntries[lockString]
+		have, ok := listedEntries[allocationID]
 		if ok && entriesEqual(have, want) {
 			continue
 		}
@@ -346,7 +346,7 @@ func (d *AntiDriftDriver) reconcileLimitedSubject(ctx context.Context, subject q
 		}
 		if err := d.backend.Acquire(ctx, AcquireParams{
 			User:       user,
-			LockString: lockString,
+			LockString: allocationID,
 			Footprint:  want.Footprint,
 			Scopes:     want.Scopes,
 			Enforce:    false,
@@ -360,8 +360,8 @@ func (d *AntiDriftDriver) reconcileLimitedSubject(ctx context.Context, subject q
 	}
 
 	// Phase 2: backend entries with no observed live Sandbox are possible leaks.
-	for lockString := range listedEntries {
-		if _, ok := observedLiveSandboxes[lockString]; ok {
+	for allocationID := range listedEntries {
+		if _, ok := observedLiveSandboxes[allocationID]; ok {
 			continue
 		}
 		if !d.source.Healthy() {
@@ -369,12 +369,12 @@ func (d *AntiDriftDriver) reconcileLimitedSubject(ctx context.Context, subject q
 		}
 
 		// Missing observed state may be cache lag; release only after a confirmed grace window.
-		obs := d.leakedObservation(user, lockString)
+		obs := d.leakedObservation(user, allocationID)
 		previouslySeen := !obs.firstSeen.IsZero()
 		if obs.firstSeen.IsZero() {
 			obs.firstSeen = now
 		}
-		nextLeaked[lockString] = obs
+		nextLeaked[allocationID] = obs
 
 		if !previouslySeen || now.Sub(obs.firstSeen) < d.cfg.Grace {
 			continue
@@ -384,7 +384,7 @@ func (d *AntiDriftDriver) reconcileLimitedSubject(ctx context.Context, subject q
 			d.clearLeaked()
 			return true, nil
 		}
-		if err := d.backend.Release(ctx, user, lockString); err != nil {
+		if err := d.backend.Release(ctx, user, allocationID); err != nil {
 			antiDriftErrorsTotal.WithLabelValues("release").Inc()
 			if firstErr == nil {
 				firstErr = err
@@ -392,7 +392,7 @@ func (d *AntiDriftDriver) reconcileLimitedSubject(ctx context.Context, subject q
 			continue
 		}
 		// Released entries should not be remembered as leaks in the next pass.
-		delete(nextLeaked, lockString)
+		delete(nextLeaked, allocationID)
 	}
 
 	// Commit leak observations only after this owner was compared successfully.
@@ -492,8 +492,8 @@ func (d *AntiDriftDriver) reconcileQuotaEvent(ctx context.Context, event infra.Q
 	}
 
 	user := event.Snapshot.Owner
-	lockString := event.Snapshot.LockString
-	if user == "" || lockString == "" {
+	allocationID := event.Snapshot.AllocationID
+	if user == "" || allocationID == "" {
 		return
 	}
 	ctx, cancel := context.WithTimeout(ctx, eventReconcileTimeout)
@@ -513,7 +513,7 @@ func (d *AntiDriftDriver) reconcileQuotaEvent(ctx context.Context, event infra.Q
 			d.clearLeaked()
 			return
 		}
-		if err := d.backend.Release(ctx, user, lockString); err != nil {
+		if err := d.backend.Release(ctx, user, allocationID); err != nil {
 			antiDriftErrorsTotal.WithLabelValues("event_release").Inc()
 			antiDriftEventReleaseTotal.WithLabelValues("error").Inc()
 			return
@@ -530,7 +530,7 @@ func (d *AntiDriftDriver) reconcileQuotaEvent(ctx context.Context, event infra.Q
 	want := entryForSnapshot(event.Snapshot)
 	if err := d.backend.Acquire(ctx, AcquireParams{
 		User:       user,
-		LockString: lockString,
+		LockString: allocationID,
 		Footprint:  want.Footprint,
 		Scopes:     want.Scopes,
 		Enforce:    false,
@@ -575,10 +575,10 @@ func (d *AntiDriftDriver) ensureKnownLimited(ctx context.Context, user string) b
 	return true
 }
 
-func (d *AntiDriftDriver) leakedObservation(user, lockString string) leakedObservation {
+func (d *AntiDriftDriver) leakedObservation(user, allocationID string) leakedObservation {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return d.seenLeaked[eventKey(user, lockString)]
+	return d.seenLeaked[eventKey(user, allocationID)]
 }
 
 func (d *AntiDriftDriver) clearLeakedForKey(user string) {
@@ -591,8 +591,8 @@ func (d *AntiDriftDriver) replaceLeakedForKey(user string, leaked map[string]lea
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.deleteLeakedForKeyLocked(user)
-	for lockString, obs := range leaked {
-		d.seenLeaked[eventKey(user, lockString)] = obs
+	for allocationID, obs := range leaked {
+		d.seenLeaked[eventKey(user, allocationID)] = obs
 	}
 }
 
@@ -605,8 +605,8 @@ func (d *AntiDriftDriver) deleteLeakedForKeyLocked(user string) {
 	}
 }
 
-func eventKey(user, lockString string) string {
-	return user + "\x00" + lockString
+func eventKey(user, allocationID string) string {
+	return user + "\x00" + allocationID
 }
 
 func entryForSnapshot(s infra.QuotaSandboxSnapshot) Entry {
@@ -616,7 +616,7 @@ func entryForSnapshot(s infra.QuotaSandboxSnapshot) Entry {
 	}
 	// Snapshot is the quota boundary: Sandbox CR details have already been flattened by infra.
 	return Entry{
-		Footprint: FootprintFromResource(s.Resource),
+		Footprint: FootprintFromResources(s.Resources),
 		Scopes:    scopes,
 	}
 }

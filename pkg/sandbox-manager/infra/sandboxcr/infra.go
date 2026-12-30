@@ -43,6 +43,7 @@ import (
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/sandboxid"
 	"github.com/openkruise/agents/pkg/sandboxobservation"
+	k8sresource "github.com/openkruise/agents/pkg/sandboxresource/kubernetes"
 	"github.com/openkruise/agents/pkg/sandboxroute"
 	"github.com/openkruise/agents/pkg/sandboxtemplate"
 	"github.com/openkruise/agents/pkg/tracing"
@@ -252,7 +253,7 @@ func (i *Infra) claimSandbox(ctx context.Context, request createOptions) (*Sandb
 	return nil, metrics, buildClaimError(err, metrics.LastError, metrics.PickSandboxFailures)
 }
 
-func buildClaimError(err error, lastError error, failures []infra.PickSandboxFailure) error {
+func buildClaimError(err error, lastError error, failures []claim.PickSandboxFailure) error {
 	if err == nil {
 		return nil
 	}
@@ -407,10 +408,6 @@ func (i *Infra) DeleteCheckpoint(ctx context.Context, opts infra.DeleteCheckpoin
 	return nil
 }
 
-func (i *Infra) GetCache() cache.Provider {
-	return i.Cache
-}
-
 func (i *Infra) NamespaceExists(ctx context.Context, namespace string) (bool, error) {
 	if i.Cache == nil {
 		return false, managererrors.NewError(managererrors.ErrorUnavailable, "namespace cache unavailable")
@@ -497,7 +494,7 @@ func (i *Infra) templateInfoOf(ctx context.Context, tmpl *v1alpha1.SandboxSet) i
 	return infra.TemplateInfo{
 		Namespace:   tmpl.Namespace,
 		Name:        tmpl.Name,
-		Resources:   templateResources(template),
+		Resources:   k8sresource.ResourceUnits(template),
 		CreatedAt:   tmpl.CreationTimestamp.Time,
 		Terminating: !tmpl.DeletionTimestamp.IsZero(),
 	}
