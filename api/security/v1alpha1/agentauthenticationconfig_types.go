@@ -86,12 +86,14 @@ type AgentAuthenticationConfigStatus struct {
 
 // JWTAuthenticationStatus holds the resolved OIDC discovery metadata.
 type JWTAuthenticationStatus struct {
-	// Issuer is the issuer identifier read from the discovery document. It is
-	// resolved rather than configured, and an ID token must match it exactly.
+	// Issuer records the issuer identifier from the OIDC discovery document.
+	// The verifier requires the ID token's iss claim to match it exactly.
 	// +optional
 	Issuer string `json:"issuer,omitempty"`
 
-	// JWKSURI is the key set location read from the discovery document.
+	// JWKSURI records the jwks_uri URL from the OIDC discovery document.
+	// The verifier uses this URL to fetch the issuer's public signing keys
+	// and verify ID token signatures. This field stores only the URL.
 	// +optional
 	JWKSURI string `json:"jwksUri,omitempty"`
 }

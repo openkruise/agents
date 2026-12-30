@@ -98,7 +98,7 @@ type verifiedIDToken struct {
 // Every failure wraps one of errIDTokenRejected, errAuthConfigNotReady or
 // errIdentityProviderUnavailable, or is an internal error.
 func verifyIDToken(ctx context.Context, reader client.Reader, keys *jwksCache, namespace string,
-	identity *securityv1alpha1.AgentIdentity, rawIDToken string, browser map[string]*browserClient) (verifiedIDToken, error) {
+	identity *securityv1alpha1.AgentIdentity, rawIDToken string, oidcClients map[string]*oidcVerificationClient) (verifiedIDToken, error) {
 	token, err := jwt.ParseSigned(rawIDToken, oidc.SignatureAlgorithms)
 	if err != nil {
 		return verifiedIDToken{}, fmt.Errorf("%w: parse ID token: %w", errIDTokenRejected, err)
@@ -113,7 +113,7 @@ func verifyIDToken(ctx context.Context, reader client.Reader, keys *jwksCache, n
 		return verifiedIDToken{}, err
 	}
 
-	if approved := browser[config.Status.JWT.Issuer]; approved != nil {
+	if approved := oidcClients[config.Status.JWT.Issuer]; approved != nil {
 		keys = approved.keys
 	}
 	key, err := keys.keyFor(ctx, config.Status.JWT.JWKSURI, token.Headers[0])

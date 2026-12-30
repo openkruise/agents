@@ -95,7 +95,7 @@ func main() {
 		"Directory of root keys sealing the userinfo claim of a principal token, laid out like "+
 			"--encryption-key-dir. Empty disables ExchangePrincipalToken.")
 	flag.StringVar(&issuerCfg.CredentialStorageNamespace, "credential-storage-namespace", "", "Namespace for encrypted OAuth sessions and delegations.")
-	flag.StringVar(&issuerCfg.BrowserOIDCConfigFile, "browser-oidc-config-file", "", "JSON network policy for trusted private OIDC issuers used to verify user ID tokens.")
+	flag.StringVar(&issuerCfg.OIDCVerificationConfigFile, "oidc-verification-config-file", "", "JSON network policy for trusted private OIDC issuers used to verify user ID tokens.")
 
 	opts := zap.Options{Development: true}
 	opts.BindFlags(flag.CommandLine)
@@ -132,7 +132,7 @@ func main() {
 	// Without this nothing ever sets an AgentAuthenticationConfig Ready, and
 	// since authenticationRefs is required and every reference must be Ready, no
 	// AgentIdentity could reach Ready either.
-	if err := agentidentity.AddAuthConfig(mgr, issuerCfg.BrowserOIDCConfigFile); err != nil {
+	if err := agentidentity.AddAuthConfig(mgr, issuerCfg.OIDCVerificationConfigFile); err != nil {
 		setupLog.Error(err, "unable to add the AgentAuthenticationConfig controller")
 		os.Exit(1)
 	}

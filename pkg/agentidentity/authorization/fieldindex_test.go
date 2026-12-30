@@ -75,7 +75,7 @@ func TestAuthorizeRequiresTheFieldIndex(t *testing.T) {
 			binding("b", "r", "sample-agent"),
 		).Build()
 
-	_, err := New(c).Authorize(context.Background(), exchangeRequest("sample-agent", "AgentIdentity/sample-agent"))
+	_, err := New(c).Authorize(context.Background(), exchangeRequest("sample-agent"))
 	if err == nil {
 		t.Fatal("Authorize succeeded without the field index registered, want an error naming it")
 	}

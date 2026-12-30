@@ -94,11 +94,11 @@ type AuthConfigReconciler struct {
 // Like the AgentIdentity controller, this is a no-op when the CRD is not
 // installed, so a cluster that has not opted into the identity path does not
 // run it.
-func AddAuthConfig(mgr ctrl.Manager, browserOIDCConfigFile string) error {
+func AddAuthConfig(mgr ctrl.Manager, oidcVerificationConfigFile string) error {
 	if !discovery.DiscoverGVK(authConfigKind) {
 		return nil
 	}
-	discoverOIDC, err := authConfigDiscovery(browserOIDCConfigFile)
+	discoverOIDC, err := authConfigDiscovery(oidcVerificationConfigFile)
 	if err != nil {
 		return err
 	}
@@ -108,14 +108,14 @@ func AddAuthConfig(mgr ctrl.Manager, browserOIDCConfigFile string) error {
 	}).SetupWithManager(mgr)
 }
 
-func authConfigDiscovery(browserOIDCConfigFile string) (func(context.Context, string, oidc.Options) (oidc.Discovered, error), error) {
+func authConfigDiscovery(oidcVerificationConfigFile string) (func(context.Context, string, oidc.Options) (oidc.Discovered, error), error) {
 	type discoveryPolicy struct {
 		issuer, address string
 		client          *http.Client
 	}
 	trusted := map[string]discoveryPolicy{}
-	if browserOIDCConfigFile != "" {
-		configs, err := readBrowserClientConfigs(browserOIDCConfigFile)
+	if oidcVerificationConfigFile != "" {
+		configs, err := readOIDCVerificationConfigs(oidcVerificationConfigFile)
 		if err != nil {
 			return nil, err
 		}
@@ -126,7 +126,7 @@ func authConfigDiscovery(browserOIDCConfigFile string) (func(context.Context, st
 			}
 			url := cfg.discoveryURL()
 			if _, exists := trusted[url]; exists {
-				return nil, errors.New("duplicate browser OIDC discovery URL")
+				return nil, errors.New("duplicate OIDC verification discovery URL")
 			}
 			trusted[url] = discoveryPolicy{issuer: cfg.Issuer, address: address, client: outbound}
 		}

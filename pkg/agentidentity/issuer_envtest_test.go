@@ -102,11 +102,11 @@ func TestProviderMaintenancePreservesRecordsAheadOfCache(t *testing.T) {
 	dir := t.TempDir()
 	signing, _ := writeLocalSigningKey(t, dir)
 	cert, key, _ := writeLocalServingCertificate(t, dir)
-	secretFile, browserFile := filepath.Join(dir, "client-secret"), filepath.Join(dir, "browser.json")
+	secretFile, oidcConfigFile := filepath.Join(dir, "client-secret"), filepath.Join(dir, "verification.json")
 	require(t, os.WriteFile(secretFile, []byte("fixture-secret"), 0600))
-	browserConfig, err := json.Marshal([]browserClientConfig{{Issuer: "https://idp.example", ClientID: "browser-client", ClientSecretFile: secretFile}})
+	oidcConfig, err := json.Marshal([]oidcVerificationConfig{{Issuer: "https://idp.example", ClientID: "legacy-client", ClientSecretFile: secretFile}})
 	require(t, err)
-	require(t, os.WriteFile(browserFile, browserConfig, 0600))
+	require(t, os.WriteFile(oidcConfigFile, oidcConfig, 0600))
 	mgr, err := ctrl.NewManager(cfg, ctrl.Options{Scheme: scheme, Metrics: ctrlmetrics.Options{BindAddress: "0"},
 		NewClient: func(config *rest.Config, options client.Options) (client.Client, error) {
 			c, err := client.NewWithWatch(config, options)
@@ -125,7 +125,7 @@ func TestProviderMaintenancePreservesRecordsAheadOfCache(t *testing.T) {
 	require(t, err)
 	port := freePort(t)
 	_, err = AddIssuer(mgr, IssuerConfig{IssuerURL: fmt.Sprintf("https://127.0.0.1:%d", port), SigningKeyFile: signing, TLSCertFile: cert, TLSKeyFile: key,
-		BindAddress: fmt.Sprintf("127.0.0.1:%d", port), UserInfoKeyring: keys, CredentialKeyring: keys, CredentialStorageNamespace: "credential-storage", BrowserOIDCConfigFile: browserFile})
+		BindAddress: fmt.Sprintf("127.0.0.1:%d", port), UserInfoKeyring: keys, CredentialKeyring: keys, CredentialStorageNamespace: "credential-storage", OIDCVerificationConfigFile: oidcConfigFile})
 	require(t, err)
 	managerCtx, cancel := context.WithCancel(ctx)
 	done := make(chan error, 1)

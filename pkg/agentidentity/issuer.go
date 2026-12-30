@@ -95,8 +95,8 @@ type IssuerConfig struct {
 	ControlPlaneClientCAFile string
 	AgentEnvKeyring          *aead.Keyring
 
-	// BrowserOIDCConfigFile supplies the private OIDC issuer network policy.
-	BrowserOIDCConfigFile      string
+	// OIDCVerificationConfigFile supplies the private OIDC issuer network policy.
+	OIDCVerificationConfigFile string
 	CredentialStorageNamespace string
 	CredentialKeyring          *aead.Keyring
 }
@@ -203,8 +203,8 @@ func addIssuer(mgr ctrl.Manager, cfg IssuerConfig, publicKeys *jwksCache) (*jwti
 			return nil, fmt.Errorf("configure resource delegation: %w", err)
 		}
 	}
-	if exchange != nil && cfg.BrowserOIDCConfigFile != "" {
-		exchange.browser, err = loadOIDCVerificationClients(cfg.BrowserOIDCConfigFile)
+	if exchange != nil && cfg.OIDCVerificationConfigFile != "" {
+		exchange.oidcClients, err = loadOIDCVerificationClients(cfg.OIDCVerificationConfigFile)
 		if err != nil {
 			return nil, err
 		}
