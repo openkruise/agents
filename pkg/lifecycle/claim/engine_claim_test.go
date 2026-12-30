@@ -1953,6 +1953,17 @@ func TestModifyPickedSandbox_Probes(t *testing.T) {
 	})
 }
 
+func TestNewSandboxForClaim_PinnedBuildPriority(t *testing.T) {
+	opts := Options{PinnedBuild: &PinnedBuild{
+		Version:  &v1alpha1.SandboxTemplate{},
+		Metadata: metav1.ObjectMeta{Annotations: map[string]string{v1alpha1.AnnotationSandboxTemplate: "st-build"}},
+	}}
+	sbx, lockType, err := newSandboxForClaim(t.Context(), opts, nil)
+	require.NoError(t, err)
+	assert.Equal(t, LockTypeCreate, lockType)
+	assert.Equal(t, "100", sbx.Annotations[v1alpha1.SandboxAnnotationPriority])
+}
+
 // TestNewSandboxFromSandboxSet_TemplateRef covers the SandboxTemplate
 // resolution branch in newSandboxForClaim: when the SandboxSet uses
 // spec.templateRef, the referenced SandboxTemplate must be fetched from the

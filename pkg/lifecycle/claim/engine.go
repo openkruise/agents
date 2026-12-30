@@ -1057,7 +1057,9 @@ func newSandboxForClaim(ctx context.Context, opts Options, cache infracache.Prov
 		return nil, "", err
 	}
 	if pin := opts.PinnedBuild; pin != nil {
-		return NewSandbox(pool.NewSandboxFromTemplate(pin.Version, pin.Metadata), cache), LockTypeCreate, nil
+		sbx := pool.NewSandboxFromTemplate(pin.Version, pin.Metadata)
+		sbx.Annotations[v1alpha1.SandboxAnnotationPriority] = "100"
+		return NewSandbox(sbx, cache), LockTypeCreate, nil
 	}
 
 	sbs, err := cache.PickSandboxSet(ctx, infracache.PickSandboxSetOptions{Namespace: opts.Namespace, Name: opts.Template})
