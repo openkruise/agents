@@ -188,6 +188,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	//   replicas: Ready replacement / excess member -> draining
 	//   sessions: draining -> Moving (BestEffort) or expiry/release (Strict)
 	//             -> empty bindings -> DELETE -> release retention finalizer
+	//             terminal + empty bindings -> DELETE, without draining
 	// A manual DELETE starts Session cleanup directly from deletionTimestamp;
 	// it cannot provide the pre-delete traffic protection of draining.
 	expiry, progress, sessionErr := r.reconcileSessions(ctx, parent, members, status)

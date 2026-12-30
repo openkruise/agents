@@ -554,6 +554,86 @@ func TestDrainingMemberDeletesWhenBindingsClear(t *testing.T) {
 	}
 }
 
+func TestTerminalMemberCleanup(t *testing.T) {
+	const id = "000000000000000session"
+	bound := func(createdAt time.Time) string {
+		return fmt.Sprintf(`{%q:{"createdAt":%q}}`, id, createdAt.UTC().Format(time.RFC3339))
+	}
+	for _, tt := range []struct {
+		name     string
+		phase    agents.SandboxPhase
+		bindings string
+		expire   string
+		replicas int32
+		wantKept bool
+	}{
+		{name: "failed", phase: agents.SandboxFailed, bindings: "{}", replicas: 1},
+		{name: "succeeded", phase: agents.SandboxSucceeded, bindings: "{}", replicas: 1},
+		{name: "scaled to zero", phase: agents.SandboxFailed, bindings: "{}"},
+		{name: "bound", phase: agents.SandboxFailed, bindings: bound(time.Now()), replicas: 1, wantKept: true},
+		{name: "expired binding", phase: agents.SandboxFailed, bindings: bound(time.Now().Add(-2 * time.Hour)), expire: "1h", replicas: 1},
+		{name: "malformed bindings", phase: agents.SandboxFailed, bindings: "{", replicas: 1, wantKept: true},
+		{name: "not terminal", phase: agents.SandboxPending, bindings: "{}", replicas: 1, wantKept: true},
+	} {
+		for _, affinity := range []string{bestEffortAffinity, strictAffinity} {
+			t.Run(tt.name+"/"+affinity, func(t *testing.T) {
+				parent := serving(tt.replicas)
+				parent.Spec.SessionPolicy.Affinity = affinity
+				parent.Spec.SessionPolicy.ExpireAfterCreation = tt.expire
+				box := member(parent, "source")
+				box.Finalizers = []string{sessionbinding.SessionRetentionFinalizer}
+				box.Status.Phase = tt.phase
+				box.Annotations = map[string]string{sessionbinding.BindingsAnnotation: tt.bindings}
+				c := indexedClientBuilder(testScheme(t)).WithStatusSubresource(parent).WithObjects(parent, box).Build()
+				r := NewReconciler(c)
+				for range 4 {
+					reconcile(t, r, parent)
+				}
+				err := c.Get(t.Context(), client.ObjectKeyFromObject(box), &agents.Sandbox{})
+				if tt.wantKept {
+					require.NoError(t, err)
+				} else {
+					require.True(t, apierrors.IsNotFound(err), "terminal member was not deleted: %v", err)
+				}
+				var members agents.SandboxList
+				require.NoError(t, c.List(t.Context(), &members))
+				live := int32(0)
+				for i := range members.Items {
+					if effectiveMember(parent, &members.Items[i]) {
+						live++
+					}
+				}
+				require.Equal(t, tt.replicas, live)
+				require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(parent), parent))
+				require.Nil(t, meta.FindStatusCondition(parent.Status.Conditions, agents.SessionServiceConditionDrainBlocked))
+			})
+		}
+	}
+}
+
+func TestTerminalMemberDeleteKeepsConcurrentBinding(t *testing.T) {
+	parent := serving(1)
+	box := member(parent, "source")
+	box.Status.Phase = agents.SandboxFailed
+	c := indexedClientBuilder(testScheme(t)).WithObjects(parent, box).Build()
+	var stale agents.SandboxList
+	require.NoError(t, c.List(t.Context(), &stale))
+	// Another writer binds a Session after the controller took its snapshot.
+	var current agents.Sandbox
+	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(box), &current))
+	var err error
+	current.Annotations, err = sessionbinding.Encode(current.Annotations, sessionbinding.Bindings{
+		"000000000000000session": {CreatedAt: "2026-11-18T10:00:00Z"},
+	})
+	require.NoError(t, err)
+	require.NoError(t, c.Update(t.Context(), &current))
+
+	_, _, err = NewReconciler(c).finishRetiringMembers(t.Context(), parent, stale.Items, nil)
+	require.True(t, apierrors.IsConflict(err), "stale delete must conflict: %v", err)
+	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(box), &current))
+	require.True(t, current.DeletionTimestamp.IsZero())
+}
+
 func TestDrainFailureDoesNotBlockOtherMembers(t *testing.T) {
 	parent := serving(1)
 	broken, healthy := member(parent, "broken"), member(parent, "healthy")
