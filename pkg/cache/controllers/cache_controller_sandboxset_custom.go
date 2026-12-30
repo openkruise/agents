@@ -37,6 +37,7 @@ func NewSandboxSet() *agentsv1alpha1.SandboxSet {
 func (r *CacheSandboxSetCustomReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&agentsv1alpha1.SandboxSet{}).
+		WithEventFilter(r.eventFilter()).
 		Named("cache-sandboxset-custom-controller").
 		Complete(r)
 }

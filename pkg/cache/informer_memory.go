@@ -17,11 +17,14 @@ limitations under the License.
 package cache
 
 import (
+	"context"
+	"fmt"
 	"time"
 
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/runtime"
 	toolscache "k8s.io/client-go/tools/cache"
+	"k8s.io/klog/v2"
 	"k8s.io/utils/ptr"
 	ctrlcache "sigs.k8s.io/controller-runtime/pkg/cache"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
@@ -31,6 +34,14 @@ import (
 // against this informer's own store, including namespace-specific informers.
 type memoryEfficientInformer struct {
 	toolscache.SharedIndexInformer
+	objectType string
+}
+
+// RunWithContext adds the object type to informer logs so WatchList bookmark
+// timings can be attributed to the right resource.
+func (i *memoryEfficientInformer) RunWithContext(ctx context.Context) {
+	log := klog.FromContext(ctx).WithValues("informer", i.objectType)
+	i.SharedIndexInformer.RunWithContext(klog.NewContext(ctx, log))
 }
 
 func (i *memoryEfficientInformer) SetTransform(transform toolscache.TransformFunc) error {
@@ -51,6 +62,7 @@ func (i *memoryEfficientInformer) SetTransform(transform toolscache.TransformFun
 func newMemoryEfficientInformer(lw toolscache.ListerWatcher, obj runtime.Object, resync time.Duration, indexers toolscache.Indexers) toolscache.SharedIndexInformer {
 	return &memoryEfficientInformer{
 		SharedIndexInformer: toolscache.NewSharedIndexInformer(lw, obj, resync, indexers),
+		objectType:          fmt.Sprintf("%T", obj),
 	}
 }
 

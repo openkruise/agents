@@ -26,6 +26,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 )
@@ -167,6 +168,9 @@ func TestCacheControllerHandlers_AddReconcileHandlers(t *testing.T) {
 	require.NotNil(t, handlers)
 
 	// Register a handler on SandboxCustomReconciler and verify it is tracked
+	filter := handlers.SandboxCustomReconciler.eventFilter()
+	initial := event.CreateEvent{Object: NewSandbox(), IsInInitialList: true}
+	require.False(t, filter.Create(initial))
 	var sbxHandlerCalled atomic.Int32
 	handlers.SandboxCustomReconciler.AddReconcileHandlers(
 		func(_ context.Context, _ *agentsv1alpha1.Sandbox, _ bool) (ctrl.Result, error) {
@@ -174,6 +178,8 @@ func TestCacheControllerHandlers_AddReconcileHandlers(t *testing.T) {
 			return ctrl.Result{}, nil
 		},
 	)
+
+	require.True(t, filter.Create(initial))
 
 	// Register a handler on SandboxSetCustomReconciler
 	var sbsHandlerCalled atomic.Int32

@@ -295,6 +295,7 @@ func (sc *Controller) run(ctx context.Context, cancel context.CancelFunc, stop <
 	if result.listener != nil {
 		sc.serveHTTPServers(result.listener)
 	}
+	klog.FromContext(ctx).Info("E2B business API ready", "readyBeforeConfig", sc.readyBeforeConfig)
 
 	go func() {
 		// awaitStartup may already have consumed the signal. In that case, drain immediately.

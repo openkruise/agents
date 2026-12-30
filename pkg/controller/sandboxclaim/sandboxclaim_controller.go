@@ -71,8 +71,7 @@ func Add(mgr manager.Manager, runtimeTLSBundle *runtimeclient.TLSBundle) error {
 		return nil
 	}
 
-	// Initialize cache
-	cache, err := infracache.NewCache(mgr, false)
+	cache, err := infracache.NewClaimCache(mgr)
 	if err != nil {
 		return fmt.Errorf("failed to create cache: %w", err)
 	}

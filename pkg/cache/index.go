@@ -73,8 +73,7 @@ func SandboxManagerTemplateIndex() IndexFunc {
 	}
 }
 
-// GetIndexFuncs defines the shared indexes for AddIndexesToCache and NewTestCache.
-func GetIndexFuncs() []IndexFunc {
+func claimIndexes() []IndexFunc {
 	return []IndexFunc{
 		{
 			Obj:       &agentsv1alpha1.Sandbox{},
@@ -91,20 +90,6 @@ func GetIndexFuncs() []IndexFunc {
 					if tmpl != "" {
 						return []string{tmpl}
 					}
-				}
-				return nil
-			},
-		},
-		{
-			Obj:       &agentsv1alpha1.Sandbox{},
-			FieldName: IndexClaimedSandboxID,
-			Extract: func(obj client.Object) []string {
-				sbx, ok := obj.(*agentsv1alpha1.Sandbox)
-				if !ok {
-					return nil
-				}
-				if sbx.Labels[agentsv1alpha1.LabelSandboxIsClaimed] == agentsv1alpha1.True {
-					return []string{sandboxid.Resolve(sbx)}
 				}
 				return nil
 			},
@@ -134,7 +119,27 @@ func GetIndexFuncs() []IndexFunc {
 				return []string{sbs.Name}
 			},
 		},
-		{
+	}
+}
+
+// GetIndexFuncs defines the shared indexes for AddIndexesToCache and NewTestCache.
+func GetIndexFuncs() []IndexFunc {
+	return append(claimIndexes(),
+		IndexFunc{
+			Obj:       &agentsv1alpha1.Sandbox{},
+			FieldName: IndexClaimedSandboxID,
+			Extract: func(obj client.Object) []string {
+				sbx, ok := obj.(*agentsv1alpha1.Sandbox)
+				if !ok {
+					return nil
+				}
+				if sbx.Labels[agentsv1alpha1.LabelSandboxIsClaimed] == agentsv1alpha1.True {
+					return []string{sandboxid.Resolve(sbx)}
+				}
+				return nil
+			},
+		},
+		IndexFunc{
 			Obj:       &agentsv1alpha1.Checkpoint{},
 			FieldName: IndexCheckpointID,
 			Extract: func(obj client.Object) []string {
@@ -148,7 +153,7 @@ func GetIndexFuncs() []IndexFunc {
 				return nil
 			},
 		},
-		{
+		IndexFunc{
 			Obj:       &agentsv1alpha1.Checkpoint{},
 			FieldName: IndexUser,
 			Extract: func(obj client.Object) []string {
@@ -162,7 +167,7 @@ func GetIndexFuncs() []IndexFunc {
 				return nil
 			},
 		},
-		{
+		IndexFunc{
 			Obj:       &corev1.PersistentVolumeClaim{},
 			FieldName: IndexUser,
 			Extract: func(obj client.Object) []string {
@@ -181,7 +186,7 @@ func GetIndexFuncs() []IndexFunc {
 				return nil
 			},
 		},
-		{
+		IndexFunc{
 			Obj:       &corev1.PersistentVolumeClaim{},
 			FieldName: IndexVolumeName,
 			Extract: func(obj client.Object) []string {
@@ -198,7 +203,7 @@ func GetIndexFuncs() []IndexFunc {
 				return nil
 			},
 		},
-		{
+		IndexFunc{
 			Obj:         &agentsv1alpha1.TrafficPolicy{},
 			FieldName:   IndexTrafficPolicySandboxID,
 			OptionalGVK: trafficPolicyKind,
@@ -213,7 +218,7 @@ func GetIndexFuncs() []IndexFunc {
 				return nil
 			},
 		},
-	}
+	)
 }
 
 // AddIndexesToCache registers required field indexes on the controller-runtime cache.

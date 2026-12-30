@@ -38,6 +38,7 @@ func NewCheckpoint() *agentsv1alpha1.Checkpoint {
 func (r *CacheCheckpointWaitReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&agentsv1alpha1.Checkpoint{}).
+		WithEventFilter(r.eventFilter()).
 		Named("cache-checkpoint-wait-controller").
 		Complete(r)
 }

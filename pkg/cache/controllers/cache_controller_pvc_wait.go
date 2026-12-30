@@ -38,6 +38,7 @@ func NewPVCObject() *corev1.PersistentVolumeClaim {
 func (r *CachePVCWaitReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&corev1.PersistentVolumeClaim{}).
+		WithEventFilter(r.eventFilter()).
 		Named("cache-pvc-wait-controller").
 		Complete(r)
 }

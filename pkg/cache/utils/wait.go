@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"sync"
 	"time"
 
@@ -54,14 +55,13 @@ type UpdateFunc[T client.Object] func(ctx context.Context, obj T) (T, error)
 // This prevents key collisions when different resource types (e.g., Sandbox and Checkpoint)
 // share the same namespace and name.
 func WaitHookKey[T client.Object](obj T) string {
-	return fmt.Sprintf("%T/%s/%s", obj, obj.GetNamespace(), obj.GetName())
+	return reflect.TypeOf(obj).String() + "/" + obj.GetNamespace() + "/" + obj.GetName()
 }
 
 // WaitHookKeyFromRequest generates a wait hook key from a reconcile request.
 // This is useful in controller reconcilers where only the request is available.
 func WaitHookKeyFromRequest[T client.Object](req ctrl.Request) string {
-	var typeHint T
-	return fmt.Sprintf("%T/%s/%s", typeHint, req.Namespace, req.Name)
+	return reflect.TypeFor[T]().String() + "/" + req.Namespace + "/" + req.Name
 }
 
 type WaitEntry[T client.Object] struct {

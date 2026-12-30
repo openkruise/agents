@@ -353,7 +353,12 @@ func main() {
 		setupLog.Error(err, "unable to set up client")
 		os.Exit(1)
 	}
-	cacheOptions := ctrlcache.Options{}
+	cacheOptions := ctrlcache.Options{
+		ByObject: map[ctrlclient.Object]ctrlcache.ByObject{
+			&agentsv1alpha1.Sandbox{}:    {Transform: ctrlcache.TransformStripManagedFields()},
+			&agentsv1alpha1.Checkpoint{}: {Transform: ctrlcache.TransformStripManagedFields()},
+		},
+	}
 	if utilfeature.DefaultFeatureGate.Enabled(features.CachePodLabelSelectorGate) {
 		podLabelReq, err := labels.NewRequirement(utils.PodLabelCreatedBy, selection.Exists, nil)
 		if err != nil {
@@ -361,11 +366,7 @@ func main() {
 			os.Exit(1)
 		}
 		podLabelSelector := labels.NewSelector().Add(*podLabelReq)
-		cacheOptions.ByObject = map[ctrlclient.Object]ctrlcache.ByObject{
-			&corev1.Pod{}: {
-				Label: podLabelSelector,
-			},
-		}
+		cacheOptions.ByObject[&corev1.Pod{}] = ctrlcache.ByObject{Label: podLabelSelector}
 		setupLog.Info("Pod informer cache label selector enabled")
 	} else {
 		setupLog.Info("Pod informer cache label selector disabled, all Pods will be cached")
