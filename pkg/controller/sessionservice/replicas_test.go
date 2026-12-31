@@ -1041,7 +1041,8 @@ func TestRollingChurnAndSurgeSlots(t *testing.T) {
 			if err := c.Update(context.Background(), parent); err != nil {
 				t.Fatal(err)
 			}
-			for range 3 {
+			// Deleting terminal history takes one extra round to observe.
+			for range 4 {
 				reconcileRolling(t, r, parent)
 			}
 			if err := c.List(context.Background(), &members); err != nil {

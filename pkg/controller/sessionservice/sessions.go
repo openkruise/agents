@@ -244,8 +244,8 @@ func (r *Reconciler) reconcileRebindings(ctx context.Context, parent *agents.Ses
 }
 
 // finishRetiringMembers is the sole owner of planned DELETE and retention
-// release: draining + empty bindings -> conditional DELETE; deleting + empty
-// bindings -> release finalizer. A manual DELETE may already have removed the
+// release: draining or terminal + empty bindings -> conditional DELETE; deleting +
+// empty bindings -> release finalizer. A manual DELETE may already have removed the
 // Pod; its finalizer preserves the CR and binding journal, not the workload.
 func (r *Reconciler) finishRetiringMembers(ctx context.Context, parent *agents.SessionService, members []agents.Sandbox, waits map[string]string) (blocked []string, changed bool, err error) {
 	for i := range members {
@@ -253,7 +253,7 @@ func (r *Reconciler) finishRetiringMembers(ctx context.Context, parent *agents.S
 			return blocked, changed, errors.Join(err, ctxErr)
 		}
 		box := &members[i]
-		if !owned(parent, box) || !isRetiring(box) {
+		if !owned(parent, box) || !isRetiring(box) && !isUnboundTerminal(box) {
 			continue
 		}
 		records, decodeErr := sessionbinding.Decode(box.Annotations)
@@ -275,6 +275,9 @@ func (r *Reconciler) finishRetiringMembers(ctx context.Context, parent *agents.S
 		var action, reason string
 		if box.DeletionTimestamp.IsZero() {
 			action, reason = "Requested deletion of drained Sandbox", "MemberRetired"
+			if !isRetiring(box) {
+				action = "Requested deletion of terminal Sandbox"
+			}
 			memberErr = r.deleteMember(ctx, parent, box)
 		} else if hasSessionRetention(box) {
 			action, reason = "Released session retention for Sandbox", "RetentionReleased"
@@ -323,6 +326,16 @@ func updateDrainCondition(parent *agents.SessionService, status *agents.SessionS
 // undeleted draining member still occupies a slot; deletionTimestamp releases it.
 func isRetiring(box *agents.Sandbox) bool {
 	return !box.DeletionTimestamp.IsZero() || box.Annotations[sessionbinding.StateAnnotation] == stateDraining
+}
+
+// isUnboundTerminal selects Failed or Succeeded members that hold no Session.
+// Bound terminal members keep their bindings until expiry or retirement.
+func isUnboundTerminal(box *agents.Sandbox) bool {
+	if box.Status.Phase != agents.SandboxFailed && box.Status.Phase != agents.SandboxSucceeded {
+		return false
+	}
+	records, err := sessionbinding.Decode(box.Annotations)
+	return err == nil && len(records) == 0
 }
 
 func hasSessionRetention(box *agents.Sandbox) bool {

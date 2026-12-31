@@ -324,7 +324,7 @@ func TestObservedCountsAndReplacement(t *testing.T) {
 	if len(members.Items) != 8 {
 		t.Fatalf("counted paused/notready as absent: %d", len(members.Items))
 	}
-	// A higher target replaces terminal/deleting capacity without deleting it.
+	// Unbound terminal members are deleted. A higher target is still filled.
 	*parent.Spec.Replicas = 6
 	if err := c.Update(context.Background(), parent); err != nil {
 		t.Fatal(err)
@@ -333,8 +333,14 @@ func TestObservedCountsAndReplacement(t *testing.T) {
 	if err := c.List(context.Background(), &members); err != nil {
 		t.Fatal(err)
 	}
-	if len(members.Items) != 9 {
-		t.Fatalf("terminal/deleting member blocked replacement: %d", len(members.Items))
+	live := 0
+	for i := range members.Items {
+		if effectiveMember(parent, &members.Items[i]) {
+			live++
+		}
+	}
+	if live != 6 || len(members.Items) != 7 {
+		t.Fatalf("want 6 live members and 1 deleting, got live=%d total=%d", live, len(members.Items))
 	}
 }
 
