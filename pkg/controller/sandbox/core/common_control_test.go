@@ -4354,6 +4354,12 @@ func TestCommonControl_performRecreateUpgrade_PodReadyFalse(t *testing.T) {
 }
 
 func Test_isContainersConsistent(t *testing.T) {
+	const (
+		digestA   = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		digestB   = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+		configDgt = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+	)
+
 	box := &agentsv1alpha1.Sandbox{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "test-sandbox",
@@ -4521,6 +4527,46 @@ func Test_isContainersConsistent(t *testing.T) {
 			},
 			expected: false,
 		},
+		{
+			name: "digest-pinned init container - matches via ImageID",
+			pod: &corev1.Pod{
+				Spec: corev1.PodSpec{
+					InitContainers: []corev1.Container{
+						{Name: "runtime", Image: "registry.example.com/org/runtime@" + digestA},
+					},
+				},
+				Status: corev1.PodStatus{
+					InitContainerStatuses: []corev1.ContainerStatus{
+						{
+							Name:    "runtime",
+							Image:   configDgt,
+							ImageID: "registry.example.com/org/runtime@" + digestA,
+						},
+					},
+				},
+			},
+			expected: true,
+		},
+		{
+			name: "digest-pinned init container - mismatched ImageID waits",
+			pod: &corev1.Pod{
+				Spec: corev1.PodSpec{
+					InitContainers: []corev1.Container{
+						{Name: "runtime", Image: "registry.example.com/org/runtime@" + digestA},
+					},
+				},
+				Status: corev1.PodStatus{
+					InitContainerStatuses: []corev1.ContainerStatus{
+						{
+							Name:    "runtime",
+							Image:   configDgt,
+							ImageID: "registry.example.com/org/runtime@" + digestB,
+						},
+					},
+				},
+			},
+			expected: false,
+		},
 	}
 
 	for _, tt := range tests {
@@ -4528,6 +4574,164 @@ func Test_isContainersConsistent(t *testing.T) {
 			result := isContainersConsistent(context.Background(), tt.pod, box)
 			if result != tt.expected {
 				t.Errorf("isContainersConsistent() = %v, expected %v", result, tt.expected)
+			}
+		})
+	}
+}
+
+func Test_initContainerImageMatches(t *testing.T) {
+	const (
+		digestA   = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		digestB   = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+		configDgt = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+	)
+
+	tests := []struct {
+		name    string
+		spec    string
+		image   string
+		imageID string
+		want    bool
+	}{
+		{
+			name:    "pure digest with config digest in status.Image and matching ImageID",
+			spec:    "registry.example.com/org/runtime@" + digestA,
+			image:   configDgt,
+			imageID: "registry.example.com/org/runtime@" + digestA,
+			want:    true,
+		},
+		{
+			name:    "pure digest short name vs docker.io/library in ImageID",
+			spec:    "busybox@" + digestA,
+			image:   configDgt,
+			imageID: "docker.io/library/busybox@" + digestA,
+			want:    true,
+		},
+		{
+			name:    "pure digest index.docker.io prefix vs docker.io/library in ImageID",
+			spec:    "index.docker.io/busybox@" + digestA,
+			image:   configDgt,
+			imageID: "docker.io/library/busybox@" + digestA,
+			want:    true,
+		},
+		{
+			name:    "tag+digest with digest-stripped status.Image and matching ImageID",
+			spec:    "registry.example.com/org/runtime:v1@" + digestA,
+			image:   "registry.example.com/org/runtime:v1",
+			imageID: "registry.example.com/org/runtime@" + digestA,
+			want:    true,
+		},
+		{
+			name:    "tag+digest short name with normalized tag in status.Image and matching ImageID",
+			spec:    "busybox:1.36@" + digestA,
+			image:   "docker.io/library/busybox:1.36",
+			imageID: "docker.io/library/busybox@" + digestA,
+			want:    true,
+		},
+		{
+			name:    "tag+digest with canonical digest in status.Image and empty ImageID",
+			spec:    "busybox:1.36@" + digestA,
+			image:   "docker.io/library/busybox@" + digestA,
+			imageID: "",
+			want:    true,
+		},
+		{
+			name:    "digest-pinned image with docker-pullable:// prefix in ImageID",
+			spec:    "busybox:1.36@" + digestA,
+			image:   configDgt,
+			imageID: "docker-pullable://docker.io/library/busybox@" + digestA,
+			want:    true,
+		},
+		{
+			name:    "digest-pinned image with empty status.Image and matching ImageID",
+			spec:    "busybox@" + digestA,
+			image:   "",
+			imageID: "docker.io/library/busybox@" + digestA,
+			want:    true,
+		},
+		{
+			name:    "conflicting digests - matching canonical status.Image is sufficient despite different ImageID",
+			spec:    "busybox:1.36@" + digestA,
+			image:   "docker.io/library/busybox@" + digestA,
+			imageID: "docker.io/library/busybox@" + digestB,
+			want:    true,
+		},
+		{
+			name:    "conflicting digests - matching ImageID is sufficient despite different digest in status.Image",
+			spec:    "busybox@" + digestA,
+			image:   "docker.io/library/busybox@" + digestB,
+			imageID: "docker.io/library/busybox@" + digestA,
+			want:    true,
+		},
+		{
+			name:    "pure digest with different digest in ImageID",
+			spec:    "registry.example.com/org/runtime@" + digestA,
+			image:   configDgt,
+			imageID: "registry.example.com/org/runtime@" + digestB,
+			want:    false,
+		},
+		{
+			name:    "tag+digest with matching tag in status.Image but different digest in ImageID",
+			spec:    "registry.example.com/org/runtime:v1@" + digestA,
+			image:   "registry.example.com/org/runtime:v1",
+			imageID: "registry.example.com/org/runtime@" + digestB,
+			want:    false,
+		},
+		{
+			name:    "tag+digest with matching tag in status.Image and empty ImageID",
+			spec:    "registry.example.com/org/runtime:v1@" + digestA,
+			image:   "registry.example.com/org/runtime:v1",
+			imageID: "",
+			want:    false,
+		},
+		{
+			name:    "digest-pinned image with both status fields empty",
+			spec:    "busybox@" + digestA,
+			image:   "",
+			imageID: "",
+			want:    false,
+		},
+		{
+			name:    "pure digest with same digest but different repository in ImageID",
+			spec:    "registry.example.com/org/runtime-a@" + digestA,
+			image:   configDgt,
+			imageID: "registry.example.com/org/runtime-b@" + digestA,
+			want:    false,
+		},
+		{
+			name:    "pure digest with bare config digest in ImageID",
+			spec:    "busybox@" + digestA,
+			image:   configDgt,
+			imageID: digestA,
+			want:    false,
+		},
+		{
+			name:    "pure digest with docker:// config digest in ImageID",
+			spec:    "busybox@" + digestA,
+			image:   configDgt,
+			imageID: "docker://" + digestA,
+			want:    false,
+		},
+		{
+			name:    "tag-only spec mismatch does not fall back to matching repo in ImageID",
+			spec:    "busybox:2.0",
+			image:   "busybox:1.0",
+			imageID: "docker.io/library/busybox@" + digestA,
+			want:    false,
+		},
+		{
+			name:    "invalid spec image reference with mismatched status",
+			spec:    "INVALID_REPO@" + digestA,
+			image:   configDgt,
+			imageID: "docker.io/library/busybox@" + digestA,
+			want:    false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := initContainerImageMatches(tt.spec, tt.image, tt.imageID); got != tt.want {
+				t.Errorf("initContainerImageMatches(%q, %q, %q) = %v, want %v", tt.spec, tt.image, tt.imageID, got, tt.want)
 			}
 		})
 	}
@@ -4627,6 +4831,70 @@ func TestCommonControl_EnsureSandboxResumed_InitContainerInconsistent(t *testing
 			},
 			expectPhase:   agentsv1alpha1.SandboxRunning,
 			expectInitCon: true,
+		},
+		{
+			name: "digest-pinned init container matched via ImageID - should proceed to initialize",
+			pod: &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-sandbox",
+					Namespace: "default",
+					UID:       "pod-uid",
+				},
+				Spec: corev1.PodSpec{
+					NodeName: "node-1",
+					InitContainers: []corev1.Container{
+						{Name: "init-a", Image: "busybox:1.36@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+					},
+				},
+				Status: corev1.PodStatus{
+					Phase: corev1.PodRunning,
+					PodIP: "10.0.0.1",
+					Conditions: []corev1.PodCondition{
+						{Type: corev1.PodReady, Status: corev1.ConditionTrue, LastTransitionTime: now},
+					},
+					InitContainerStatuses: []corev1.ContainerStatus{
+						{
+							Name:    "init-a",
+							Image:   "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+							ImageID: "docker.io/library/busybox@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+						},
+					},
+				},
+			},
+			expectPhase:   agentsv1alpha1.SandboxRunning,
+			expectInitCon: true,
+		},
+		{
+			name: "digest-pinned init container with mismatched ImageID - should wait and not transition",
+			pod: &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-sandbox",
+					Namespace: "default",
+					UID:       "pod-uid",
+				},
+				Spec: corev1.PodSpec{
+					NodeName: "node-1",
+					InitContainers: []corev1.Container{
+						{Name: "init-a", Image: "busybox@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+					},
+				},
+				Status: corev1.PodStatus{
+					Phase: corev1.PodRunning,
+					PodIP: "10.0.0.1",
+					Conditions: []corev1.PodCondition{
+						{Type: corev1.PodReady, Status: corev1.ConditionTrue, LastTransitionTime: now},
+					},
+					InitContainerStatuses: []corev1.ContainerStatus{
+						{
+							Name:    "init-a",
+							Image:   "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+							ImageID: "docker.io/library/busybox@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+						},
+					},
+				},
+			},
+			expectPhase:   agentsv1alpha1.SandboxResuming,
+			expectInitCon: false,
 		},
 	}
 
