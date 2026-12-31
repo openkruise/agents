@@ -508,7 +508,8 @@ func (r *Reconciler) clampToBounds(pa *agentsv1alpha1.PoolAutoscaler, desired in
 
 // doScale patches the SandboxSet spec.replicas.
 func (r *Reconciler) doScale(ctx context.Context, sbs *agentsv1alpha1.SandboxSet, desiredReplicas int32) error {
-	patch := client.MergeFrom(sbs.DeepCopy())
+	// A same-name replacement must not inherit a scale decision made for the old pool.
+	patch := client.MergeFromWithOptions(sbs.DeepCopy(), client.MergeFromWithOptimisticLock{})
 	sbs.Spec.Replicas = desiredReplicas
 	return r.Patch(ctx, sbs, patch)
 }

@@ -23,6 +23,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -785,6 +786,29 @@ func TestDoScale(t *testing.T) {
 		got := &agentsv1alpha1.SandboxSet{}
 		err = r.Get(context.Background(), types.NamespacedName{Name: "test-sbs", Namespace: "default"}, got)
 		require.NoError(t, err)
+		assert.Equal(t, int32(5), got.Spec.Replicas)
+	})
+
+	t.Run("rejects a stale scale after the SandboxSet is replaced", func(t *testing.T) {
+		ctx := context.Background()
+		original := newSandboxSet("test-sbs", "default", 5, 5, 0)
+		original.UID = "old-pool"
+		r := newTestReconciler(original)
+		key := client.ObjectKeyFromObject(original)
+		snapshot := &agentsv1alpha1.SandboxSet{}
+		require.NoError(t, r.Get(ctx, key, snapshot))
+
+		// Replace the pool between the autoscaler's read and its scale request.
+		require.NoError(t, r.Delete(ctx, original))
+		replacement := newSandboxSet(key.Name, key.Namespace, 5, 5, 5)
+		replacement.UID = "new-pool"
+		require.NoError(t, r.Create(ctx, replacement))
+
+		err := r.doScale(ctx, snapshot, 10)
+		assert.True(t, apierrors.IsConflict(err), "expected a stale scale conflict, got %v", err)
+		got := &agentsv1alpha1.SandboxSet{}
+		require.NoError(t, r.Get(ctx, key, got))
+		assert.Equal(t, replacement.UID, got.UID)
 		assert.Equal(t, int32(5), got.Spec.Replicas)
 	})
 }
