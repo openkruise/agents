@@ -6,6 +6,9 @@ ARG TARGETARCH
 RUN apk update && apk add --no-cache git curl bash
 
 RUN cd src && git clone https://github.com/e2b-dev/infra -b 2025.33
+# Backport upstream envd process-stream fixes onto the 2025.33 pin (#1174).
+COPY hack/backport-envd-fixes.sh /go/src/
+RUN cd src/infra && bash /go/src/backport-envd-fixes.sh
 RUN cd src/infra/packages/envd && CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -a -o bin/envd
 
 FROM alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab AS runtime
