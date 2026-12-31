@@ -5,9 +5,10 @@ authors:
 reviewers:
   - "@furykerry"
 creation-date: 2026-01-06
-last-updated: 2026-08-28
+last-updated: 2027-01-01
 status: implementable
 see-also:
+  - "/docs/proposals/20270101-poolautoscaler-rolling-limits.md"
 replaces:
 superseded-by:
 ---
@@ -39,11 +40,12 @@ superseded-by:
             - [User Configuration Examples](#user-configuration-examples)
                 - [Bounds Enforcer](#bounds-enforcer)
                 - [Cron-Based Scaling](#cron-based-scaling)
+                - [Rolling Limits for Capacity Scaling](#rolling-limits-for-capacity-scaling)
                 - [Capacity-Based Scaling with Watermarks](#capacity-based-scaling-with-watermarks)
                     - [Absolute Value Watermark Configuration](#absolute-value-watermark-configuration)
                     - [Percentage-Based Watermark Configuration](#percentage-based-watermark-configuration)
         - [Implementation Details/Notes/Constraints](#implementation-detailsnotesconstraints)
-            - [Policy Combination Limitations](#policy-combination-limitations)
+            - [Policy Precedence](#policy-precedence)
             - [Observation Window and Sampling Configuration](#observation-window-and-sampling-configuration)
             - [Cron Policy Maintenance Window Support](#cron-policy-maintenance-window-support)
             - [One-to-One Relationship Between Warm Pool and Autoscaler](#one-to-one-relationship-between-warm-pool-and-autoscaler)
@@ -146,8 +148,6 @@ Cluster-level node scaling is handled by the cluster autoscaler and is out of sc
 that could conflict with `SandboxSet` scaling policies. This proposal does not address coordination
 between HPA and `PoolAutoscaler` for now and will be extended in the future based on usage scenarios
 and user feedback.
-- **Multi-policy combination**: Currently, cron-based and capacity-based policies cannot be used simultaneously.
-Future enhancements may support policy composition with clear precedence rules.
 - **Maintenance window support**: Cron-based policies do not currently support maintenance window configuration.
 This will be added based on user requirements and feedback.
 
@@ -197,8 +197,7 @@ The API is designed following Kubernetes best practices, with clear separation b
 **Key Design Principles**:
 - **One autoscaler per target**: Each `SandboxSet` can be managed by at most one `PoolAutoscaler`
 to prevent conflicts
-- **Policy exclusivity**: Cron-based and capacity-based policies are mutually exclusive
-to ensure predictable behavior
+- **Policy precedence**: A triggered Cron policy takes priority over the capacity policy
 - **Bounds enforcement**: All scaling operations respect `minReplicas` and `maxReplicas` constraints
 - **Status transparency**: Rich status information enables observability and debugging
 
@@ -300,15 +299,15 @@ type CapacityPolicy struct {
 }
 
 type CapacityScalingRules struct {
-	// StabilizationWindowSeconds is the number of seconds for which past recommendations should be
-	// considered while scaling up or scaling down.
-	// When set explicitly, StabilizationWindowSeconds must be within [60, 3600]
-	// (one minute to one hour); the validating webhook rejects other values.
-	// If not set, the controller applies the built-in defaults:
-	// - For scale up: 60 seconds.
-	// - For scale down: 300 seconds.
+	// StabilizationWindowSeconds sets the cooldown for this direction.
 	// +optional
 	StabilizationWindowSeconds *int32
+	// SelectPolicy chooses how to combine the remaining allowances.
+	// +optional
+	SelectPolicy *ScalingPolicySelect
+	// Policies limit replica changes over rolling windows.
+	// +optional
+	Policies []CapacityScalingPolicy
 }
 
 // PoolAutoscalerStatus describes the current status of a pool autoscaler.
@@ -317,8 +316,8 @@ type PoolAutoscalerStatus struct {
 	// +optional
 	ObservedGeneration *int64
 
-	// LastScaleTime is the last time the PoolAutoscaler scaled the number of pods,
-	// used by the autoscaler to control how often the number of pods is changed.
+	// LastScaleTime is used for the scale-up cooldown. See the status table
+	// for how the controller handles a scale request changed by admission.
 	// +optional
 	LastScaleTime *metav1.Time
 
@@ -394,7 +393,7 @@ pool autoscaler introduces configurable upper and lower capacity limits.
 
 | Field           | Description                                                                                                                                                                                                        | Use Cases                                                                                                                                                                                                                                                                                                                                                                                             | Validation Rules                                                                                                                                   |
 |-----------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------|
-| **maxReplicas** | The upper limit for the number of replicas to which the autoscaler can scale up.                                                                                                                                   | 1. *Limit scaling up*: Prevents autoscaler from scaling beyond the specified maximum, protecting cluster resources and controlling costs. Prevents infinite scaling that could exhaust cluster resources.<br/>2. *Immediate scale down*: When current replicas exceed `maxReplicas` (e.g., manual scaling or autoscaler config update), autoscaler immediately scales down to the maximum limit.<br/> | 1. *Required field*: Must be specified in the autoscaler spec.<br/>2. *Must be greater than 0.*<br/>3. *Must be >= `minReplicas`.*                 |
+| **maxReplicas** | Upper bound for the requested replica count. | A correction from above this bound may exceed a rolling limit once the cooldown permits scaling. | Required. Must be positive and at least `minReplicas`. |
 | **minReplicas** | The lower limit for the number of replicas to which the autoscaler can scale down.                                                                                                                                 | 1. *Prevent excessive scale down*: Ensures a minimum number of pods are always available, maintaining service availability and handling baseline traffic.<br/> 2. *Default behavior*: If not specified, defaults to 0 pods.                                                                                                                                                                              | 1. *Optional field*: Can be omitted, in which case it defaults to 0.<br/>2. *Relationship with maxReplicas*: `maxReplicas` must be >= `minReplicas`. |
 | **suspend**     | A boolean flag that controls whether the autoscaler controller should suspend subsequent policy executions. When set to `true`, the controller will not sync the policy. When `false`, the policy is synced normally. | 1. *Temporary suspension*: Temporarily pause policy execution during maintenance, debugging, or troubleshooting without deleting the autoscaler object.<br/> 2. *Conditional execution*: Use suspend flag to enable/disable autoscaler based on external conditions or feature flags.                                                                                                                 | 1. *Optional field*: Can be omitted.                                                                                                               |
 
@@ -426,12 +425,17 @@ that the cluster maintains a safe level of available resources.
 |---------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------|
 | **targetAvailable** | Used to specify the usable idle capacity of the resource pool.                                                                                                                                                                                  | 1. *Available capacity management*: To manage resource pool capacity while balancing cost efficiency and resource provisioning speed.           | 1. *Required field*: Must be specified, cannot be empty or omitted.                                                                            |
 | **tolerance**       | The tolerance on the difference between the current and desired available capacity under which no updates are made to the desired number of replicas. This prevents scaling for small value variations that are within the tolerance threshold. | 1. *Reduce unnecessary scaling*: Prevent scaling actions for small available fluctuations that don't warrant replicas count changes.            | 1. *Optional field*: Can be omitted.<br/>2. *Non-negative constraint*: Must be >=0.                                                            |
-| **scaleUp**         | Configures the scaling behavior for scaling up (increasing the number of replicas). Defines the minimum amount of available resources that must be retained in the resource pool.                                                               | 1. *Handle sustained traffic surges*: Ensure sufficient resources are available to serve applications and prevent request latency fluctuations. | 1. *Optional field*: Can be omitted. If not configured, no external guarantees are provided for the available capacity of the resource pool.   |
-| **scaleDown**       | Configures the scaling behavior for scaling down (decreasing the number of replicas). Defines the upper bound of available resources that the policy resource pool can retain.                                                                  | 1. *Cost optimization*: Restrict the maximum capacity of the resource pool to keep resource costs under control.                                | 1. *Optional field*: Can be omitted. If not configured, no additional limits are imposed on the total available capacity of the resource pool. |
+| **scaleUp**         | Configures the cooldown and rolling limits for capacity increases. | Control how quickly the pool grows. | Optional. |
+| **scaleDown**       | Configures the cooldown and rolling limits for capacity decreases. | Retain spare capacity after a burst. | Optional. |
 
-| Field                          | Description                                                                                                                                                                                                                                                                                                                                                                                                                            | Use Cases                                                                                                                                                                                                                                                                                                                                                                                                                    | Validation                                                                                                                                                                                                                           |
-|--------------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| **stabilizationWindowSeconds** | The number of seconds for which past recommendations should be considered while scaling up or scaling down. This creates a stabilization window that prevents flapping by choosing the safest value from recent recommendations instead of applying the latest recommendation immediately. For scale-up, it selects the minimum recommendation from the window. For scale-down, it selects the maximum recommendation from the window. | 1. *Prevent flapping*: Smooth the scaling by using a stabilization window to avoid rapid scaling oscillations.<br/>2. *Conservative scale-down*: Use longer stabilization windows for scale-down to prevent premature reduction during temporary decrease in the rate of resource consumption.<br/>3. *Aggressive scale-up*: Use shorter or zero stabilization windows for scale-up to respond quickly to traffic increases. | 1. *Optional field*: Can be omitted. If not specified, uses the default values:<br/> - For scale up: 0 (no stabilization).<br/> - For scale-down: 300 seconds (5min).<br/> 2. *Range validation*: must be >= 0 and <= 3600 (1 hour). |
+Both directions support `stabilizationWindowSeconds` from 60 to 3600 seconds.
+Scale-up waits after any change and defaults to 60 seconds, subject to a minimum
+of the Sandbox Pending timeout plus 10 seconds. Scale-down waits after the last
+locally recorded decrease and defaults to 300 seconds.
+
+The optional `policies` and `selectPolicy` fields limit the cumulative change in
+each direction. See [Rolling limits for PoolAutoscaler capacity scaling](./20270101-poolautoscaler-rolling-limits.md)
+for the API, window calculation and upgrade guidance.
 
 Available capacity can be configured using absolute values or percentage.
 The percentage is defined relative to the current replica count of the resource pool,
@@ -442,13 +446,13 @@ enabling proportional scaling that adapts to pool size changes.
 | Field                   | Description                                                                                                                                                                                                                                                                                                                |
 |-------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | **observedGeneration**  | The most recent generation observed by this autoscaler. This field is used to track which version of the autoscaler spec the controller has processed. It helps prevent the controller from acting on stale configuration when the autoscaler spec is updated while the controller is processing a previous version.       |
-| **lastScaleTime**       | The last time the autoscaler scaled the number of pods. This timestamp is used by the autoscaler to control how often the number of pods is changed, helping to prevent rapid scaling oscillations and ensuring scaling actions are spaced appropriately.                                                                  |
-| **currentReplicas**     | Current number of replicas of pods managed by this autoscaler, as last seen by the autoscaler. This represents the actual current replica count of the target warming pool that the autoscaler is managing.                                                                                                                |
-| **desiredReplicas**     | The desired number of the replicas of pods managed by this autoscaler, as last calculated by the autoscaler. This represents the target replica count that the autoscaler controller has calculated based on policies, but may differ from the actual currentReplicas due to rate limiting, stabilization, or constraints. |
+| **lastScaleTime**       | With a nonempty policy list or explicit `Disabled` in either direction, this timestamp records the last confirmed replica change. Otherwise it records the last successful scale request. The controller uses it for the scale-up cooldown. |
+| **currentReplicas**     | The observed `SandboxSet.status.replicas` at the start of reconciliation. |
+| **desiredReplicas**     | The final target for `SandboxSet.spec.replicas` after applying bounds, cooldowns, rolling limits and the startup budget. Admission can change the accepted value. |
 | **suspended**           | Whether the autoscaler controller has suspend subsequent policy executions. When `true`, the controller will not sync the policy. when `false`, the policy synced normally.                                                                                                                                                |
 | **appliedCronPolicies** | Cron policy execution status.                                                                                                                                                                                                                                                                                              |
 | **currentCapacity**     | The current number of available capacity managed by this autoscaler, as last seen by the autoscaler. This represents the actual current available capacity of the target warming pool that the autoscaler is managing.                                                                                                     |
-| **condition**           | The set of conditions required for this autoscaler to scale its target, and indicates whether or not those conditions are met. This is an array of PoolAutoscalerCondition objects, each representing a specific condition type with its status, reason and message.                                                       |
+| **conditions**          | Conditions include `ScalingLimited`, which reports whether replica bounds or capacity rules constrained the request. |
 
 #### Metrics
 
@@ -557,6 +561,49 @@ The warming pool will be scaled up to 50 replicas at 8:00 AM. This is constraine
 the configured maximum number of replicas.
 At 8:00 PM, the warming pool will be scaled down to 30 replicas. This is constrained by
 the configured minimum number of replicas.
+
+##### Rolling Limits for Capacity Scaling
+
+For a `SandboxSet` named `training-pool`, keep 20 idle Sandboxes and limit changes
+over five minutes. Use `Max` to allow the larger remaining increase and `Min` to
+enforce both limits on decreases.
+
+```yaml
+apiVersion: agents.kruise.io/v1alpha1
+kind: PoolAutoscaler
+metadata:
+  name: training-pool
+spec:
+  scaleTargetRef:
+    kind: SandboxSet
+    name: training-pool
+  minReplicas: 10
+  maxReplicas: 1000
+  capacityPolicy:
+    targetAvailable: 20
+    scaleUp:
+      stabilizationWindowSeconds: 60
+      selectPolicy: Max
+      policies:
+        - {type: Percent, value: 100, periodSeconds: 300}
+        - {type: Replicas, value: 100, periodSeconds: 300}
+    scaleDown:
+      stabilizationWindowSeconds: 60
+      selectPolicy: Min
+      policies:
+        - {type: Percent, value: 20, periodSeconds: 300}
+        - {type: Replicas, value: 50, periodSeconds: 300}
+```
+
+With all 500 replicas idle and no prior changes, the capacity policy recommends
+20. The percentage rule allows removing 100 replicas and the fixed rule allows
+50. The autoscaler requests 450 and reports `ScalingLimited=True` with reason
+`ScaleDownRateLimited`. If the API accepts 450, the 60-second cooldown ends
+before the 300-second allowance renews. Once the change expires, the autoscaler
+can request 400 if the pool has converged and demand remains low.
+
+Set `scaleDown.selectPolicy` to `Disabled` to pause capacity-driven decreases.
+Cron schedules and necessary corrections to replica bounds still apply.
 
 ##### Capacity-Based Scaling with Watermarks
 
@@ -860,16 +907,12 @@ maintaining the target idle ratio while respecting the upper bound.
 
 ### Implementation Details/Notes/Constraints
 
-#### Policy Combination Limitations
+#### Policy Precedence
 
-Currently, the autoscaler does not support simultaneous configuration of cron-based policies and
-capacity-based policies. This limitation exists to avoid potential conflicts and ensure
-predictable scaling behavior. The autoscaler will prioritize one policy type when both are configured,
-which may lead to unexpected scaling results.
-
-*Future Enhancement*: Support for combining cron-based and capacity-based policies will be added
-based on product requirements and user feedback. The implementation will include conflict
-resolution mechanisms and clear precedence rules to ensure consistent and predictable autoscaling behavior.
+When a Cron policy triggers, it takes precedence over the capacity policy and
+bypasses its cooldown and rolling limits. Replica bounds and the SandboxSet
+startup budget still apply. Successful scheduled changes count toward later
+capacity decisions while rolling limits are configured.
 
 #### Observation Window and Sampling Configuration
 
@@ -923,19 +966,11 @@ Final Available = sum(availableReplicas from all samples) / number of samples
 - After a controller restart, the capacity path performs no scaling for roughly half of one observation window while samples accumulate. Cron-triggered scaling is not subject to this warm-up guard, since it represents explicit, time-driven user intent.
 - While warming up, `ScalingActive` is reported as `False` with reason `InsufficientObservationWindow`. Scaling is genuinely inactive in this state, so the condition uses the same polarity as the suspended state — this keeps alerts keyed on `ScalingActive != True` accurate.
 
-**Integration with Stabilization Windows**:
+**Observation, cooldown and rolling limits**
 
-The observation window is separate from but complementary to stabilization windows used in scaling policies:
-
-- **Observation Window**: Determines **when** and **how** samples are collected
-    - Collects raw resource state samples
-    - Aggregates samples to determine current metric value
-    - Provides input to scaling decision algorithm
-
-- **Stabilization Window**: Determines **how** past recommendations are considered
-    - Operates on scaling recommendations (not raw samples)
-    - Selects conservative recommendation from historical recommendations
-    - Applied after observation window aggregation
+The observation window supplies averaged samples for the capacity recommendation.
+The cooldown determines when another change is eligible. Rolling limits determine
+how far the requested replica count can move toward that recommendation.
 
 #### Cron Policy Maintenance Window Support
 
@@ -968,13 +1003,13 @@ prevent conflicts, and maintain system stability.
 
 *Risk*: The introduction of multiple scaling policies (cron-based and capacity-based) increases
 the computational complexity of the autoscaler controller. The controller needs to evaluate
-multiple policy types, calculate scaling recommendations, maintain historical state for
-stabilization windows, and process cron schedules. This requires additional memory and
+multiple policy types, calculate scaling recommendations, retain successful changes for
+rolling limits, and process cron schedules. This requires additional memory and
 storage resources, which can be amplified in large-scale clusters with many autoscaler instances.
 
 *Impact*:
 - Increased CPU usage for policy evaluation and calculation
-- Higher memory consumption for storing historical recommendations and cron schedule state
+- Higher memory consumption for storing recent replica changes and cron schedule state
 - Potential performance degradation in clusters with hundreds or thousands of autoscaler resources
 - Increased latency in scaling decisions due to complex calculations
 
@@ -986,7 +1021,7 @@ storage resources, which can be amplified in large-scale clusters with many auto
     - Limit the number of cron policy per autoscaler
 - *Optimized Algorithms*: Implement efficient algorithms that avoid unnecessary recalculations:
     - Cache cron schedule evaluations
-    - Use incremental updates for recommendation history
+    - Retain at most 1800 seconds of successful changes when rolling limits are configured
     - Optimize memory usage through efficient data structures
 - *Resource Monitoring*: Provide metrics to monitor controller resource consumption and
   alert when thresholds are exceeded
@@ -1020,10 +1055,7 @@ scaling operations. This can occur due to:
     - High watermark: Threshold that must be exceeded before scaling down
     - Low watermark: Threshold that must be crossed before scaling up
     - Prevents oscillation around a single threshold value
-- **Stabilization Windows**: Implement stabilization windows to:
-    - Collect multiple recommendations over a time period
-    - Select the most conservative recommendation to prevent flapping
-    - Provide separate stabilization windows for scale-up and scale-down
+- Use rolling limits to cap replica changes across multiple cooldown periods.
 
 #### Extreme Behavior from Invalid Configuration Combinations
 
@@ -1042,12 +1074,8 @@ scaling operations. This can occur due to:
 *Mitigation*:
 - *API Validation*: Implement comprehensive API validation to prevent invalid configurations:
     - Validate cron expression syntax at API admission time
-    - Reject conflicting policy combinations (e.g., cron and capacity-based policies together)
     - Validate parameter ranges (e.g., min/max replicas, scaling percentages)
     - Check for logical inconsistencies (e.g., minReplicas > maxReplicas)
-- *Restricted API Combinations*: Enforce restrictions on how policies can be combined:
-    - Only allow one policy type per autoscaler (cron OR capacity-based, not both)
-    - Prevent mutually exclusive configurations
 - *Reasonable Default Values*: Provide sensible defaults that prevent extreme behavior:
     - Default stabilization windows and cooldown periods
     - Default tolerance values that prevent over-reaction
@@ -1245,7 +1273,7 @@ the CRD definition and the controller implementation.
 - Test cron expression parsing and validation
 - Verify capacity policy validation (targetAvailable, tolerance, stabilization windows)
 - Test one-to-one relationship enforcement (rejecting multiple autoscalers for same target)
-- Validate policy combination restrictions (cron vs. capacity-based)
+- Validate capacity scaling policies in both directions
 
 **Controller Logic Tests**:
 - Test cron policy evaluation and scheduling
@@ -1272,7 +1300,7 @@ the CRD definition and the controller implementation.
 **Policy Interaction Tests**:
 - Test cron policy execution timing
 - Test capacity policy evaluation during resource consumption/release
-- Test policy precedence when both types are configured (should be rejected)
+- Test Cron precedence and its effect on later capacity limits
 
 **Status and Observability Tests**:
 - Verify status fields are updated correctly

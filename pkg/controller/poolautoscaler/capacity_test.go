@@ -775,7 +775,7 @@ func TestRecordScale(t *testing.T) {
 			lastScaleDownAt: time.Now().Add(-5 * time.Second),
 		}
 		now := time.Now()
-		m.recordScale(true, now)
+		m.recordScale(scaleEvent{at: now, before: 5, after: 10}, false)
 		assert.Equal(t, now, m.lastScaleUpAt)
 		// lastScaleDownAt unchanged
 		assert.False(t, m.lastScaleDownAt.IsZero())
@@ -786,7 +786,7 @@ func TestRecordScale(t *testing.T) {
 			lastScaleUpAt: time.Now().Add(-5 * time.Second),
 		}
 		now := time.Now()
-		m.recordScale(false, now)
+		m.recordScale(scaleEvent{at: now, before: 10, after: 5}, false)
 		assert.Equal(t, now, m.lastScaleDownAt)
 		// lastScaleUpAt unchanged
 		assert.False(t, m.lastScaleUpAt.IsZero())
@@ -800,9 +800,30 @@ func TestRecordScale(t *testing.T) {
 				{timestamp: now.Add(-15 * time.Second), available: 6, statusReplicas: 10},
 			},
 		}
-		m.recordScale(true, now)
+		m.recordScale(scaleEvent{at: now, before: 5, after: 10}, false)
 		assert.Len(t, m.samples, 2)
 	})
+}
+
+func TestCapacityRetryWaitsForNewSample(t *testing.T) {
+	now := time.Unix(100, 0)
+	next := now.Add(time.Duration(samplingIntervalSeconds) * time.Second)
+	m := &capacityMonitor{}
+	require.True(t, m.addSampleIfDue(10, 10, now))
+
+	// A reversed increase must not defer a subsequent decrease. If that
+	// decrease also makes no progress, both directions must wait.
+	m.deferRetryIfNoProgress(10, 15, 9)
+	require.False(t, m.shouldScale(sourceCapacity, 9, 15))
+	require.True(t, m.shouldScale(sourceCapacity, 9, 5))
+	m.deferRetryIfNoProgress(9, 5, 9)
+	require.False(t, m.addSampleIfDue(9, 9, next.Add(-time.Nanosecond)))
+	assert.False(t, m.shouldScale(sourceCapacity, 9, 5))
+	assert.False(t, m.shouldScale(sourceCapacity, 9, 15))
+
+	require.True(t, m.addSampleIfDue(9, 9, next))
+	assert.True(t, m.shouldScale(sourceCapacity, 9, 5))
+	assert.True(t, m.shouldScale(sourceCapacity, 9, 15))
 }
 
 func TestAddSampleIfDue(t *testing.T) {
@@ -1402,47 +1423,45 @@ func TestApplyStabilizationWindow_Cooldown(t *testing.T) {
 	}
 }
 
-func TestRecordScaleAction(t *testing.T) {
-	t.Run("record scale up action", func(t *testing.T) {
-		r := &Reconciler{monitors: make(map[types.NamespacedName]*capacityMonitor)}
-		key := types.NamespacedName{Namespace: "default", Name: "test-pa"}
-		monitor := &capacityMonitor{}
-		r.monitors[key] = monitor
+func TestMonitorScaleHistory(t *testing.T) {
+	// Growing the window must see the same history regardless of whether a
+	// short window was evaluated just before or after its expiry.
+	for _, elapsed := range []time.Duration{59 * time.Second, 60 * time.Second, 61 * time.Second} {
+		t.Run(elapsed.String(), func(t *testing.T) {
+			pa := newPoolAutoscaler("pa", "ns", "pool", 1000, &agentsv1alpha1.CapacityPolicy{
+				ScaleDown: replicaRateRules(60),
+			})
+			key := types.NamespacedName{Namespace: pa.Namespace, Name: pa.Name}
+			r := newTestReconciler(pa)
+			m := r.getOrCreateMonitorFor(key, pa.UID, "pool", "pool-uid")
+			now := time.Now()
+			first := scaleEvent{at: now, before: 500, after: 450}
+			m.recordScale(first, true)
+			r.syncScaleHistory(key, pa, now.Add(elapsed))
+			pa.Spec.CapacityPolicy.ScaleDown = replicaRateRules(300)
+			target, reason, err := r.applyRateLimit(pa, m, 450, 20, now.Add(62*time.Second))
+			require.NoError(t, err)
+			assert.Equal(t, int32(450), target)
+			assert.Equal(t, reasonScaleDownRateLimited, reason)
 
-		r.recordScaleAction(key, true)
-
-		assert.False(t, monitor.lastScaleUpAt.IsZero())
-		assert.True(t, monitor.lastScaleDownAt.IsZero())
-	})
-
-	t.Run("record scale down action", func(t *testing.T) {
-		r := &Reconciler{monitors: make(map[types.NamespacedName]*capacityMonitor)}
-		key := types.NamespacedName{Namespace: "default", Name: "test-pa"}
-		monitor := &capacityMonitor{}
-		r.monitors[key] = monitor
-
-		r.recordScaleAction(key, false)
-
-		assert.True(t, monitor.lastScaleUpAt.IsZero())
-		assert.False(t, monitor.lastScaleDownAt.IsZero())
-	})
-
-	t.Run("samples not cleared after recordScaleAction", func(t *testing.T) {
-		r := &Reconciler{monitors: make(map[types.NamespacedName]*capacityMonitor)}
-		key := types.NamespacedName{Namespace: "default", Name: "test-pa"}
-		now := time.Now()
-		monitor := &capacityMonitor{
-			samples: []sample{
-				{timestamp: now.Add(-30 * time.Second), available: 5, statusReplicas: 10},
-				{timestamp: now.Add(-15 * time.Second), available: 6, statusReplicas: 10},
-			},
-		}
-		r.monitors[key] = monitor
-
-		r.recordScaleAction(key, true)
-
-		assert.Len(t, monitor.samples, 2) // samples still exist
-	})
+			// Changing direction or disabling with a list keeps both directions.
+			pa.Spec.CapacityPolicy.ScaleUp = pa.Spec.CapacityPolicy.ScaleDown
+			pa.Spec.CapacityPolicy.ScaleDown = nil
+			disabled := agentsv1alpha1.DisabledPolicySelect
+			pa.Spec.CapacityPolicy.ScaleUp.SelectPolicy = &disabled
+			second := scaleEvent{at: now.Add(10 * time.Minute), before: 450, after: 470}
+			m.recordScale(second, true)
+			r.syncScaleHistory(key, pa, now.Add(30*time.Minute-time.Nanosecond))
+			assert.Equal(t, []scaleEvent{first, second}, m.scaleEvents)
+			r.syncScaleHistory(key, pa, now.Add(30*time.Minute))
+			assert.Equal(t, []scaleEvent{second}, m.scaleEvents)
+			pa.Spec.CapacityPolicy.ScaleUp.Policies = nil
+			r.syncScaleHistory(key, pa, now.Add(31*time.Minute))
+			assert.Empty(t, m.scaleEvents)
+			assert.Equal(t, now, m.lastScaleDownAt)
+			assert.Equal(t, second.at, m.lastScaleUpAt)
+		})
+	}
 }
 
 // TestApplyStabilizationWindow_DefaultWindow tests the fallback logic when
@@ -1603,6 +1622,7 @@ func TestGetOrCreateMonitorFor_IdentityChange(t *testing.T) {
 					{timestamp: time.Now(), available: 5, statusReplicas: 10},
 				},
 				lastScaleUpAt: time.Now(),
+				scaleEvents:   []scaleEvent{{at: time.Now(), before: 5, after: 10}},
 			}
 			r.monitors[key] = existing
 
@@ -1611,9 +1631,11 @@ func TestGetOrCreateMonitorFor_IdentityChange(t *testing.T) {
 			if tt.expectSameMonit {
 				assert.Same(t, existing, got)
 				assert.Len(t, got.samples, 1)
+				assert.Len(t, got.scaleEvents, 1)
 			} else {
 				assert.NotSame(t, existing, got)
 				assert.Empty(t, got.samples, "stale samples must not leak into the new monitor")
+				assert.Empty(t, got.scaleEvents, "stale events must not leak into the new monitor")
 				assert.True(t, got.lastScaleUpAt.IsZero(), "stale cooldowns must not leak into the new monitor")
 				assert.Equal(t, tt.requestUID, got.paUID)
 				assert.Equal(t, tt.requestTarget, got.targetRef)

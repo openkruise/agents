@@ -24,9 +24,11 @@ import (
 
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/klog/v2"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/scalingpolicy"
 )
 
 const pendingSafetyMargin = 10 * time.Second
@@ -76,7 +78,7 @@ type sample struct {
 type capacityMonitor struct {
 	mu sync.Mutex
 
-	// Samples and local cooldowns belong to one PoolAutoscaler and SandboxSet.
+	// Samples, cooldowns and scaling history belong to one PoolAutoscaler and SandboxSet.
 	// The target name alone cannot distinguish a deleted pool from its replacement.
 	paUID     types.UID
 	targetRef string
@@ -88,24 +90,148 @@ type capacityMonitor struct {
 	samples      []sample
 	lastSampleAt time.Time
 
+	// A successful patch can still make no progress after admission. Wait
+	// for a fresh sample before trying the same capacity direction again.
+	deferScaleUp, deferScaleDown bool
+
 	// Cooldown timestamps: last time a scale operation was executed
 	// in each direction. Zero means never scaled in that direction
 	// (no cooldown — first scale is immediate).
 	lastScaleUpAt   time.Time
 	lastScaleDownAt time.Time
+
+	// Successful writes in receipt order. Each direction spends its own
+	// allowance, but both are needed to determine a window's starting size.
+	scaleEvents []scaleEvent
 }
 
-// recordScale sets the cooldown timestamp for the given direction.
-// Called after a scale operation completes. Does NOT clear samples —
-// the observation window is continuously maintained.
-func (m *capacityMonitor) recordScale(scaleUp bool, now time.Time) {
+func scalingDisabled(rules *agentsv1alpha1.CapacityScalingRules) bool {
+	return rules != nil && rules.SelectPolicy != nil && *rules.SelectPolicy == agentsv1alpha1.DisabledPolicySelect
+}
+
+// A disabled direction without any rules still opts into response-based
+// accounting, but there is no rolling window to maintain.
+func scaleAccounting(policy *agentsv1alpha1.CapacityPolicy) (trackHistory, useResponse bool) {
+	if policy == nil {
+		return false, false
+	}
+	trackHistory = (policy.ScaleUp != nil && len(policy.ScaleUp.Policies) > 0) ||
+		(policy.ScaleDown != nil && len(policy.ScaleDown.Policies) > 0)
+	return trackHistory, trackHistory || scalingDisabled(policy.ScaleUp) || scalingDisabled(policy.ScaleDown)
+}
+
+func (m *capacityMonitor) shouldScale(source scalingPolicySource, current, requested int32) bool {
+	if current == requested {
+		return false
+	}
+	if source != sourceCapacity {
+		return true
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if scaleUp {
-		m.lastScaleUpAt = now
-	} else {
-		m.lastScaleDownAt = now
+	if requested > current {
+		return !m.deferScaleUp
 	}
+	return !m.deferScaleDown
+}
+
+// A Watch can enqueue the pool again before the scheduled requeue. Only
+// defer the attempted direction, independently of the actual change.
+func (m *capacityMonitor) deferRetryIfNoProgress(current, requested, applied int32) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if requested > current && applied <= current {
+		m.deferScaleUp = true
+	}
+	if requested < current && applied >= current {
+		m.deferScaleDown = true
+	}
+}
+
+// recordScale updates the local cooldown and optional rolling history together.
+// Keep the observation window intact after scaling.
+func (m *capacityMonitor) recordScale(event scaleEvent, track bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if event.after > event.before {
+		m.lastScaleUpAt = event.at
+	} else {
+		m.lastScaleDownAt = event.at
+	}
+	if track {
+		m.pruneScaleEventsLocked(event.at)
+		m.scaleEvents = append(m.scaleEvents, event)
+	}
+}
+
+// Keep the longest supported period, even for short policies. Extending a
+// period must not depend on how often the controller ran before the edit.
+func (m *capacityMonitor) pruneScaleEventsLocked(now time.Time) {
+	cutoff := now.Add(-scalingpolicy.MaxPeriodSeconds * time.Second)
+	for len(m.scaleEvents) > 0 && !m.scaleEvents[0].at.After(cutoff) {
+		m.scaleEvents = m.scaleEvents[1:]
+	}
+}
+
+// Observe removals even during suspension or target lookup failure. Leave
+// samples and cooldowns to the existing getOrCreateMonitorFor identity check.
+func (r *Reconciler) syncScaleHistory(key types.NamespacedName, pa *agentsv1alpha1.PoolAutoscaler, now time.Time) {
+	r.mu.Lock()
+	m := r.monitors[key]
+	r.mu.Unlock()
+	if m == nil {
+		return
+	}
+	trackHistory, useResponse := scaleAccounting(pa.Spec.CapacityPolicy)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	sameTarget := m.paUID == pa.UID && m.targetRef == pa.Spec.ScaleTargetRef.Name
+	if !sameTarget || !useResponse {
+		m.deferScaleUp, m.deferScaleDown = false, false
+	}
+	if !sameTarget || !trackHistory {
+		m.scaleEvents = nil
+		return
+	}
+	m.pruneScaleEventsLocked(now)
+}
+
+// applyRateLimit is called only after the original bounds and cooldown checks.
+func (r *Reconciler) applyRateLimit(pa *agentsv1alpha1.PoolAutoscaler, m *capacityMonitor, current, bounded int32, now time.Time) (int32, string, error) {
+	if current == bounded {
+		return bounded, "", nil
+	}
+	policy := pa.Spec.CapacityPolicy
+	rules, direction, reason := policy.ScaleDown, "scaleDown", reasonScaleDownRateLimited
+	if bounded > current {
+		rules, direction, reason = policy.ScaleUp, "scaleUp", reasonScaleUpRateLimited
+	}
+	if rules == nil || (rules.SelectPolicy == nil && len(rules.Policies) == 0) {
+		return bounded, "", nil
+	}
+	if errs := scalingpolicy.Validate(rules, field.NewPath("spec", "capacityPolicy", direction)); len(errs) > 0 {
+		return current, "", errs.ToAggregate()
+	}
+
+	var target int32
+	switch {
+	case scalingDisabled(rules):
+		target, reason = current, reasonScalingDisabled
+	case len(rules.Policies) == 0:
+		return bounded, "", nil
+	default:
+		m.mu.Lock()
+		target = limitChange(now, current, bounded, rules, m.scaleEvents)
+		m.mu.Unlock()
+	}
+
+	// Even Disabled must allow the minimum correction back into range.
+	// Preserve the original bound reason if the final target did not change.
+	target, _, _ = r.clampToBounds(pa, target)
+	if target == bounded {
+		return bounded, "", nil
+	}
+	return target, reason, nil
 }
 
 // addSampleIfDue adds a new sample if the sampling interval has elapsed.
@@ -128,6 +254,7 @@ func (m *capacityMonitor) addSampleIfDue(available, statusReplicas int32, now ti
 		statusReplicas: statusReplicas,
 	})
 	m.lastSampleAt = now
+	m.deferScaleUp, m.deferScaleDown = false, false
 	return true
 }
 
@@ -203,8 +330,8 @@ type computeDesiredReplicasResult struct {
 	reason              string
 	appliedCronPolicies []agentsv1alpha1.CronScalingPolicyStatus
 	source              scalingPolicySource // which policy determined the desired replicas
-	// limitReason is "TooManyReplicas" or "TooFewReplicas" when a bound
-	// actively suppresses unmet demand. Empty when not limited.
+	// limitReason describes the bound or rate policy that constrained the
+	// recommendation. Empty when not limited.
 	limitReason string
 }
 
@@ -274,9 +401,9 @@ func (r *Reconciler) computeDesiredReplicas(ctx context.Context, pa *agentsv1alp
 		// boundary.
 		if desired > pa.Spec.MaxReplicas {
 			if pa.Spec.MaxReplicas == specReplicas {
-				return computeDesiredReplicasResult{specReplicas, "already at maxReplicas, scale-up skipped", cronStatuses, sourceCapacity, "TooManyReplicas"}, nil
+				return computeDesiredReplicasResult{specReplicas, "already at maxReplicas, scale-up skipped", cronStatuses, sourceCapacity, reasonTooManyReplicas}, nil
 			}
-			return computeDesiredReplicasResult{pa.Spec.MaxReplicas, "scale-up limited by maxReplicas", cronStatuses, sourceCapacity, "TooManyReplicas"}, nil
+			return computeDesiredReplicasResult{pa.Spec.MaxReplicas, "scale-up limited by maxReplicas", cronStatuses, sourceCapacity, reasonTooManyReplicas}, nil
 		}
 		return computeDesiredReplicasResult{desired, "available below lower watermark", cronStatuses, sourceCapacity, ""}, nil
 	}
@@ -302,7 +429,7 @@ func (r *Reconciler) computeDesiredReplicas(ctx context.Context, pa *agentsv1alp
 			if pa.Spec.MinReplicas == specReplicas {
 				return computeDesiredReplicasResult{specReplicas, "already at minReplicas, scale-down skipped", cronStatuses, sourceCapacity, ""}, nil
 			}
-			return computeDesiredReplicasResult{pa.Spec.MinReplicas, "scale-down limited by minReplicas", cronStatuses, sourceCapacity, "TooFewReplicas"}, nil
+			return computeDesiredReplicasResult{pa.Spec.MinReplicas, "scale-down limited by minReplicas", cronStatuses, sourceCapacity, reasonTooFewReplicas}, nil
 		}
 		return computeDesiredReplicasResult{desired, "available above upper watermark", cronStatuses, sourceCapacity, ""}, nil
 	}
@@ -450,17 +577,6 @@ func (r *Reconciler) deleteMonitor(key types.NamespacedName) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	delete(r.monitors, key)
-}
-
-// recordScaleAction sets the cooldown timestamp after a scale operation.
-// Does NOT clear observation window samples.
-func (r *Reconciler) recordScaleAction(key types.NamespacedName, scaleUp bool) {
-	r.mu.Lock()
-	m, ok := r.monitors[key]
-	r.mu.Unlock()
-	if ok {
-		m.recordScale(scaleUp, time.Now())
-	}
 }
 
 // computeWatermarks computes targetAvailable, lower and upper watermarks.

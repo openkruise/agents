@@ -31,6 +31,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/scalingpolicy"
 )
 
 var cronParser = cron.NewParser(cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow)
@@ -177,6 +178,8 @@ func validateCapacityPolicy(policy *agentsv1alpha1.CapacityPolicy, maxReplicas i
 	}
 
 	errList = append(errList, validateToleranceAgainstTarget(policy, fldPath)...)
+	errList = append(errList, scalingpolicy.Validate(policy.ScaleUp, fldPath.Child("scaleUp"))...)
+	errList = append(errList, scalingpolicy.Validate(policy.ScaleDown, fldPath.Child("scaleDown"))...)
 
 	// Validate stabilization windows. Only explicitly set values are
 	// checked here; nil is left to the controller-side default (60s for

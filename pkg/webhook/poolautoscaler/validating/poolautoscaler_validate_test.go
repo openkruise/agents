@@ -19,6 +19,7 @@ package validating
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 
@@ -28,10 +29,13 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
+	"sigs.k8s.io/yaml"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 )
@@ -619,6 +623,84 @@ func TestValidatePoolAutoscalerSpec(t *testing.T) {
 	}
 }
 
+func TestValidateCapacityScalingRules(t *testing.T) {
+	replicas := agentsv1alpha1.CapacityScalingPolicy{Type: agentsv1alpha1.ReplicasScalingPolicy, Value: 1, PeriodSeconds: 1}
+	percent := agentsv1alpha1.CapacityScalingPolicy{Type: agentsv1alpha1.PercentScalingPolicy, Value: 150, PeriodSeconds: 1800}
+	tests := []struct {
+		name       string
+		up, down   *agentsv1alpha1.CapacityScalingRules
+		wantFields []string
+	}{
+		{
+			name: "omitted selection and empty policies",
+			up:   &agentsv1alpha1.CapacityScalingRules{Policies: []agentsv1alpha1.CapacityScalingPolicy{percent}},
+			down: &agentsv1alpha1.CapacityScalingRules{Policies: []agentsv1alpha1.CapacityScalingPolicy{}},
+		},
+		{
+			name: "disabled with or without policies",
+			up:   &agentsv1alpha1.CapacityScalingRules{SelectPolicy: ptr.To(agentsv1alpha1.DisabledPolicySelect)},
+			down: &agentsv1alpha1.CapacityScalingRules{
+				SelectPolicy: ptr.To(agentsv1alpha1.DisabledPolicySelect),
+				Policies:     []agentsv1alpha1.CapacityScalingPolicy{replicas},
+			},
+		},
+		{
+			name: "ten policies per direction and both period bounds",
+			up: &agentsv1alpha1.CapacityScalingRules{
+				SelectPolicy: ptr.To(agentsv1alpha1.MaxChangePolicySelect),
+				Policies:     slices.Repeat([]agentsv1alpha1.CapacityScalingPolicy{replicas, percent}, 5),
+			},
+			down: &agentsv1alpha1.CapacityScalingRules{
+				SelectPolicy: ptr.To(agentsv1alpha1.MinChangePolicySelect),
+				Policies:     slices.Repeat([]agentsv1alpha1.CapacityScalingPolicy{percent, replicas}, 5),
+			},
+		},
+		{
+			name: "eleven policies",
+			down: &agentsv1alpha1.CapacityScalingRules{
+				Policies: slices.Repeat([]agentsv1alpha1.CapacityScalingPolicy{replicas}, 11),
+			},
+			wantFields: []string{"spec.capacityPolicy.scaleDown.policies"},
+		},
+		{
+			name: "unknown selection without policies and invalid disabled policy",
+			up:   &agentsv1alpha1.CapacityScalingRules{SelectPolicy: ptr.To(agentsv1alpha1.ScalingPolicySelect("Unknown"))},
+			down: &agentsv1alpha1.CapacityScalingRules{
+				SelectPolicy: ptr.To(agentsv1alpha1.DisabledPolicySelect),
+				Policies:     []agentsv1alpha1.CapacityScalingPolicy{replicas, {Type: "Unknown", Value: -1, PeriodSeconds: 1801}},
+			},
+			wantFields: []string{
+				"spec.capacityPolicy.scaleUp.selectPolicy",
+				"spec.capacityPolicy.scaleDown.policies[1].type",
+				"spec.capacityPolicy.scaleDown.policies[1].value",
+				"spec.capacityPolicy.scaleDown.policies[1].periodSeconds",
+			},
+		},
+		{
+			name: "missing required policy fields",
+			up:   &agentsv1alpha1.CapacityScalingRules{Policies: []agentsv1alpha1.CapacityScalingPolicy{{}}},
+			wantFields: []string{
+				"spec.capacityPolicy.scaleUp.policies[0].type",
+				"spec.capacityPolicy.scaleUp.policies[0].value",
+				"spec.capacityPolicy.scaleUp.policies[0].periodSeconds",
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			policy := &agentsv1alpha1.CapacityPolicy{TargetAvailable: intstr.FromInt32(10), ScaleUp: tt.up, ScaleDown: tt.down}
+			before := policy.DeepCopy()
+			errs := validateCapacityPolicy(policy, 50, field.NewPath("spec", "capacityPolicy"))
+			assert.Equal(t, before, policy)
+			var fields []string
+			for _, err := range errs {
+				fields = append(fields, err.Field)
+			}
+			assert.ElementsMatch(t, tt.wantFields, fields)
+		})
+	}
+}
+
 func int32Ptr(v int32) *int32 {
 	return &v
 }
@@ -651,18 +733,30 @@ func TestHandle(t *testing.T) {
 	_ = clientgoscheme.AddToScheme(scheme)
 	decoder := admission.NewDecoder(scheme)
 
-	validPA := &agentsv1alpha1.PoolAutoscaler{
-		ObjectMeta: metav1.ObjectMeta{Name: "test-pa", Namespace: "default"},
-		Spec: agentsv1alpha1.PoolAutoscalerSpec{
-			ScaleTargetRef: agentsv1alpha1.CrossVersionObjectReference{
-				Kind: "SandboxSet",
-				Name: "test-sbs",
-			},
-			MaxReplicas: 50,
-			CapacityPolicy: &agentsv1alpha1.CapacityPolicy{
-				TargetAvailable: intstr.FromInt32(10),
-			},
-		},
+	// A legacy manifest must round-trip without gaining rate limits.
+	validPA := &agentsv1alpha1.PoolAutoscaler{}
+	require.NoError(t, yaml.UnmarshalStrict([]byte(`
+apiVersion: agents.kruise.io/v1alpha1
+kind: PoolAutoscaler
+metadata: {name: test-pa, namespace: default}
+spec:
+  scaleTargetRef: {kind: SandboxSet, name: test-sbs}
+  maxReplicas: 50
+  capacityPolicy:
+    targetAvailable: 10
+    scaleUp: {stabilizationWindowSeconds: 60}
+    scaleDown: {stabilizationWindowSeconds: 300}
+`), validPA))
+	legacyJSON, err := json.Marshal(validPA)
+	require.NoError(t, err)
+	require.NotContains(t, string(legacyJSON), "selectPolicy")
+	require.NotContains(t, string(legacyJSON), "policies")
+
+	invalidLimits := validPA.DeepCopy()
+	invalidLimits.Spec.CapacityPolicy.ScaleUp.SelectPolicy = ptr.To(agentsv1alpha1.ScalingPolicySelect("Unknown"))
+	invalidLimits.Spec.CapacityPolicy.ScaleDown.Policies = []agentsv1alpha1.CapacityScalingPolicy{
+		{Type: agentsv1alpha1.ReplicasScalingPolicy, Value: 5, PeriodSeconds: 300},
+		{Type: agentsv1alpha1.PercentScalingPolicy, Value: 10, PeriodSeconds: 0},
 	}
 
 	invalidPA := &agentsv1alpha1.PoolAutoscaler{
@@ -682,11 +776,21 @@ func TestHandle(t *testing.T) {
 		rawBytes      []byte // if non-nil, use these raw bytes instead of encoding pa
 		expectAllowed bool
 		expectCode    int32 // 0 means do not check
+		expectFields  []string
 	}{
 		{
 			name:          "valid PoolAutoscaler - allowed",
 			pa:            validPA,
 			expectAllowed: true,
+		},
+		{
+			name:       "invalid scaling rules in both directions",
+			pa:         invalidLimits,
+			expectCode: 422,
+			expectFields: []string{
+				"spec.capacityPolicy.scaleUp.selectPolicy",
+				"spec.capacityPolicy.scaleDown.policies[1].periodSeconds",
+			},
 		},
 		{
 			name:          "invalid PoolAutoscaler - denied with 422",
@@ -721,17 +825,26 @@ func TestHandle(t *testing.T) {
 				require.NoError(t, err)
 			}
 
-			req := admission.Request{
-				AdmissionRequest: admissionv1.AdmissionRequest{
-					Object: runtime.RawExtension{Raw: raw},
-				},
-			}
-
-			resp := h.Handle(context.Background(), req)
-			assert.Equal(t, tt.expectAllowed, resp.Allowed)
-			if tt.expectCode != 0 {
-				require.NotNil(t, resp.Result)
-				assert.Equal(t, tt.expectCode, resp.Result.Code)
+			for _, operation := range []admissionv1.Operation{admissionv1.Create, admissionv1.Update} {
+				t.Run(string(operation), func(t *testing.T) {
+					req := admission.Request{AdmissionRequest: admissionv1.AdmissionRequest{
+						Operation: operation,
+						Object:    runtime.RawExtension{Raw: raw},
+					}}
+					if operation == admissionv1.Update {
+						req.OldObject.Raw = legacyJSON
+					}
+					resp := h.Handle(context.Background(), req)
+					assert.Equal(t, tt.expectAllowed, resp.Allowed)
+					assert.Empty(t, resp.Patches)
+					if tt.expectCode != 0 {
+						require.NotNil(t, resp.Result)
+						assert.Equal(t, tt.expectCode, resp.Result.Code)
+						for _, path := range tt.expectFields {
+							assert.Contains(t, resp.Result.Message, path)
+						}
+					}
+				})
 			}
 		})
 	}

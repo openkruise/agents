@@ -35,6 +35,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
@@ -62,6 +63,12 @@ func init() {
 const (
 	defaultScaleUpStabilization   = 60 * time.Second
 	defaultScaleDownStabilization = 300 * time.Second
+)
+
+const (
+	reasonTooFewReplicas     = "TooFewReplicas"
+	reasonTooManyReplicas    = "TooManyReplicas"
+	reasonDesiredWithinRange = "DesiredWithinRange"
 )
 
 var (
@@ -194,6 +201,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 
 	// Base copy for best-effort status patches on error paths.
 	paOriginal := pa.DeepCopy()
+	r.syncScaleHistory(req.NamespacedName, pa, time.Now())
 
 	if pa.Spec.Suspend != nil && *pa.Spec.Suspend {
 		logger.V(5).Info("PoolAutoscaler is suspended, skipping reconciliation")
@@ -301,31 +309,37 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	// Determine ScalingLimited from the capacity path's limitReason first;
 	// fall back to clampToBounds (for cron path safety net) when the capacity
 	// path did not report a limit.
-	var desiredReplicas int32
-	var limited bool
-	var limitReason string
-	if result.limitReason != "" {
-		desiredReplicas = result.desiredReplicas
-		limited = true
-		limitReason = result.limitReason
-	} else {
-		desiredReplicas, limited, limitReason = r.clampToBounds(pa, result.desiredReplicas)
+	limited := result.limitReason != ""
+	if !limited {
+		result.desiredReplicas, limited, result.limitReason = r.clampToBounds(pa, result.desiredReplicas)
 	}
-	reason := result.reason
 
 	// Cron-triggered scaling bypasses the stabilization window because it
 	// represents explicit user intent for a specific replica count at a specific time.
 	var cooldownRemaining time.Duration
 	if result.source != sourceCron {
 		var blocked bool
-		desiredReplicas, blocked, cooldownRemaining = r.applyStabilizationWindow(pa, monitor, specReplicas, desiredReplicas)
+		result.desiredReplicas, blocked, cooldownRemaining = r.applyStabilizationWindow(pa, monitor, specReplicas, result.desiredReplicas)
 		if blocked {
 			// The bound-limited value was discarded in favor of the current spec.
-			limited, limitReason = false, ""
-			reason = fmt.Sprintf("scaling blocked by stabilization window (cooldown remaining: %s)", cooldownRemaining.Round(time.Second))
+			limited, result.limitReason = false, ""
+			result.reason = fmt.Sprintf("scaling blocked by stabilization window (cooldown remaining: %s)", cooldownRemaining.Round(time.Second))
 			r.recorder.Eventf(pa, "Normal", "ScaleBlocked",
 				"Scaling %s/%s blocked by stabilization window (cooldown remaining: %s)",
 				pa.Namespace, pa.Spec.ScaleTargetRef.Name, cooldownRemaining.Round(time.Second))
+		}
+	}
+
+	if result.source == sourceCapacity {
+		target, why, err := r.applyRateLimit(pa, monitor, specReplicas, result.desiredReplicas, time.Now())
+		if err != nil {
+			r.recorder.Eventf(pa, corev1.EventTypeWarning, "FailedComputeReplicas",
+				"Failed to apply capacity scaling policies: %v", err)
+			return ctrl.Result{}, err
+		}
+		if target != result.desiredReplicas {
+			result.reason = fmt.Sprintf("capacity scaling from %d to %d limited to %d (%s)", specReplicas, result.desiredReplicas, target, why)
+			result.desiredReplicas, limited, result.limitReason = target, true, why
 		}
 	}
 
@@ -335,18 +349,19 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	allowed, gateReason := sandboxSetAllowsScaleUp(sbs)
 	if allowed {
 		r.scaleBlockedReported.Delete(client.ObjectKeyFromObject(pa).String())
-	} else if desiredReplicas > specReplicas {
-		desiredReplicas = specReplicas
-		limited, limitReason = false, ""
-		reason = gateReason
+	} else if result.desiredReplicas > specReplicas {
+		result.desiredReplicas = specReplicas
+		limited, result.limitReason = false, ""
+		result.reason = gateReason
 		klog.FromContext(ctx).Info("scale-up suppressed by SandboxSet startup budget",
 			"sandboxSet", sbs.Name, "reason", gateReason)
 		r.reportScaleBlocked(pa, sbs, gateReason)
 	}
 
 	// Compare against spec (what we previously told SandboxSet), not status
-	if desiredReplicas != specReplicas {
-		if err := r.doScale(ctx, sbs, desiredReplicas); err != nil {
+	scaled := false
+	if monitor.shouldScale(result.source, specReplicas, result.desiredReplicas) {
+		if err := r.doScale(ctx, sbs, result.desiredReplicas); err != nil {
 			setCondition(pa, metav1.Condition{
 				Type:               string(agentsv1alpha1.PoolAutoscalerConditionAbleToScale),
 				Status:             metav1.ConditionFalse,
@@ -357,24 +372,15 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			})
 			r.recorder.Eventf(pa, "Warning", "FailedScale",
 				"Failed to scale %s/%s from %d to %d: %v",
-				pa.Namespace, pa.Spec.ScaleTargetRef.Name, specReplicas, desiredReplicas, err)
+				pa.Namespace, pa.Spec.ScaleTargetRef.Name, specReplicas, result.desiredReplicas, err)
 			r.persistConditions(ctx, pa, paOriginal)
 			return ctrl.Result{}, err
 		}
-		action := "ScaledUp"
-		if desiredReplicas < specReplicas {
-			action = "ScaledDown"
-		}
-		r.recorder.Eventf(pa, "Normal", action,
-			"Scaled %s/%s from %d to %d: %s",
-			pa.Namespace, pa.Spec.ScaleTargetRef.Name, specReplicas, desiredReplicas, reason)
-
-		// Record scale action for cooldown (does NOT clear observation window samples)
-		r.recordScaleAction(types.NamespacedName{Namespace: pa.Namespace, Name: pa.Name}, desiredReplicas > specReplicas)
+		scaled = r.recordScaleAction(ctx, pa, monitor, specReplicas, sbs.Spec.Replicas, result)
 	}
 
-	scaled := (desiredReplicas != specReplicas)
-	if err := r.updateStatus(ctx, pa, paOriginal, statusReplicas, desiredReplicas, statusAvailable, result.appliedCronPolicies, false, scaled, limited, limitReason, reason, warmingUp); err != nil {
+	if err := r.updateStatus(ctx, pa, paOriginal, statusReplicas, result.desiredReplicas, statusAvailable,
+		result.appliedCronPolicies, false, scaled, limited, result.limitReason, result.reason, warmingUp); err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -498,10 +504,10 @@ func (r *Reconciler) getSandboxSet(ctx context.Context, pa *agentsv1alpha1.PoolA
 // clamp themselves (e.g. cron-triggered targets).
 func (r *Reconciler) clampToBounds(pa *agentsv1alpha1.PoolAutoscaler, desired int32) (int32, bool, string) {
 	if desired < pa.Spec.MinReplicas {
-		return pa.Spec.MinReplicas, true, "TooFewReplicas"
+		return pa.Spec.MinReplicas, true, reasonTooFewReplicas
 	}
 	if desired > pa.Spec.MaxReplicas {
-		return pa.Spec.MaxReplicas, true, "TooManyReplicas"
+		return pa.Spec.MaxReplicas, true, reasonTooManyReplicas
 	}
 	return desired, false, ""
 }
@@ -512,6 +518,37 @@ func (r *Reconciler) doScale(ctx context.Context, sbs *agentsv1alpha1.SandboxSet
 	patch := client.MergeFromWithOptions(sbs.DeepCopy(), client.MergeFromWithOptimisticLock{})
 	sbs.Spec.Replicas = desiredReplicas
 	return r.Patch(ctx, sbs, patch)
+}
+
+// recordScaleAction runs after a successful Patch and before writing status.
+// A status retry must not restore allowance already spent.
+func (r *Reconciler) recordScaleAction(ctx context.Context, pa *agentsv1alpha1.PoolAutoscaler, monitor *capacityMonitor,
+	current, applied int32, result computeDesiredReplicasResult) bool {
+	requested, reason := result.desiredReplicas, result.reason
+	trackHistory, useResponse := scaleAccounting(pa.Spec.CapacityPolicy)
+	accounted := applied
+	if !useResponse {
+		// Preserve request-based accounting for objects without rate policies.
+		accounted = requested
+	} else if applied != requested {
+		logf.FromContext(ctx).Info("SandboxSet replica count changed during admission",
+			"poolautoscaler", client.ObjectKeyFromObject(pa), "current", current, "requested", requested, "applied", applied)
+		reason = fmt.Sprintf("API server returned %d replicas for a request of %d", applied, requested)
+		if result.source == sourceCapacity {
+			monitor.deferRetryIfNoProgress(current, requested, applied)
+		}
+	}
+	if accounted == current {
+		return false
+	}
+	monitor.recordScale(scaleEvent{at: time.Now(), before: current, after: accounted}, trackHistory)
+	action := "ScaledUp"
+	if accounted < current {
+		action = "ScaledDown"
+	}
+	r.recorder.Eventf(pa, corev1.EventTypeNormal, action,
+		"Scaled %s/%s from %d to %d: %s", pa.Namespace, pa.Spec.ScaleTargetRef.Name, current, accounted, reason)
+	return true
 }
 
 // updateStatus updates the PoolAutoscaler status fields.
@@ -609,7 +646,7 @@ func (r *Reconciler) setConditions(pa *agentsv1alpha1.PoolAutoscaler, desiredRep
 		msg := limitMessage
 		if msg == "" {
 			bound := "maximum"
-			if limitReason == "TooFewReplicas" {
+			if limitReason == reasonTooFewReplicas {
 				bound = "minimum"
 			}
 			msg = fmt.Sprintf("the desired replica count is limited to the %s %d", bound, desiredReplicas)
@@ -628,7 +665,7 @@ func (r *Reconciler) setConditions(pa *agentsv1alpha1.PoolAutoscaler, desiredRep
 			Status:             metav1.ConditionFalse,
 			LastTransitionTime: now,
 			ObservedGeneration: pa.Generation,
-			Reason:             "DesiredWithinRange",
+			Reason:             reasonDesiredWithinRange,
 			Message:            "the desired count is within the acceptable range",
 		})
 	}

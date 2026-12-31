@@ -18,12 +18,15 @@ package poolautoscaler
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apiMeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -469,6 +472,422 @@ func TestReconcile(t *testing.T) {
 					t.Fatalf("expected event with reason %q", tt.expectEventReason)
 				}
 			}
+		})
+	}
+}
+
+func replicaRateRules(seconds int32) *agentsv1alpha1.CapacityScalingRules {
+	return &agentsv1alpha1.CapacityScalingRules{
+		StabilizationWindowSeconds: int32Ptr(60),
+		Policies: []agentsv1alpha1.CapacityScalingPolicy{
+			{Type: agentsv1alpha1.ReplicasScalingPolicy, Value: 50, PeriodSeconds: seconds},
+		},
+	}
+}
+
+// Simulate the existing observation window after the previous write has converged.
+// Keep the same monitor, including its cooldowns and successful writes.
+func warmRateMonitor(m *capacityMonitor, replicas int32) {
+	now := time.Now()
+	m.samples = []sample{
+		{timestamp: now.Add(-20 * time.Second), available: replicas, statusReplicas: replicas},
+		{timestamp: now, available: replicas, statusReplicas: replicas},
+	}
+	m.lastSampleAt = now
+}
+
+func TestReconcileRateLimitGradualScaleDown(t *testing.T) {
+	ctx := t.Context()
+	down := replicaRateRules(300)
+	selection := agentsv1alpha1.MinChangePolicySelect
+	down.SelectPolicy = &selection
+	down.Policies = append(down.Policies, agentsv1alpha1.CapacityScalingPolicy{
+		Type: agentsv1alpha1.PercentScalingPolicy, Value: 20, PeriodSeconds: 300,
+	})
+	pa := newPoolAutoscaler("pa", "default", "pool", 1000, &agentsv1alpha1.CapacityPolicy{
+		TargetAvailable: intstr.FromInt32(20), ScaleDown: down,
+	})
+	sbs := newSandboxSet("pool", "default", 500, 500, 500)
+	r := newTestReconciler(pa, sbs)
+	key := client.ObjectKeyFromObject(pa)
+	m := r.getOrCreateMonitorFor(key, pa.UID, sbs.Name, sbs.UID)
+	var requests []int32
+	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			requests = append(requests, obj.(*agentsv1alpha1.SandboxSet).Spec.Replicas)
+			return c.Patch(ctx, obj, patch, opts...)
+		},
+	})
+
+	for _, step := range []struct {
+		elapsed time.Duration
+		want    int32
+		writes  int
+	}{
+		{0, 450, 1},
+		{61 * time.Second, 450, 1},  // cooldown ended but budget exhausted
+		{301 * time.Second, 400, 2}, // first write left the window
+	} {
+		if step.elapsed != 0 {
+			// Age the real first write. Exact expiry is tested in limitChange.
+			m.scaleEvents[0].at = time.Now().Add(-step.elapsed)
+			m.lastScaleDownAt = m.scaleEvents[0].at
+		}
+		warmRateMonitor(m, sbs.Spec.Replicas)
+		result, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+		require.NoError(t, err)
+		require.Positive(t, result.RequeueAfter)
+		require.NoError(t, r.Get(ctx, key, pa))
+		require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(sbs), sbs))
+		require.Equal(t, step.want, sbs.Spec.Replicas)
+		assert.Equal(t, step.want, pa.Status.DesiredReplicas)
+		condition := apiMeta.FindStatusCondition(pa.Status.Conditions, "ScalingLimited")
+		require.NotNil(t, condition)
+		assert.Equal(t, metav1.ConditionTrue, condition.Status)
+		assert.Equal(t, reasonScaleDownRateLimited, condition.Reason)
+		assert.Contains(t, condition.Message, fmt.Sprintf("20 limited to %d", step.want))
+		require.Len(t, requests, step.writes)
+		require.Len(t, m.scaleEvents, step.writes)
+		assert.Equal(t, scaleEvent{at: m.lastScaleDownAt, before: step.want + 50, after: step.want}, m.scaleEvents[step.writes-1])
+		sbs.Status.Replicas, sbs.Status.AvailableReplicas = step.want, step.want
+		require.NoError(t, r.Update(ctx, sbs))
+	}
+	assert.Equal(t, []int32{450, 400}, requests)
+}
+
+// Simulate admission changing the first request and accepting subsequent retries.
+func rewriteFirstScale(r *Reconciler, applied int32, requests *[]int32) {
+	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			pool := obj.(*agentsv1alpha1.SandboxSet)
+			*requests = append(*requests, pool.Spec.Replicas)
+			if len(*requests) == 1 {
+				pool.Spec.Replicas = applied
+			}
+			return c.Patch(ctx, obj, patch, opts...)
+		},
+	})
+}
+
+func TestReconcileRateLimitPatchResult(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		applied int32
+		event   string
+		next    int32
+	}{
+		{"smaller change", 475, "ScaledDown", 450},
+		{"unchanged", 500, "", 450},
+		{"larger change", 420, "ScaledDown", 420},
+		{"reversed", 520, "ScaledUp", 470},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			down := replicaRateRules(300)
+			pa := newPoolAutoscaler("pa", "default", "pool", 1000, &agentsv1alpha1.CapacityPolicy{
+				TargetAvailable: intstr.FromInt32(20), ScaleDown: down,
+			})
+			sbs := newSandboxSet("pool", "default", 500, 500, 500)
+			r := newTestReconciler(pa, sbs)
+			key := client.ObjectKeyFromObject(pa)
+			m := r.getOrCreateMonitorFor(key, pa.UID, sbs.Name, sbs.UID)
+			warmRateMonitor(m, 500)
+			var requests []int32
+			rewriteFirstScale(r, tc.applied, &requests)
+			req := ctrl.Request{NamespacedName: key}
+			_, err := r.Reconcile(ctx, req)
+			require.NoError(t, err)
+			require.Equal(t, []int32{450}, requests)
+			require.NoError(t, r.Get(ctx, key, pa))
+			require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(sbs), sbs))
+			assert.Equal(t, tc.applied, sbs.Spec.Replicas)
+			assert.Equal(t, int32(450), pa.Status.DesiredReplicas)
+			assert.Equal(t, tc.applied == 500, pa.Status.LastScaleTime == nil)
+			assert.Equal(t, tc.applied > 500, !m.lastScaleUpAt.IsZero())
+			assert.Equal(t, tc.applied < 500, !m.lastScaleDownAt.IsZero())
+			events := r.recorder.(*record.FakeRecorder).Events
+			if tc.event == "" {
+				assert.Empty(t, m.scaleEvents)
+				assert.Empty(t, events)
+			} else {
+				require.Len(t, m.scaleEvents, 1)
+				at := m.lastScaleDownAt
+				if tc.applied > 500 {
+					at = m.lastScaleUpAt
+				}
+				assert.Equal(t, scaleEvent{at: at, before: 500, after: tc.applied}, m.scaleEvents[0])
+				require.Len(t, events, 1)
+				assert.Contains(t, <-events, fmt.Sprintf("%s Scaled default/pool from 500 to %d", tc.event, tc.applied))
+			}
+
+			// A watch may enqueue the object again before the next observation.
+			recorded := len(m.scaleEvents)
+			_, err = r.Reconcile(ctx, req)
+			require.NoError(t, err)
+			require.Equal(t, []int32{450}, requests)
+			require.Len(t, m.scaleEvents, recorded)
+
+			// Let status converge and collect a new sample after the cooldown.
+			sbs.Status.Replicas, sbs.Status.AvailableReplicas = tc.applied, tc.applied
+			require.NoError(t, r.Update(ctx, sbs))
+			if tc.applied < 500 {
+				m.lastScaleDownAt = time.Now().Add(-time.Minute)
+				m.scaleEvents[0].at = m.lastScaleDownAt
+			}
+			m.lastSampleAt = time.Now().Add(-20 * time.Second)
+			m.samples = []sample{{timestamp: m.lastSampleAt, available: tc.applied, statusReplicas: tc.applied}}
+			_, err = r.Reconcile(ctx, req)
+			require.NoError(t, err)
+			require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(sbs), sbs))
+			assert.Equal(t, tc.next, sbs.Spec.Replicas)
+			if tc.next == tc.applied {
+				assert.Len(t, requests, 1)
+			} else {
+				assert.Equal(t, []int32{450, tc.next}, requests)
+			}
+		})
+	}
+}
+
+func TestReconcileRateLimitWriteFailures(t *testing.T) {
+	ctx := t.Context()
+	pa := newPoolAutoscaler("pa", "default", "pool", 1000, &agentsv1alpha1.CapacityPolicy{
+		TargetAvailable: intstr.FromInt32(20), ScaleDown: replicaRateRules(300),
+	})
+	sbs := newSandboxSet("pool", "default", 500, 500, 500)
+	key := client.ObjectKeyFromObject(pa)
+	r := newTestReconciler(pa, sbs)
+	m := r.getOrCreateMonitorFor(key, pa.UID, sbs.Name, sbs.UID)
+	warmRateMonitor(m, 500)
+	underlying := r.Client.(client.WithWatch)
+	req := ctrl.Request{NamespacedName: key}
+	r.Client = interceptor.NewClient(underlying, interceptor.Funcs{
+		Patch: func(context.Context, client.WithWatch, client.Object, client.Patch, ...client.PatchOption) error {
+			return apierrors.NewConflict(agentsv1alpha1.GroupVersion.WithResource("sandboxsets").GroupResource(), sbs.Name, errors.New("stale version"))
+		},
+	})
+	_, err := r.Reconcile(ctx, req)
+	require.True(t, apierrors.IsConflict(err))
+	assert.Empty(t, m.scaleEvents)
+	assert.True(t, m.lastScaleDownAt.IsZero())
+
+	// The failed scale persisted conditions, so the next status write is a patch.
+	statusErr := errors.New("status unavailable")
+	r.Client = interceptor.NewClient(underlying, interceptor.Funcs{
+		SubResourcePatch: func(context.Context, client.Client, string, client.Object, client.Patch, ...client.SubResourcePatchOption) error {
+			return statusErr
+		},
+	})
+	_, err = r.Reconcile(ctx, req)
+	require.ErrorIs(t, err, statusErr)
+	require.Len(t, m.scaleEvents, 1)
+	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(sbs), sbs))
+	require.Equal(t, int32(450), sbs.Spec.Replicas)
+	r.Client = underlying
+	warmRateMonitor(m, 450)
+	m.scaleEvents[0].at = time.Now().Add(-time.Minute)
+	m.lastScaleDownAt = m.scaleEvents[0].at
+	_, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.NoError(t, r.Get(ctx, key, pa))
+	assert.Equal(t, int32(450), pa.Status.DesiredReplicas)
+	assert.Len(t, m.scaleEvents, 1)
+}
+
+func TestReconcileRateLimitRetry(t *testing.T) {
+	disabled := agentsv1alpha1.DisabledPolicySelect
+	withScaleUp := func(target int32, up *agentsv1alpha1.CapacityScalingRules) *agentsv1alpha1.CapacityPolicy {
+		return &agentsv1alpha1.CapacityPolicy{TargetAvailable: intstr.FromInt32(target), ScaleUp: up}
+	}
+	for _, tt := range []struct {
+		name   string
+		policy *agentsv1alpha1.CapacityPolicy
+		legacy bool
+		change func(*agentsv1alpha1.PoolAutoscalerSpec)
+		want   []int32
+	}{
+		{name: "legacy bound correction without capacity policy", legacy: true, want: []int32{450}},
+		{name: "legacy cooldown only", policy: withScaleUp(20, &agentsv1alpha1.CapacityScalingRules{StabilizationWindowSeconds: int32Ptr(60)}), legacy: true, want: []int32{20}},
+		{name: "opposite direction limited", policy: withScaleUp(20, replicaRateRules(300)), want: []int32{20, 20}},
+		{name: "opposite direction disabled", policy: withScaleUp(20, &agentsv1alpha1.CapacityScalingRules{SelectPolicy: &disabled}), want: []int32{20, 20}},
+		{name: "scale up", policy: withScaleUp(800, replicaRateRules(300)), want: []int32{550, 550}},
+		{
+			name: "opposite demand can proceed", policy: withScaleUp(20, replicaRateRules(300)), want: []int32{20, 550},
+			change: func(spec *agentsv1alpha1.PoolAutoscalerSpec) {
+				spec.CapacityPolicy.TargetAvailable = intstr.FromInt32(800)
+			},
+		},
+		{
+			name: "removing policies restores legacy behavior", policy: withScaleUp(20, replicaRateRules(300)), want: []int32{20, 20},
+			change: func(spec *agentsv1alpha1.PoolAutoscalerSpec) { spec.CapacityPolicy.ScaleUp = nil },
+		},
+		{
+			name: "cron can proceed", policy: withScaleUp(20, replicaRateRules(300)), want: []int32{20, 100},
+			change: func(spec *agentsv1alpha1.PoolAutoscalerSpec) {
+				spec.CronPolicies = []agentsv1alpha1.CronScalingPolicy{{Name: "scheduled", Schedule: "* * * * *", TargetReplicas: 100}}
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			pa := newPoolAutoscaler("pa", "default", "pool", 1000, tt.policy)
+			if tt.policy == nil {
+				pa.Spec.MaxReplicas = 450
+			}
+			sbs := newSandboxSet("pool", "default", 500, 500, 500)
+			r := newTestReconciler(pa, sbs)
+			key := client.ObjectKeyFromObject(pa)
+			m := r.getOrCreateMonitorFor(key, pa.UID, sbs.Name, sbs.UID)
+			warmRateMonitor(m, 500)
+			var requests []int32
+			rewriteFirstScale(r, 500, &requests)
+			req := ctrl.Request{NamespacedName: key}
+			for range 2 {
+				result, err := r.Reconcile(ctx, req)
+				require.NoError(t, err)
+				require.Positive(t, result.RequeueAfter)
+			}
+			require.Equal(t, tt.want[:1], requests)
+			require.NoError(t, r.Get(ctx, key, pa))
+			assert.Equal(t, tt.legacy, pa.Status.LastScaleTime != nil)
+			assert.Equal(t, tt.legacy, !m.lastScaleDownAt.IsZero())
+			assert.True(t, m.lastScaleUpAt.IsZero())
+			assert.Empty(t, m.scaleEvents)
+			assert.Len(t, m.samples, 2)
+
+			// Either change the policy within this sample or allow a fresh one.
+			if tt.change != nil {
+				tt.change(&pa.Spec)
+				require.NoError(t, r.Update(ctx, pa))
+			} else {
+				m.lastSampleAt = m.lastSampleAt.Add(-time.Duration(samplingIntervalSeconds) * time.Second)
+			}
+			_, err := r.Reconcile(ctx, req)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, requests)
+		})
+	}
+}
+
+func TestReconcileRateLimitPrecedence(t *testing.T) {
+	disabled := agentsv1alpha1.DisabledPolicySelect
+	off := &agentsv1alpha1.CapacityScalingRules{SelectPolicy: &disabled}
+	invalid := replicaRateRules(0)
+	for _, tt := range []struct {
+		name                       string
+		current, target            int32
+		rules                      *agentsv1alpha1.CapacityScalingRules
+		cold, cooling, gated, cron bool
+		want                       int32
+		reason, errField           string
+	}{
+		{name: "partial scale up", current: 100, target: 250, rules: replicaRateRules(300), want: 150, reason: reasonScaleUpRateLimited},
+		{name: "startup budget blocks partial increase", current: 100, target: 250, rules: replicaRateRules(300), gated: true, want: 100, reason: "DesiredWithinRange"},
+		{name: "disabled without rules", current: 100, target: 250, rules: off, want: 100, reason: reasonScalingDisabled},
+		{name: "cron skips rate limit and cooldown", current: 100, target: 250, rules: replicaRateRules(300), cold: true, cooling: true, cron: true, want: 250, reason: "DesiredWithinRange"},
+		{name: "startup budget still blocks cron", current: 100, target: 250, rules: off, cold: true, gated: true, cron: true, want: 100, reason: "DesiredWithinRange"},
+		{name: "correct only excess above maximum", current: 600, target: 20, rules: replicaRateRules(300), want: 500, reason: reasonScaleDownRateLimited},
+		{name: "disabled keeps required correction", current: 600, target: 20, rules: off, want: 500, reason: reasonScalingDisabled},
+		{name: "warmup retains bound reason", current: 600, target: 20, rules: off, cold: true, want: 500, reason: "TooManyReplicas"},
+		{name: "cooldown suppresses correction", current: 600, target: 20, rules: off, cooling: true, want: 600, reason: "DesiredWithinRange"},
+		{name: "validate before warmup correction", current: 600, target: 20, rules: invalid, cold: true, want: 600, errField: "spec.capacityPolicy.scaleDown.policies[0].periodSeconds"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			policy := &agentsv1alpha1.CapacityPolicy{TargetAvailable: intstr.FromInt32(tt.target)}
+			if tt.target > tt.current {
+				policy.ScaleUp = tt.rules
+			} else {
+				policy.ScaleDown = tt.rules
+			}
+			pa := newPoolAutoscaler("pa", "default", "pool", 500, policy)
+			if tt.cron {
+				pa.Spec.CronPolicies = []agentsv1alpha1.CronScalingPolicy{{Name: "scheduled", Schedule: "* * * * *", TargetReplicas: tt.target}}
+			}
+			sbs := newSandboxSet("pool", "default", tt.current, tt.current, tt.current)
+			if tt.gated {
+				sbs.Status.Conditions[0].Status = metav1.ConditionTrue
+			}
+			r := newTestReconciler(pa, sbs)
+			key := client.ObjectKeyFromObject(pa)
+			m := r.getOrCreateMonitorFor(key, pa.UID, sbs.Name, sbs.UID)
+			if !tt.cold {
+				warmRateMonitor(m, tt.current)
+			}
+			if tt.cooling {
+				m.lastScaleDownAt = time.Now()
+			}
+			ctx := t.Context()
+			_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+			if tt.errField != "" {
+				require.ErrorContains(t, err, tt.errField)
+				assert.True(t, m.lastScaleDownAt.IsZero())
+			} else {
+				require.NoError(t, err)
+				require.NoError(t, r.Get(ctx, key, pa))
+				condition := apiMeta.FindStatusCondition(pa.Status.Conditions, "ScalingLimited")
+				require.NotNil(t, condition)
+				assert.Equal(t, tt.reason, condition.Reason)
+				assert.Equal(t, tt.want, pa.Status.DesiredReplicas)
+				assert.Equal(t, tt.current == tt.want, pa.Status.LastScaleTime == nil)
+			}
+			require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(sbs), sbs))
+			assert.Equal(t, tt.want, sbs.Spec.Replicas)
+			if tt.current != tt.want && len(tt.rules.Policies) > 0 {
+				require.Len(t, m.scaleEvents, 1)
+				assert.Equal(t, tt.want, m.scaleEvents[0].after)
+			} else {
+				assert.Empty(t, m.scaleEvents)
+			}
+		})
+	}
+}
+
+func TestReconcileRateLimitEarlyReturn(t *testing.T) {
+	for _, tc := range []struct {
+		name                                                          string
+		suspended, retarget, missing, conflict, keepRules, keepEvents bool
+	}{
+		{name: "paused with rules", suspended: true, keepRules: true, keepEvents: true},
+		{name: "paused after removal", suspended: true},
+		{name: "retargeted while paused", suspended: true, retarget: true, keepRules: true},
+		{name: "target unavailable after removal", missing: true},
+		{name: "conflict after removal", conflict: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pa := newPoolAutoscaler("pa", "default", "pool", 500, &agentsv1alpha1.CapacityPolicy{TargetAvailable: intstr.FromInt32(20)})
+			pa.Spec.Suspend = boolPtr(tc.suspended)
+			if tc.keepRules {
+				pa.Spec.CapacityPolicy.ScaleUp = replicaRateRules(300)
+			}
+			if tc.retarget {
+				pa.Spec.ScaleTargetRef.Name = "other"
+			}
+			objs := []client.Object{pa}
+			if !tc.missing {
+				objs = append(objs, newSandboxSet("pool", "default", 450, 450, 450))
+			}
+			if tc.conflict {
+				objs = append(objs, newPoolAutoscaler("older", "default", "pool", 500, pa.Spec.CapacityPolicy))
+			}
+			r := newTestReconciler(objs...)
+			key := client.ObjectKeyFromObject(pa)
+			m := r.getOrCreateMonitorFor(key, pa.UID, "pool", "")
+			warmRateMonitor(m, 450)
+			event := scaleEvent{at: time.Now().Add(-time.Minute), before: 500, after: 450}
+			m.recordScale(event, true)
+			result, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
+			if tc.missing {
+				require.True(t, apierrors.IsNotFound(err))
+			} else {
+				require.NoError(t, err)
+			}
+			if tc.conflict {
+				assert.Equal(t, conflictRequeueInterval, result.RequeueAfter)
+			}
+			assert.Same(t, m, r.monitors[key])
+			assert.Len(t, m.samples, 2)
+			assert.Equal(t, event.at, m.lastScaleDownAt)
+			assert.Equal(t, tc.keepEvents, len(m.scaleEvents) > 0)
 		})
 	}
 }
