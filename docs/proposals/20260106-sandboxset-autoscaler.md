@@ -352,6 +352,10 @@ type CronScalingPolicyStatus struct {
 	// Information when was the last time the policy was successfully scheduled.
 	// +optional
 	LastScheduleTime *metav1.Time
+	// ResumeTime records when the controller observed this policy resume.
+	// It excludes skipped runs until the next scheduled run, then is cleared.
+	// +optional
+	ResumeTime *metav1.Time
 }
 
 type CapacityStatus struct {

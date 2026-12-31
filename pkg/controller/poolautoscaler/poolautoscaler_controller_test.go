@@ -522,13 +522,27 @@ func TestReconcile_ResumeCron(t *testing.T) {
 				require.NoError(t, r.Update(ctx, pa))
 				reconcile()
 				require.Equal(t, tt.wantReplicas, pool.Spec.Replicas)
-				if tt.pause < time.Hour {
+				if tt.wantReplicas == 4 {
 					require.Len(t, pa.Status.AppliedCronPolicies, 1)
 					assert.True(t, lastRun.Equal(pa.Status.AppliedCronPolicies[0].LastScheduleTime))
+					require.NotNil(t, pa.Status.AppliedCronPolicies[0].ResumeTime)
+					assert.True(t, pa.Status.AppliedCronPolicies[0].ResumeTime.Time.Equal(time.Now()))
 				}
 				// The next check must not replay a skipped run either.
 				reconcile()
 				assert.Equal(t, tt.wantReplicas, pool.Spec.Replicas)
+
+				// Restart with only the persisted state and check one minute late.
+				// For a 01:10 resume this must apply the 02:00 run at 02:01.
+				r = newTestReconciler(pa.DeepCopy(), pool.DeepCopy())
+				nextHour := time.Now().Truncate(time.Hour).Add(time.Hour)
+				time.Sleep(time.Until(nextHour.Add(time.Minute)))
+				reconcile()
+				require.Equal(t, int32(10), pool.Spec.Replicas)
+				require.Len(t, pa.Status.AppliedCronPolicies, 1)
+				require.NotNil(t, pa.Status.AppliedCronPolicies[0].LastScheduleTime)
+				assert.True(t, pa.Status.AppliedCronPolicies[0].LastScheduleTime.Time.Equal(nextHour))
+				assert.Nil(t, pa.Status.AppliedCronPolicies[0].ResumeTime)
 			})
 		})
 	}

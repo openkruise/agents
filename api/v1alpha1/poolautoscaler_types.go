@@ -187,6 +187,11 @@ type CronScalingPolicyStatus struct {
 	// LastScheduleTime is the last time the policy was successfully scheduled.
 	// +optional
 	LastScheduleTime *metav1.Time `json:"lastScheduleTime,omitempty"`
+
+	// ResumeTime is when the controller observed this policy resume.
+	// It excludes skipped runs until the next scheduled run, then is cleared.
+	// +optional
+	ResumeTime *metav1.Time `json:"resumeTime,omitempty"`
 }
 
 // CapacityStatus records the current capacity observed by the autoscaler.

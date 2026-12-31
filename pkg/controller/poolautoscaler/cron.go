@@ -51,7 +51,8 @@ type cronPolicyResult struct {
 // fired AFTER the last recorded execution time. This matches CronJob semantics:
 // creating or editing a PoolAutoscaler does not retroactively change replicas.
 //
-// A policy without a recorded run considers only the current minute.
+// A policy without a recorded run considers only the current minute unless
+// it has a recorded resume time from which to catch up.
 func evaluateCronPolicies(
 	ctx context.Context,
 	policies []agentsv1alpha1.CronScalingPolicy,
@@ -84,7 +85,7 @@ func evaluateCronPolicies(
 		}
 
 		// Determine the baseline: only triggers AFTER this time are considered new.
-		// For existing policies, use lastScheduleTime as baseline.
+		// For existing policies, use lastScheduleTime or a later resume time as baseline.
 		// For newly added policies (no status record), use 'now - 1 minute' as baseline.
 		// Cron has minute-level granularity, so subtracting 1 minute ensures the
 		// current minute's trigger is captured on the first reconcile, while still
@@ -93,30 +94,21 @@ func evaluateCronPolicies(
 		// point for findTriggerSince below — it is never written to status. Only real
 		// trigger times (or the previously recorded lastScheduleTime) end up in
 		// status.LastScheduleTime.
-		lastScheduleTime := findExistingScheduleTime(policy.Name, existingStatus)
-		baseline := now.Add(-time.Minute)
-		if resuming && lastScheduleTime != nil {
-			// Skip runs missed during suspension. Drop the old baseline too,
-			// otherwise the next reconcile would replay them.
-			next := schedule.Next(lastScheduleTime.Time.In(loc))
-			if !next.IsZero() && !next.After(baseline) {
-				lastScheduleTime = nil
-			}
-		}
-		if lastScheduleTime != nil {
-			baseline = lastScheduleTime.Time
-		}
+		status := existingCronStatus(policy.Name, existingStatus)
+		baseline := cronBaseline(status, now, resuming)
 
 		nowInTZ := now.In(loc)
 		lastTriggerTime := findTriggerSince(ctx, schedule, baseline.In(loc), nowInTZ)
 
-		status := agentsv1alpha1.CronScalingPolicyStatus{Name: policy.Name}
 		if !lastTriggerTime.IsZero() {
 			t := metav1.NewTime(lastTriggerTime)
 			status.LastScheduleTime = &t
-		} else {
-			// No new trigger: keep only the previously recorded schedule time.
-			status.LastScheduleTime = lastScheduleTime
+			status.ResumeTime = nil
+		} else if resuming {
+			// No new trigger: keep the last real run and remember where to
+			// start checking even if the next reconcile is delayed.
+			t := metav1.NewTime(now)
+			status.ResumeTime = &t
 		}
 		appliedStatuses = append(appliedStatuses, status)
 
@@ -168,12 +160,27 @@ func findTriggerSince(ctx context.Context, schedule cron.Schedule, since, now ti
 	return lastTrigger
 }
 
-// findExistingScheduleTime looks up a policy's last schedule time from existing status.
-func findExistingScheduleTime(name string, existing []agentsv1alpha1.CronScalingPolicyStatus) *metav1.Time {
+// existingCronStatus looks up a policy's last schedule and resume times by name.
+func existingCronStatus(name string, existing []agentsv1alpha1.CronScalingPolicyStatus) agentsv1alpha1.CronScalingPolicyStatus {
 	for i := range existing {
 		if existing[i].Name == name {
-			return existing[i].LastScheduleTime
+			return existing[i]
 		}
 	}
-	return nil
+	return agentsv1alpha1.CronScalingPolicyStatus{Name: name}
+}
+
+func cronBaseline(status agentsv1alpha1.CronScalingPolicyStatus, now time.Time, resuming bool) time.Time {
+	// Skip runs missed during suspension. On resume, only a new run in the
+	// current minute is eligible. Later checks start at the saved resume time.
+	baseline := now.Add(-time.Minute)
+	if !resuming && status.ResumeTime != nil {
+		baseline = status.ResumeTime.Time
+	} else if !resuming && status.LastScheduleTime != nil {
+		return status.LastScheduleTime.Time
+	}
+	if last := status.LastScheduleTime; last != nil && last.Time.After(baseline) {
+		return last.Time
+	}
+	return baseline
 }

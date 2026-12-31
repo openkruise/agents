@@ -232,6 +232,12 @@ spec:
                     name:
                       description: Name is the cron policy name.
                       type: string
+                    resumeTime:
+                      description: |-
+                        ResumeTime is when the controller observed this policy resume.
+                        It excludes skipped runs until the next scheduled run, then is cleared.
+                      format: date-time
+                      type: string
                   required:
                   - name
                   type: object
