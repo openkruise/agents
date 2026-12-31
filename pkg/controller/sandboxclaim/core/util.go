@@ -194,7 +194,7 @@ func transitionToCompletedWithSuccess(status *agentsv1alpha1.SandboxClaimStatus,
 	condition := metav1.Condition{
 		Type:               string(agentsv1alpha1.SandboxClaimConditionCompleted),
 		Status:             metav1.ConditionTrue,
-		Reason:             "AllReplicasClaimed",
+		Reason:             ReasonAllReplicasClaimed,
 		Message:            fmt.Sprintf("Successfully claimed all %d sandboxes", status.ClaimedReplicas),
 		LastTransitionTime: now,
 	}
