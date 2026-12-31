@@ -201,17 +201,17 @@ func GetTemplateFromSandbox(sbx metav1.Object) string {
 // the cluster ID hash is embedded in the prefix to prevent cross-cluster naming conflicts.
 // The returned prefix always ends with "-" and is truncated to 58 characters max.
 func GenerateSandboxName(baseName string) string {
-	generateName := fmt.Sprintf("%s-", baseName)
+	suffix := "-"
 	if utilfeature.DefaultFeatureGate.Enabled(features.SandboxMultiClusterNaming) {
 		if clusterHash := GetClusterIDHash(); clusterHash != "" {
-			generateName = fmt.Sprintf("%s-%s-", baseName, clusterHash)
+			suffix = fmt.Sprintf("-%s-", clusterHash)
 		}
 	}
 	// K8s generateName prefix must not exceed 58 characters
-	if len(generateName) > 58 {
-		generateName = generateName[:58]
+	if maxLen := 58 - len(suffix); len(baseName) > maxLen {
+		baseName = strings.TrimRight(baseName[:maxLen], "-.")
 	}
-	return generateName
+	return baseName + suffix
 }
 
 // FindContainer returns the pointer to the first container whose name matches.
