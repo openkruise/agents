@@ -70,9 +70,10 @@ def template(config, sandbox_context, request, template_image, template_api):
     def check_default(build):
         assert build.template_id == name
         sandbox_context.add_log_grep(build.build_id)
-        # Pinned SDKs lack get_info, and newer ones parse defaultBuild.buildID as a UUID.
+        # Pinned SDKs lack get_info.
         detail = template_api("GET", f"/v2/templates/{name}", 200)
-        assert detail.json()["defaultBuild"]["buildID"] == build.build_id
+        expected = uuid.uuid5(uuid.NAMESPACE_URL, f"https://github.com/openkruise/agents/e2b/template-build/{build.build_id}")
+        assert detail.json()["defaultBuild"]["buildID"] == str(expected)
 
     yield name, opts, check_default
 
