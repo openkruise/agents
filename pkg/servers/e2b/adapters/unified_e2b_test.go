@@ -92,6 +92,15 @@ func TestMap(t *testing.T) {
 			expectErr: true,
 		},
 		{
+			name:              "native e2b adapter - path starting with kruise",
+			authority:         "3000-sandbox1234.example.com",
+			path:              "/kruise-docs/index.html",
+			headers:           map[string]string{},
+			expectSandboxID:   "sandbox1234",
+			expectSandboxPort: 3000,
+			expectErr:         false,
+		},
+		{
 			name:              "customized e2b adapter - valid path with CDP port",
 			authority:         "",
 			path:              "/kruise/sandbox1234/9222/some/path",
@@ -243,10 +252,28 @@ func TestIsSandboxRequest(t *testing.T) {
 			expectIsSandboxRequest: false,
 		},
 		{
+			name:                   "customized e2b adapter - api request with query",
+			authority:              "",
+			path:                   "/kruise/api?a=b",
+			expectIsSandboxRequest: false,
+		},
+		{
 			name:                   "customized e2b adapter - api-like path but not under /kruise/api",
 			authority:              "",
 			path:                   "/kruise/apiserver/something",
-			expectIsSandboxRequest: false,
+			expectIsSandboxRequest: true,
+		},
+		{
+			name:                   "customized e2b adapter - sandbox in a namespace starting with api",
+			authority:              "",
+			path:                   "/kruise/api-team--sandbox1234/49983/health",
+			expectIsSandboxRequest: true,
+		},
+		{
+			name:                   "customized e2b adapter - short sandbox ID starting with api",
+			authority:              "",
+			path:                   "/kruise/apiaaaaaaaaaa/49983/health",
+			expectIsSandboxRequest: true,
 		},
 		{
 			name:                   "customized e2b adapter - non-api request under kruise prefix",

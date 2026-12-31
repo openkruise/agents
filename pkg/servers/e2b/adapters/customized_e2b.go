@@ -28,7 +28,7 @@ type CustomizedE2BAdapter struct{}
 const CustomPrefix = "/kruise"
 
 func isCustomizedPath(path string) bool {
-	return strings.HasPrefix(path, CustomPrefix)
+	return strings.HasPrefix(path, CustomPrefix+"/")
 }
 
 // Map maps paths like /kruise/sandbox1234/3000/xxx to sandboxID=sandbox1234 and port=3000
@@ -66,7 +66,8 @@ func (a *CustomizedE2BAdapter) Map(req *ParsedRequest) (
 }
 
 func (a *CustomizedE2BAdapter) IsSandboxRequest(_, path string, _ int) bool {
-	return !strings.HasPrefix(path, CustomPrefix+"/api")
+	path, _, _ = strings.Cut(path, "?")
+	return path != CustomPrefix+"/api" && !strings.HasPrefix(path, CustomPrefix+"/api/")
 }
 
 // GetDomain resolves a customized E2B domain from the request authority.
