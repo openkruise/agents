@@ -192,6 +192,8 @@ Used to record in Sandbox Annotations to track token refresh execution status an
 type TokenRefreshTokenStatus struct {
     // AccessTokenExpiration is the expiration time of the refreshed access token in RFC3339 format
     AccessTokenExpiration string `json:"accessTokenExpiration,omitempty"`
+    // AccessTokenIssuedAt is the time the access token was recorded in RFC3339 format
+    AccessTokenIssuedAt string `json:"accessTokenIssuedAt,omitempty"`
 }
 ```
 
@@ -206,11 +208,12 @@ const AnnotationKeyTokenRefreshStatus = "agents.kruise.io/token-status"
 Annotation Value Example:
 ```json
 {
-  "accessTokenExpiration": "2026-05-09T12:00:00Z"
+  "accessTokenExpiration": "2026-05-09T12:00:00Z",
+  "accessTokenIssuedAt": "2026-05-08T12:00:00Z"
 }
 ```
 
-**Note**: This Annotation only records the token expiration time. If the field is not updated after reaching the time marked by `accessTokenExpiration`, it indicates that token refresh has failed; under normal circumstances, this field should continuously remain in a future valid time range, continuously updated by the refresh controller.
+**Note**: This Annotation only records the token issue and expiration times. A token that lives no longer than the refresh lead time, including its jitter, is refreshed at the midpoint between them. If the field is not updated after reaching the time marked by `accessTokenExpiration`, it indicates that token refresh has failed; under normal circumstances, this field should continuously remain in a future valid time range, continuously updated by the refresh controller.
 
 #### 3. Feature Gate
 

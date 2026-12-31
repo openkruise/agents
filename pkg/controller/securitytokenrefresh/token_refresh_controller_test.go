@@ -36,9 +36,11 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/controller/securitytokenrefresh/core"
 	"github.com/openkruise/agents/pkg/identity"
 )
 
@@ -330,6 +332,27 @@ func TestReconcile(t *testing.T) {
 			expectEvent:      "TokenRefreshed",
 		},
 		{
+			// The recorded issue time tells a fresh short-lived token from an
+			// overdue one, although both are inside the 30m lead window.
+			name:             "short TTL token waits for the midpoint of its lifetime",
+			status:           `{"accessTokenExpiration":"` + now.Add(8*time.Minute).Format(time.RFC3339) + `","accessTokenIssuedAt":"` + now.Add(-2*time.Minute).Format(time.RFC3339) + `"}`,
+			claimed:          true,
+			refresher:        &fakeRefresher{resp: &identity.TokenResponse{AccessTokenExpiration: expireFar}},
+			expectRequeueMin: 3 * time.Minute,
+			expectRequeueMax: 3 * time.Minute,
+			expectCalls:      0,
+		},
+		{
+			name:             "short TTL token past the midpoint of its lifetime is refreshed",
+			status:           `{"accessTokenExpiration":"` + now.Add(4*time.Minute).Format(time.RFC3339) + `","accessTokenIssuedAt":"` + now.Add(-6*time.Minute).Format(time.RFC3339) + `"}`,
+			claimed:          true,
+			refresher:        &fakeRefresher{resp: &identity.TokenResponse{AccessTokenExpiration: expireFar}},
+			expectRequeueMin: 30 * time.Minute,
+			expectRequeueMax: 30 * time.Minute,
+			expectCalls:      1,
+			expectEvent:      "TokenRefreshed",
+		},
+		{
 			// A sandbox with no serving runtime (e.g. paused/resuming) has no pod
 			// to receive the token, so the reconciler must defer the refresh
 			// entirely: no refresher call, no requeue and no event, even though the
@@ -425,6 +448,98 @@ func TestReconcile(t *testing.T) {
 				require.NoError(t, c.Get(context.Background(), types.NamespacedName{Name: sandboxName, Namespace: sandboxNs}, got))
 				assert.Equal(t, sbx.Annotations[identity.AgentKeyTokenRefreshStatus], got.Annotations[identity.AgentKeyTokenRefreshStatus])
 			}
+		})
+	}
+}
+
+// TestReconcile_ShortLivedTokenIsNotRefreshedByItsOwnPatch runs the real
+// refresher with the community provider, whose ID tokens live for one minute.
+// The annotation patch of a refresh wakes the reconciler again, and that run
+// must keep the schedule instead of refreshing the new token at once.
+func TestReconcile_ShortLivedTokenIsNotRefreshedByItsOwnPatch(t *testing.T) {
+	defer withFlags(defaultRefreshLeadTime, 0, defaultRefreshRetryAfter)()
+	overdue := newSandbox("sbx-1", true, `{"accessTokenExpiration":"`+time.Now().Add(-time.Minute).Format(time.RFC3339)+`"}`, false)
+	overdue.Status.Phase = agentsv1alpha1.SandboxRunning
+	r, rec, c := newReconciler(t, nil, time.Time{}, overdue)
+	r.now = time.Now
+	r.refresher = core.NewDefaultRefresher(c, nil)
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(overdue)}
+
+	_, err := r.Reconcile(t.Context(), req)
+	require.NoError(t, err)
+	require.Len(t, drainEvents(rec), 1, "the overdue token must be refreshed")
+
+	refreshed := &agentsv1alpha1.Sandbox{}
+	require.NoError(t, c.Get(t.Context(), req.NamespacedName, refreshed))
+	require.True(t, needsRefreshPredicate().Update(event.UpdateEvent{ObjectOld: overdue, ObjectNew: refreshed}),
+		"the annotation patch must wake the reconciler")
+
+	res, err := r.Reconcile(t.Context(), req)
+	require.NoError(t, err)
+	assert.Empty(t, drainEvents(rec), "a token refreshed a moment ago must not be refreshed again")
+	assert.Greater(t, res.RequeueAfter, 20*time.Second)
+	assert.LessOrEqual(t, res.RequeueAfter, 30*time.Second)
+}
+
+// TestReconcile_JitterKeepsShortTokensAtTheirMidpoint uses the default ±10%
+// jitter with its lowest draw, a lead time of 27m. Tokens that live 28m and 32m
+// fit into the longest jittered lead time, 33m, so other draws would put them
+// inside the lead window. Both the schedule and the requeue after a refresh
+// must therefore use the midpoint of their lifetime in every run.
+func TestReconcile_JitterKeepsShortTokensAtTheirMidpoint(t *testing.T) {
+	defer withFlags(defaultRefreshLeadTime, defaultJitterRatio, defaultRefreshRetryAfter)()
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+
+	for _, lifetime := range []time.Duration{28 * time.Minute, 32 * time.Minute} {
+		newToken := &identity.TokenResponse{AccessTokenExpiration: now.Add(lifetime).Format(time.RFC3339)}
+
+		t.Run(lifetime.String()+" token written two minutes ago waits for its midpoint", func(t *testing.T) {
+			status := `{"accessTokenExpiration":"` + now.Add(lifetime-2*time.Minute).Format(time.RFC3339) +
+				`","accessTokenIssuedAt":"` + now.Add(-2*time.Minute).Format(time.RFC3339) + `"}`
+			sbx := newSandbox("sbx-1", true, status, false)
+			sbx.Status.Phase = agentsv1alpha1.SandboxRunning
+			refresher := &fakeRefresher{resp: newToken}
+			r, rec, _ := newReconciler(t, refresher, now, sbx)
+			r.randFloat = func() float64 { return 0 }
+
+			res, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sbx)})
+			require.NoError(t, err)
+			assert.Zero(t, refresher.calls, "refresher call count")
+			assert.Empty(t, drainEvents(rec))
+			assert.Equal(t, lifetime/2-2*time.Minute, res.RequeueAfter, "the midpoint after the token was written")
+		})
+
+		t.Run(lifetime.String()+" token: the requeue after a refresh waits for the midpoint", func(t *testing.T) {
+			status := `{"accessTokenExpiration":"` + now.Add(-time.Minute).Format(time.RFC3339) + `"}`
+			sbx := newSandbox("sbx-1", true, status, false)
+			sbx.Status.Phase = agentsv1alpha1.SandboxRunning
+			refresher := &fakeRefresher{resp: newToken}
+			r, _, _ := newReconciler(t, refresher, now, sbx)
+			r.randFloat = func() float64 { return 0 }
+
+			res, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sbx)})
+			require.NoError(t, err)
+			assert.Equal(t, 1, refresher.calls, "refresher call count")
+			assert.Equal(t, lifetime/2, res.RequeueAfter)
+		})
+	}
+}
+
+func TestTokenLifetime(t *testing.T) {
+	expireAt := time.Date(2026, 1, 1, 12, 30, 0, 0, time.UTC)
+	tests := []struct {
+		name     string
+		issuedAt string
+		want     time.Duration
+	}{
+		{name: "recorded issue time", issuedAt: "2026-01-01T12:00:00Z", want: 30 * time.Minute},
+		{name: "status written by an older version", issuedAt: "", want: 0},
+		{name: "malformed issue time keeps the lead-time schedule", issuedAt: "not-a-time", want: 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			status := &identity.TokenRefreshStatus{AccessTokenIssuedAt: tt.issuedAt}
+			assert.Equal(t, tt.want, tokenLifetime(&agentsv1alpha1.Sandbox{}, status, expireAt))
 		})
 	}
 }

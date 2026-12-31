@@ -114,7 +114,7 @@ func TestDefaultRefresher_Refresh(t *testing.T) {
 		// expectPropOpts is the number of transport options the propagation phase
 		// must receive. Zero means the legacy plaintext path.
 		expectPropOpts int
-		// expectAnnotation is the value the sandbox annotation should have AFTER Refresh.
+		// expectAnnotation is the expiration the sandbox annotation should carry AFTER Refresh.
 		// Empty means "annotation must remain unchanged".
 		expectAnnotation string
 	}{
@@ -126,7 +126,7 @@ func TestDefaultRefresher_Refresh(t *testing.T) {
 					AccessTokenExpiration: newExpire,
 				},
 			},
-			expectAnnotation: `{"accessTokenExpiration":"` + newExpire + `"}`,
+			expectAnnotation: `"accessTokenExpiration":"` + newExpire + `"`,
 		},
 		{
 			name: "issue fails -> returns error directly, annotation NOT touched",
@@ -170,7 +170,7 @@ func TestDefaultRefresher_Refresh(t *testing.T) {
 			tlsPortAnnotation: "49984",
 			tlsBundle:         &utilruntime.TLSBundle{CABundle: []byte("pem")},
 			expectPropOpts:    2,
-			expectAnnotation:  `{"accessTokenExpiration":"` + newExpire + `"}`,
+			expectAnnotation:  `"accessTokenExpiration":"` + newExpire + `"`,
 		},
 	}
 
@@ -209,7 +209,7 @@ func TestDefaultRefresher_Refresh(t *testing.T) {
 			assert.Equal(t, tt.expectPropOpts, tt.stub.gotPropOpts,
 				"the propagation phase must receive exactly the transport resolved for the sandbox")
 			if tt.expectAnnotation != "" {
-				assert.Equal(t, tt.expectAnnotation, got.Annotations[identity.AgentKeyTokenRefreshStatus])
+				assert.Contains(t, got.Annotations[identity.AgentKeyTokenRefreshStatus], tt.expectAnnotation)
 			}
 		})
 	}
@@ -237,5 +237,5 @@ func TestDefaultRefresher_PatchAnnotation_NilAnnotations(t *testing.T) {
 
 	got := &agentsv1alpha1.Sandbox{}
 	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Name: "sbx-2", Namespace: "default"}, got))
-	assert.Equal(t, `{"accessTokenExpiration":"2099-12-31T23:59:59Z"}`, got.Annotations[identity.AgentKeyTokenRefreshStatus])
+	assert.Contains(t, got.Annotations[identity.AgentKeyTokenRefreshStatus], `"accessTokenExpiration":"2099-12-31T23:59:59Z"`)
 }

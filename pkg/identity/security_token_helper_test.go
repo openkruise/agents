@@ -26,7 +26,7 @@ import (
 
 // TestBuildTokenRefreshStatus exercises the projection from a TokenResponse to the
 // persisted TokenRefreshStatus. The contract is intentionally minimal: only the
-// AccessTokenExpiration field flows through, and a nil input produces a zero-value
+// AccessTokenExpiration field of the response flows through, and a nil input produces a zero-value
 // status (so that callers can chain into EncodeTokenRefreshStatus without an extra
 // nil check).
 func TestBuildTokenRefreshStatus(t *testing.T) {
@@ -78,6 +78,10 @@ func TestBuildTokenRefreshStatus(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			got := BuildTokenRefreshStatus(tt.resp)
+			// The issue time is the wall clock. It is recorded only next to an
+			// expiration, so a status with nothing to refresh stays zero-value.
+			assert.Equal(t, tt.expect.AccessTokenExpiration != "", got.AccessTokenIssuedAt != "")
+			got.AccessTokenIssuedAt = ""
 			assert.Equal(t, tt.expect, got)
 		})
 	}
@@ -157,13 +161,17 @@ func TestBuildAndEncodeTokenRefreshStatus_RoundTrip(t *testing.T) {
 				AccessToken:           "tok",
 				AccessTokenExpiration: "2026-12-31T23:59:59Z",
 			},
-			expect: `{"accessTokenExpiration":"2026-12-31T23:59:59Z"}`,
+			expect: `{"accessTokenExpiration":"2026-12-31T23:59:59Z","accessTokenIssuedAt":"2026-12-31T22:59:59Z"}`,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := EncodeTokenRefreshStatus(BuildTokenRefreshStatus(tt.resp))
+			status := BuildTokenRefreshStatus(tt.resp)
+			if status.AccessTokenIssuedAt != "" {
+				status.AccessTokenIssuedAt = "2026-12-31T22:59:59Z"
+			}
+			got, err := EncodeTokenRefreshStatus(status)
 			require.NoError(t, err)
 			assert.Equal(t, tt.expect, got)
 		})

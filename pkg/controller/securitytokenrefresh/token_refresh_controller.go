@@ -289,6 +289,17 @@ func (r *SecurityTokenRefreshReconciler) Reconcile(ctx context.Context, req ctrl
 	// before T-0.
 	now := r.now()
 	leadTime := r.jitteredRefreshLeadTime()
+	if lifetime := tokenLifetime(box, status, expireAt); lifetime > 0 && lifetime <= maxRefreshLeadTime() {
+		// This token is inside the lead window from the start, at least for some
+		// jitter draws. Refresh it at the midpoint of its lifetime in every run,
+		// as the requeue after a refresh does: the annotation patch of that
+		// refresh also wakes this reconciler, and that run must not refresh the
+		// new token again. A token that lives longer keeps the lead-time
+		// schedule. Its refreshAt always comes after the time it was written,
+		// although only shortly after for a token that barely outlives the lead
+		// time, as the configured lead time asks.
+		leadTime = lifetime / 2
+	}
 	refreshAt := expireAt.Add(-leadTime)
 	if refreshAt.After(now) {
 		d := refreshAt.Sub(now)
@@ -339,9 +350,9 @@ func (r *SecurityTokenRefreshReconciler) Reconcile(ctx context.Context, req ctrl
 	remaining := nextExpire.Sub(r.now())
 	leadTime = r.jitteredRefreshLeadTime()
 	next := remaining - leadTime
-	if remaining > 0 && next <= 0 {
-		// Token TTL shorter than configured lead time (e.g. a 10-minute
-		// token while leadTime is 30 minutes). Refresh at the midpoint of
+	if remaining > 0 && (next <= 0 || remaining <= maxRefreshLeadTime()) {
+		// Token TTL not longer than the longest jittered lead time (e.g. a
+		// 10-minute token while leadTime is 30 minutes). Refresh at the midpoint of
 		// the token's lifetime so we rotate before expiry without spinning
 		// the controller in a tight requeue loop.
 		next = remaining / 2
@@ -371,6 +382,36 @@ func (r *SecurityTokenRefreshReconciler) jitteredRefreshLeadTime() time.Duration
 		return refreshLeadTime
 	}
 	return jittered
+}
+
+// maxRefreshLeadTime returns the longest lead time that jitteredRefreshLeadTime
+// can return, with the same clamping of jitterRatio.
+func maxRefreshLeadTime() time.Duration {
+	ratio := jitterRatio
+	if ratio <= 0 {
+		return refreshLeadTime
+	}
+	if ratio >= 1 {
+		ratio = 0.99
+	}
+	return time.Duration(float64(refreshLeadTime) * (1 + ratio))
+}
+
+// tokenLifetime returns how long the recorded token is valid in total, or zero
+// when the status carries no issue time, as statuses written by older versions
+// do. A malformed issue time is logged and also gives zero, so the token keeps
+// the lead-time schedule.
+func tokenLifetime(box *agentsv1alpha1.Sandbox, status *identity.TokenRefreshStatus, expireAt time.Time) time.Duration {
+	if status.AccessTokenIssuedAt == "" {
+		return 0
+	}
+	issuedAt, err := time.Parse(time.RFC3339, status.AccessTokenIssuedAt)
+	if err != nil {
+		klog.ErrorS(err, "parse access token issue time failed, using the refresh lead time",
+			"sandbox", klog.KObj(box), "issuedAt", status.AccessTokenIssuedAt)
+		return 0
+	}
+	return expireAt.Sub(issuedAt)
 }
 
 // parseExpiration parses an RFC3339 timestamp. An empty value is reported as
