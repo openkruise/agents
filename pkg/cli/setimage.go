@@ -307,7 +307,10 @@ func diagnoseSandboxSetUpdate(agentsClient apiv1alpha1.ApiV1alpha1Interface, kub
 	}
 
 	sbxList, err := agentsClient.Sandboxes(ns).List(context.TODO(), metav1.ListOptions{
-		LabelSelector: fmt.Sprintf("%s=%s", agentsv1alpha1.LabelSandboxTemplate, sbs.Name),
+		LabelSelector: fmt.Sprintf("%s=%s,%s!=%s",
+			agentsv1alpha1.LabelSandboxPool, sbs.Name,
+			agentsv1alpha1.LabelSandboxIsClaimed, agentsv1alpha1.True,
+		),
 	})
 	if err != nil {
 		return
