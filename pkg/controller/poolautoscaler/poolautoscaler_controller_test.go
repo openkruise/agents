@@ -19,6 +19,7 @@ package poolautoscaler
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -469,6 +470,81 @@ func TestReconcile(t *testing.T) {
 					t.Fatalf("expected event with reason %q", tt.expectEventReason)
 				}
 			}
+		})
+	}
+}
+
+func TestReconcile_ResumeCron(t *testing.T) {
+	for _, tt := range []struct {
+		name         string
+		pause        time.Duration
+		wantReplicas int32
+	}{
+		{"do not repeat the current run", 30 * time.Second, 4},
+		{"resume between scheduled runs", 10 * time.Minute, 4},
+		{"skip a run missed during suspension", time.Hour + 10*time.Minute, 4},
+		{"apply the next run when due", time.Hour, 10},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				// The test clock starts at midnight UTC, when the hourly policy is due.
+				ctx := t.Context()
+				pa := newPoolAutoscaler("pa", "default", "pool", 20, nil)
+				pa.Spec.CronPolicies = []agentsv1alpha1.CronScalingPolicy{{
+					Name: "hourly", Schedule: "0 * * * *", TimeZone: strPtr("UTC"), TargetReplicas: 10,
+				}}
+				pool := newSandboxSet("pool", "default", 3, 3, 3)
+				r := newTestReconciler(pa, pool)
+				req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(pa)}
+				reconcile := func() {
+					t.Helper()
+					_, err := r.Reconcile(ctx, req)
+					require.NoError(t, err)
+					require.NoError(t, r.Get(ctx, req.NamespacedName, pa))
+					require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(pool), pool))
+				}
+
+				reconcile()
+				require.Equal(t, int32(10), pool.Spec.Replicas)
+				require.Len(t, pa.Status.AppliedCronPolicies, 1)
+				lastRun := pa.Status.AppliedCronPolicies[0].LastScheduleTime
+				require.NotNil(t, lastRun)
+				pa.Spec.Suspend = boolPtr(true)
+				require.NoError(t, r.Update(ctx, pa))
+				reconcile()
+				require.True(t, pa.Status.Suspended)
+				require.Len(t, pa.Status.AppliedCronPolicies, 1)
+				require.True(t, lastRun.Equal(pa.Status.AppliedCronPolicies[0].LastScheduleTime))
+
+				pool.Spec.Replicas = 4
+				require.NoError(t, r.Update(ctx, pool))
+				time.Sleep(tt.pause)
+				pa.Spec.Suspend = boolPtr(false)
+				require.NoError(t, r.Update(ctx, pa))
+				reconcile()
+				require.Equal(t, tt.wantReplicas, pool.Spec.Replicas)
+				if tt.wantReplicas == 4 {
+					require.Len(t, pa.Status.AppliedCronPolicies, 1)
+					assert.True(t, lastRun.Equal(pa.Status.AppliedCronPolicies[0].LastScheduleTime))
+					require.NotNil(t, pa.Status.AppliedCronPolicies[0].ResumeTime)
+					assert.True(t, pa.Status.AppliedCronPolicies[0].ResumeTime.Time.Equal(time.Now()))
+				}
+				// The next check must not replay a skipped run either.
+				reconcile()
+				assert.Equal(t, tt.wantReplicas, pool.Spec.Replicas)
+
+				// Restart with only the persisted state and check one minute late.
+				// For a 01:10 resume this must apply the 02:00 run at 02:01.
+				r = newTestReconciler(pa.DeepCopy(), pool.DeepCopy())
+				nextHour := time.Now().Truncate(time.Hour).Add(time.Hour)
+				time.Sleep(time.Until(nextHour.Add(time.Minute)))
+				reconcile()
+				require.Equal(t, int32(10), pool.Spec.Replicas)
+				require.Len(t, pa.Status.AppliedCronPolicies, 1)
+				require.NotNil(t, pa.Status.AppliedCronPolicies[0].LastScheduleTime)
+				assert.True(t, pa.Status.AppliedCronPolicies[0].LastScheduleTime.Time.Equal(nextHour))
+				assert.Nil(t, pa.Status.AppliedCronPolicies[0].ResumeTime)
+			})
 		})
 	}
 }

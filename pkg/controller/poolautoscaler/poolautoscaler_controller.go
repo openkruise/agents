@@ -527,13 +527,12 @@ func (r *Reconciler) updateStatus(ctx context.Context, pa, paOriginal *agentsv1a
 	pa.Status.DesiredReplicas = desiredReplicas
 	pa.Status.Suspended = suspended
 	pa.Status.CurrentCapacity = agentsv1alpha1.CapacityStatus{Available: available}
-	// Replace AppliedCronPolicies unconditionally when cron policies are
-	// configured (an empty list clears stale entries); clear it entirely when
-	// the spec no longer has cron policies.
-	if len(pa.Spec.CronPolicies) > 0 {
-		pa.Status.AppliedCronPolicies = appliedCronPolicies
-	} else {
+	// Suspension skips cron evaluation. Keep the last run so a same-minute
+	// resume cannot apply it twice.
+	if len(pa.Spec.CronPolicies) == 0 {
 		pa.Status.AppliedCronPolicies = nil
+	} else if !suspended {
+		pa.Status.AppliedCronPolicies = appliedCronPolicies
 	}
 
 	if scaled {

@@ -28,6 +28,44 @@ import (
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 )
 
+func TestCronResumeBeforeFirstRun(t *testing.T) {
+	utc := "UTC"
+	policies := []agentsv1alpha1.CronScalingPolicy{
+		{Name: "hourly", Schedule: "0 * * * *", TargetReplicas: 10, TimeZone: &utc},
+		{Name: "daily", Schedule: "0 8 * * *", TargetReplicas: 20, TimeZone: &utc},
+	}
+	var statuses []agentsv1alpha1.CronScalingPolicyStatus
+	check := func(now time.Time, resuming bool, want int32) {
+		t.Helper()
+		target, _, updated, err := evaluateCronPolicies(t.Context(), policies, now, statuses, resuming)
+		require.NoError(t, err)
+		require.Equal(t, want, target)
+		require.Len(t, updated, 2)
+		statuses = updated
+	}
+
+	// Neither policy has ever fired. A second pause spans the 01:00 run.
+	start := time.Date(2026, 7, 3, 0, 10, 0, 0, time.UTC)
+	check(start, true, 0)
+	resume := start.Add(time.Hour)
+	check(resume, true, 0)
+	check(resume.Add(time.Minute), false, 0)
+	for _, status := range statuses {
+		assert.Nil(t, status.LastScheduleTime)
+		require.NotNil(t, status.ResumeTime)
+		assert.True(t, status.ResumeTime.Time.Equal(resume))
+	}
+
+	// At 02:01 only the hourly policy has fired since the last resume.
+	check(resume.Add(51*time.Minute), false, 10)
+	require.NotNil(t, statuses[0].LastScheduleTime)
+	assert.True(t, statuses[0].LastScheduleTime.Time.Equal(resume.Add(50*time.Minute)))
+	assert.Nil(t, statuses[0].ResumeTime)
+	assert.Nil(t, statuses[1].LastScheduleTime)
+	require.NotNil(t, statuses[1].ResumeTime)
+	assert.True(t, statuses[1].ResumeTime.Time.Equal(resume))
+}
+
 func TestEvaluateCronPolicies(t *testing.T) {
 	utc := "UTC"
 
@@ -36,6 +74,7 @@ func TestEvaluateCronPolicies(t *testing.T) {
 		policies        []agentsv1alpha1.CronScalingPolicy
 		now             time.Time
 		existingStatus  []agentsv1alpha1.CronScalingPolicyStatus
+		resuming        bool
 		expectedTarget  int32
 		expectedReason  string
 		expectNoTrigger bool
@@ -60,6 +99,19 @@ func TestEvaluateCronPolicies(t *testing.T) {
 			},
 			expectedTarget: 100,
 			expectedReason: "cron policy \"scale-up\" triggered",
+		},
+		{
+			name: "resume skips earlier runs but applies the run due this minute",
+			policies: []agentsv1alpha1.CronScalingPolicy{
+				{Name: "hourly", Schedule: "0 * * * *", TargetReplicas: 10, TimeZone: &utc},
+			},
+			now: time.Date(2026, 7, 3, 10, 0, 30, 0, time.UTC),
+			existingStatus: []agentsv1alpha1.CronScalingPolicyStatus{
+				{Name: "hourly", LastScheduleTime: timePtr(2026, 7, 3, 8, 0, 0)},
+			},
+			resuming:       true,
+			expectedTarget: 10,
+			expectedReason: "cron policy \"hourly\" triggered at 2026-07-03T10:00:00Z",
 		},
 		{
 			name: "two policies — only the one that fired since last check wins",
@@ -131,7 +183,7 @@ func TestEvaluateCronPolicies(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			target, reason, statuses, err := evaluateCronPolicies(
-				context.Background(), tt.policies, tt.now, tt.existingStatus,
+				context.Background(), tt.policies, tt.now, tt.existingStatus, tt.resuming,
 			)
 
 			if tt.expectError != "" {

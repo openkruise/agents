@@ -315,7 +315,7 @@ func (r *Reconciler) computeDesiredReplicas(ctx context.Context, pa *agentsv1alp
 // along with the applied cron policy statuses for status reporting.
 func (r *Reconciler) computeCronDesiredReplicas(ctx context.Context, pa *agentsv1alpha1.PoolAutoscaler, specReplicas int32, now time.Time) (int32, string, []agentsv1alpha1.CronScalingPolicyStatus, error) {
 	targetReplicas, reason, appliedStatuses, err := evaluateCronPolicies(
-		ctx, pa.Spec.CronPolicies, now, pa.Status.AppliedCronPolicies,
+		ctx, pa.Spec.CronPolicies, now, pa.Status.AppliedCronPolicies, pa.Status.Suspended,
 	)
 	if err != nil {
 		return specReplicas, "", nil, err
