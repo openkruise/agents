@@ -110,6 +110,9 @@ func main() {
 		HealthProbeBindAddress: probeAddr,
 		LeaderElection:         enableLeaderElection,
 		LeaderElectionID:       "agent-identity-provider.agents.kruise.io",
+		// Release the lease when the manager stops so a new replica does not wait
+		// LeaseDuration before taking over. main exits as soon as mgr.Start returns.
+		LeaderElectionReleaseOnCancel: true,
 	})
 	if err != nil {
 		setupLog.Error(err, "unable to start manager")
