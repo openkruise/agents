@@ -48,18 +48,13 @@ spec:
             # - --controlplane-tls-cert-file=/etc/agent-identity/control-plane/tls.crt
             # - --controlplane-tls-key-file=/etc/agent-identity/control-plane/tls.key
             # - --controlplane-client-ca-file=/etc/agent-identity/control-plane/client-ca.crt
-            # With credential encryption keys and Principal Token issuance
-            # configured, GitHub delegation is enabled and stores encrypted
-            # records in this Pod's namespace. Configure the application's
-            # fixed HTTPS completion URL; the GitHub OAuth App callback remains
+            # This keyring enables Principal Token exchange and GitHub delegation.
+            # It seals Principal Token userinfo and the OAuth records stored in
+            # this Pod's namespace. Configure the application's fixed HTTPS
+            # completion URL; the GitHub OAuth App callback remains
             # https://identity.example.com/oauth2/callback.
-            # Each keyring has an "active" file beside one file per key ID.
+            # Include an "active" file beside one file per key ID.
             # - --encryption-key-dir=/etc/agent-identity/encryption
-            # ExchangePrincipalToken is opt-in on a key set of its own, laid
-            # out the same way. It seals the user's identity inside every
-            # principal token so that only this process can read it back, which
-            # is why it is neither the signing key nor the credential keys.
-            # - --userinfo-key-dir=/etc/agent-identity/userinfo
           # volumeMounts:
           #   - name: signing-key
           #     mountPath: /etc/agent-identity/signing
@@ -69,9 +64,6 @@ spec:
           #     readOnly: true
           #   - name: encryption-keys
           #     mountPath: /etc/agent-identity/encryption
-          #     readOnly: true
-          #   - name: userinfo-keys
-          #     mountPath: /etc/agent-identity/userinfo
           #     readOnly: true
           #   - name: issuer-control-plane
           #     mountPath: /etc/agent-identity/control-plane
@@ -138,10 +130,4 @@ spec:
       #       readOnly: true
       #       volumeAttributes:
       #         secretProviderClass: identity-credential-keys
-      #   - name: userinfo-keys
-      #     csi:
-      #       driver: secrets-store.csi.k8s.io
-      #       readOnly: true
-      #       volumeAttributes:
-      #         secretProviderClass: identity-userinfo-keys
       terminationGracePeriodSeconds: 10

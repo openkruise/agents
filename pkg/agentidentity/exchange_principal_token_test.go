@@ -329,7 +329,7 @@ func TestExchangePrincipalTokenInternalFailures(t *testing.T) {
 		// check passes, and IssuePrincipalToken is the one thing left to
 		// fail, exactly as it does when AddIssuer is misconfigured in
 		// production (see issuer_test.go's own
-		// TestAddIssuerWiresTheUserInfoKeyring for that failure in isolation).
+		// TestAddIssuerWiresTheEncryptionKeyring for that failure in isolation).
 		signingKey := mustIDTokenKey(t)
 		issuerWithoutKeyring, err := jwtissuer.New("https://issuer.example",
 			jwtissuer.SigningKey{KeyID: "active", PrivateKey: signingKey})

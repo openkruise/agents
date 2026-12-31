@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"testing"
 
+	corev1 "k8s.io/api/core/v1"
 	apiMeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -578,6 +579,7 @@ func newTestManager(t *testing.T) ctrl.Manager {
 		mapper.Add(securityv1alpha1.GroupVersion.WithKind(kind), apiMeta.RESTScopeNamespace)
 	}
 	mapper.Add(agentsv1alpha1.GroupVersion.WithKind("Sandbox"), apiMeta.RESTScopeNamespace)
+	mapper.Add(corev1.SchemeGroupVersion.WithKind("Secret"), apiMeta.RESTScopeNamespace)
 	mapper.Add(issuingPodMetadata().GroupVersionKind(), apiMeta.RESTScopeNamespace)
 	return newTestManagerWithMapper(t, mapper)
 }

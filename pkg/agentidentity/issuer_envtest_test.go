@@ -128,7 +128,7 @@ func TestProviderMaintenancePreservesRecordsAheadOfCache(t *testing.T) {
 	require(t, err)
 	port := freePort(t)
 	_, err = AddIssuer(mgr, IssuerConfig{IssuerURL: fmt.Sprintf("https://127.0.0.1:%d", port), SigningKeyFile: signing, TLSCertFile: cert, TLSKeyFile: key,
-		BindAddress: fmt.Sprintf("127.0.0.1:%d", port), UserInfoKeyring: keys, CredentialKeyring: keys})
+		BindAddress: fmt.Sprintf("127.0.0.1:%d", port), EncryptionKeyring: keys})
 	require(t, err)
 	managerCtx, cancel := context.WithCancel(ctx)
 	done := make(chan error, 1)
@@ -276,6 +276,7 @@ func TestExchangeAuthorizesThroughTheManagerCache(t *testing.T) {
 			filepath.Join(crds, "security.agents.kruise.io_agentidentities.yaml"),
 			filepath.Join(crds, "security.agents.kruise.io_agentrolebindings.yaml"),
 			filepath.Join(crds, "security.agents.kruise.io_agentroles.yaml"),
+			filepath.Join(crds, "security.agents.kruise.io_credentialproviders.yaml"),
 		},
 		ErrorIfCRDPathMissing: true,
 		Scheme:                scheme,
@@ -305,12 +306,12 @@ func TestExchangeAuthorizesThroughTheManagerCache(t *testing.T) {
 		t.Fatalf("build manager: %v", err)
 	}
 	issuer, err := addIssuer(mgr, IssuerConfig{
-		IssuerURL:       issuerURL,
-		SigningKeyFile:  signingKeyFile,
-		TLSCertFile:     certFile,
-		TLSKeyFile:      keyFile,
-		BindAddress:     fmt.Sprintf("127.0.0.1:%d", port),
-		UserInfoKeyring: userInfoKeyringForTest(t),
+		IssuerURL:         issuerURL,
+		SigningKeyFile:    signingKeyFile,
+		TLSCertFile:       certFile,
+		TLSKeyFile:        keyFile,
+		BindAddress:       fmt.Sprintf("127.0.0.1:%d", port),
+		EncryptionKeyring: userInfoKeyringForTest(t),
 	}, localJWKSCache())
 	if err != nil {
 		t.Fatalf("add the issuer: %v", err)

@@ -506,7 +506,7 @@ The initial implementation persists OAuth sessions and user delegations in Kuber
 
 - Sessions and delegations use separate Secrets with stable types and labels. Non-sensitive ownership annotations retain the exact Provider namespace, name, and immutable UID for cleanup, including names too long for a label. Pending sessions retain the attempt's Provider UID.
 - Tokens, PKCE verifiers, and external account identifiers are encrypted with authenticated encryption with associated data (AEAD) before storage.
-- Distinct credential and Principal userinfo keyrings are loaded from protected files. Their keys must not be stored with the encrypted credential Secrets or mounted into Sandboxes.
+- A single `--encryption-key-dir` enables Principal Token exchange and GitHub delegation. The Provider loads one keyring from protected files to seal Principal Token `userinfo` and persisted OAuth sessions and delegations, separate from JWT signing. The keys must not be stored with the encrypted credential Secrets or mounted into Sandboxes.
 - Ciphertext records include `key_id`, nonce, algorithm, and schema version.
 - `resourceVersion` and compare-and-swap (CAS) operations handle races among callbacks, refreshes, and invalidations.
 - RBAC grants access to these Secrets only to the identity provider ServiceAccount.

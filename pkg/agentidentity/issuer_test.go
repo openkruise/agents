@@ -104,7 +104,7 @@ func writeServingPair(t *testing.T) (certFile, keyFile string) {
 func TestAddIssuer(t *testing.T) {
 	signingKey := writeSigningKey(t)
 	certFile, keyFile := writeServingPair(t)
-	userInfoKeys := userInfoKeyringForTest(t)
+	encryptionKeys := userInfoKeyringForTest(t)
 
 	tests := []struct {
 		name string
@@ -120,20 +120,9 @@ func TestAddIssuer(t *testing.T) {
 			wantErr: "--signing-key-file is required",
 		},
 		{
-			name: "credential encryption keys without a signing key are refused",
-			cfg: IssuerConfig{
-				UserInfoKeyring:   userInfoKeys,
-				CredentialKeyring: userInfoKeys,
-			},
+			name:    "encryption keys without a signing key are refused",
+			cfg:     IssuerConfig{EncryptionKeyring: encryptionKeys},
 			wantErr: "--signing-key-file is required",
-		},
-		{
-			name: "credential encryption keys without userinfo keys are refused",
-			cfg: IssuerConfig{
-				SigningKeyFile:    signingKey,
-				CredentialKeyring: userInfoKeys,
-			},
-			wantErr: "GitHub delegation requires principal token issuance",
 		},
 		{
 			name: "a signing key without TLS is refused",
@@ -194,20 +183,20 @@ func TestAddIssuer(t *testing.T) {
 		{
 			name: "a missing AgentRoleBinding CRD fails startup rather than every exchange",
 			cfg: IssuerConfig{
-				IssuerURL:       "https://issuer.test",
-				SigningKeyFile:  signingKey,
-				TLSCertFile:     certFile,
-				TLSKeyFile:      keyFile,
-				BindAddress:     "127.0.0.1:0",
-				UserInfoKeyring: userInfoKeys,
+				IssuerURL:         "https://issuer.test",
+				SigningKeyFile:    signingKey,
+				TLSCertFile:       certFile,
+				TLSKeyFile:        keyFile,
+				BindAddress:       "127.0.0.1:0",
+				EncryptionKeyring: encryptionKeys,
 			},
 			withoutBindingCRD: true,
 			wantErr:           "index AgentRoleBinding",
 		},
 		{
-			// Without a userinfo key there is no exchange endpoint, so there
+			// Without encryption keys there is no exchange endpoint, so there
 			// is nothing to index AgentRoleBindings for either.
-			name: "no userinfo key serves discovery without the exchange or its index",
+			name: "no encryption keys serve discovery without the exchange or its index",
 			cfg: IssuerConfig{
 				IssuerURL:      "https://issuer.test",
 				SigningKeyFile: signingKey,
@@ -263,12 +252,9 @@ func TestAddIssuer(t *testing.T) {
 	}
 }
 
-// TestAddIssuerWiresTheUserInfoKeyring covers the gap a live deployment would
-// otherwise only find the first time an agent called ExchangePrincipalToken:
-// IssuePrincipalToken refuses to mint anything without a userinfo keyring, so
-// IssuerConfig.UserInfoKeyring has to actually reach the Issuer AddIssuer
-// builds, not just sit on the config struct unread.
-func TestAddIssuerWiresTheUserInfoKeyring(t *testing.T) {
+// TestAddIssuerWiresTheEncryptionKeyring checks that the shared encryption
+// configuration reaches the issuer that seals Principal Token userinfo.
+func TestAddIssuerWiresTheEncryptionKeyring(t *testing.T) {
 	signingKey := writeSigningKey(t)
 	certFile, keyFile := writeServingPair(t)
 	cfg := IssuerConfig{
@@ -298,7 +284,7 @@ func TestAddIssuerWiresTheUserInfoKeyring(t *testing.T) {
 	if err != nil {
 		t.Fatalf("build keyring: %v", err)
 	}
-	cfg.UserInfoKeyring = keyring
+	cfg.EncryptionKeyring = keyring
 
 	with, err := AddIssuer(newTestManager(t), cfg)
 	if err != nil {

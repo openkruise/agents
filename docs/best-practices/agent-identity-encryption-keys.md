@@ -1,12 +1,11 @@
 # Best Practice: Encryption Keys for the Agent Identity Provider
 
-The identity provider seals the records it persists before storing them. OAuth sessions and user
-delegations hold third-party access tokens, refresh tokens, PKCE verifiers and external account
-identifiers, and they are kept in Kubernetes Secrets, whose contents are base64 but not encrypted.
-Anything that can read the Secret can read the values.
+The identity provider uses one encryption keyring to seal the `userinfo` claim in Principal Tokens
+and the OAuth session and user delegation records it persists in Kubernetes Secrets. The records
+contain sensitive data such as third-party access tokens, refresh tokens, and PKCE verifiers.
+Base64 encoding alone would not protect these values from readers of the Secret.
 
-This guide covers the root keys that sealing uses. Signing keys are a separate thing with a
-separate lifecycle; see [Signing Keys](agent-identity-signing-keys.md).
+JWT signing keys have a separate lifecycle; see [Signing Keys](agent-identity-signing-keys.md).
 
 ## Prerequisites
 
@@ -66,49 +65,36 @@ args:
   - --encryption-key-dir=/etc/agent-identity/encryption
 ```
 
-Leaving the flag unset disables credential storage entirely, which is the right setting for a
-deployment that has not enabled the credential flow yet. A flag pointing at a directory that is not
-there is a different matter and stops the process, because the alternative is a provider that comes
-up healthy and then cannot serve the first delegation a user tries to establish.
+This flag enables both Principal Token exchange and GitHub delegation. Leaving it unset disables
+both without affecting Agent Token issuance. A configured but missing or invalid directory causes
+the provider to fail at startup.
 
 ## Step 3: Confirm what loaded
 
-The provider logs the active key ID at startup, and only the ID:
+The provider logs the active key ID at startup, not the key material:
 
 ```text
-credential record encryption is enabled  activeKeyID=2026-11
+encryption keys loaded  activeKeyID=2026-11
 ```
 
-A record sealed by that key carries the same ID, so the log line and the stored record can be
-matched up without decrypting anything. If the flag is unset you get the opposite line, which is
-worth checking before concluding that encryption is on:
-
-```text
-credential record encryption is disabled: no key directory configured
-```
+A ciphertext sealed by that key carries the same ID, so it can be matched to the log without
+decrypting anything.
 
 ## Step 4: Rotate the key
 
-A rotation has to overlap, for the same reason signing rotation does: records sealed under the old
-key stay sealed under it until something re-seals them. Dropping a key while records still need it
-makes those records permanently unreadable, which for a delegation means the user has to authorize
-again.
+The Provider reads the directory at startup. Roll out each directory change to every replica
+before proceeding to the next stage:
 
-Rotate in three stages:
+1. **Add the new key file.** Keep `active` pointing at the old key until all replicas can decrypt
+   data sealed under the new key.
+2. **Repoint `active` at the new key.** Newly issued Principal Tokens and new writes use it. Keep
+   the old key loaded so existing ciphertext can still be opened.
+3. **Remove the old key file** only after Principal Tokens and pending sessions sealed with it have
+   expired and delegations sealed with it have been re-sealed or deleted.
 
-1. **Add the new key file.** Place it in the directory and let it reach every replica. Nothing
-   changes yet: `active` still names the old key, which still seals.
-2. **Repoint `active` at the new key.** New records seal under it. Existing records still open,
-   because the old file is still present and still loaded.
-3. **Remove the old key file** once nothing sealed under it remains. For delegations that means
-   after the longest-lived one has been re-sealed or deleted, which is not a fixed interval and has
-   to be established from the data rather than assumed.
-
-Staging it this way is what makes the rotation safe to abandon halfway. After stage 1 you can
-remove the new file again with no effect; after stage 2 you can repoint `active` back.
-
-Unlike a signing key, dropping an encryption key is **not** a revocation lever. It does not
-invalidate anything an attacker already holds; it only stops the provider reading its own records.
+Dropping a key early makes affected Principal Tokens unusable and can require users to authorize
+again if a stored delegation can no longer be opened. It does not revoke GitHub credentials
+already issued by GitHub.
 
 ## A note on key lifetime
 
@@ -125,4 +111,4 @@ ceiling is a reason to rotate on a schedule rather than only after a suspected c
 | Provider refuses to start, complaining a key is the wrong length | A key file is not exactly 32 bytes, often from `echo` adding a newline or from base64 text rather than raw bytes |
 | Records fail to open after a rotation | The old key file was removed before everything sealed under it was re-sealed |
 | Records fail to open with no rotation involved | The record was moved between namespaces, principals, agents or providers; sealing binds a record to one address and moving it breaks authentication by design |
-| Encryption silently not enabled | `--encryption-key-dir` is unset; check the startup line in Step 3 |
+| Principal Token exchange and GitHub delegation endpoints are unavailable | Check that `--encryption-key-dir` is set and the startup log reports the active key ID |

@@ -75,13 +75,6 @@ type IssuerConfig struct {
 	// BindAddress is the address the endpoints listen on.
 	BindAddress string
 
-	// UserInfoKeyring seals the userinfo claim on a minted principal token,
-	// and is what enables ExchangePrincipalToken. Nil leaves that endpoint
-	// unserved: IssuePrincipalToken refuses outright without a keyring rather
-	// than issue a token whose userinfo claim would be absent or unsealed, so
-	// serving the endpoint without one would fail every exchange.
-	UserInfoKeyring *aead.Keyring
-
 	// ControlPlaneBindAddress opts into a separate listener for issuance.
 	ControlPlaneBindAddress  string
 	ControlPlaneTLSCertFile  string
@@ -91,8 +84,9 @@ type IssuerConfig struct {
 	// PodNamespace is the namespace of the identity provider Pod, where it
 	// persists OAuth sessions and delegations. Empty defaults to sandbox-system.
 	PodNamespace string
-	// CredentialKeyring enables GitHub delegation and encrypts its records.
-	CredentialKeyring *aead.Keyring
+	// EncryptionKeyring enables Principal Token exchange and GitHub delegation.
+	// It seals Principal Token userinfo as well as OAuth session and delegation records.
+	EncryptionKeyring *aead.Keyring
 }
 
 // AddIssuer builds an Issuer from cfg and registers a listener serving its
@@ -101,9 +95,6 @@ type IssuerConfig struct {
 // A signing key and TLS are required. The JWKS tells every verifier which keys
 // to trust, so serving it over plaintext would let anyone on the path
 // substitute their own and have forged tokens accepted.
-//
-// ExchangePrincipalToken is opt-in through UserInfoKeyring: without it,
-// discovery and JWKS are served and the exchange path is not.
 func AddIssuer(mgr ctrl.Manager, cfg IssuerConfig) (*jwtissuer.Issuer, error) {
 	return addIssuer(mgr, cfg, newJWKSCache())
 }
@@ -118,10 +109,7 @@ func addIssuer(mgr ctrl.Manager, cfg IssuerConfig, publicKeys *jwksCache) (*jwti
 		cfg.ControlPlaneTLSKeyFile == "" || cfg.ControlPlaneClientCAFile == "") {
 		return nil, errors.New("control plane issuance requires a bind address, server certificate/key and client CA")
 	}
-	resources := cfg.CredentialKeyring != nil
-	if resources && cfg.UserInfoKeyring == nil {
-		return nil, errors.New("GitHub delegation requires principal token issuance (--userinfo-key-dir)")
-	}
+	delegationEnabled := cfg.EncryptionKeyring != nil
 	if cfg.IssuerURL == "" {
 		return nil, errors.New("issuer URL is required")
 	}
@@ -136,18 +124,17 @@ func addIssuer(mgr ctrl.Manager, cfg IssuerConfig, publicKeys *jwksCache) (*jwti
 	}
 
 	var opts []jwtissuer.Option
-	if cfg.UserInfoKeyring != nil {
-		opts = append(opts, jwtissuer.WithUserInfoKeyring(cfg.UserInfoKeyring))
+	if delegationEnabled {
+		opts = append(opts, jwtissuer.WithUserInfoKeyring(cfg.EncryptionKeyring))
 	}
 	issuer, err := jwtissuer.New(cfg.IssuerURL, signingKey, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("build issuer: %w", err)
 	}
 
-	var exchange *exchangePrincipalTokenHandler
-	if cfg.UserInfoKeyring == nil {
-		klog.InfoS("ExchangePrincipalToken is disabled: no userinfo key configured")
-	} else {
+	var exchange http.Handler
+	var resource *resourceService
+	if delegationEnabled {
 		// The exchange handler authorizes through mgr.GetClient(), whose List
 		// over AgentRoleBindings needs this index on the same cache. It has to
 		// be registered before the manager starts, and failing here keeps a
@@ -156,36 +143,27 @@ func addIssuer(mgr ctrl.Manager, cfg IssuerConfig, publicKeys *jwksCache) (*jwti
 		if err := authorization.SetupFieldIndex(context.Background(), mgr.GetCache()); err != nil {
 			return nil, err
 		}
-		exchange = newExchangePrincipalTokenHandler(mgr.GetClient(), issuer)
-		exchange.keys = publicKeys
-	}
-
-	var resource *resourceService
-	if resources {
+		exchangeHandler := newExchangePrincipalTokenHandler(mgr.GetClient(), issuer)
+		exchangeHandler.keys = publicKeys
+		exchange = exchangeHandler
 		resource, err = addResourceService(mgr, cfg, issuer)
 		if err != nil {
 			return nil, fmt.Errorf("configure resource delegation: %w", err)
 		}
 	}
-	var exchangeHandler http.Handler
-	if exchange != nil {
-		exchangeHandler = exchange
-	}
-	handler, err := issuerMux(issuer, exchangeHandler, resource)
+	handler, err := issuerMux(issuer, exchange, resource)
 	if err != nil {
 		return nil, fmt.Errorf("build issuer endpoints: %w", err)
 	}
 
-	if controlPlane || cfg.UserInfoKeyring != nil {
+	if controlPlane || delegationEnabled {
 		objects := []client.Object{&securityv1alpha1.AgentIdentity{}}
 		if controlPlane {
 			objects = append(objects, issuingPodMetadata())
 		}
-		if cfg.UserInfoKeyring != nil {
-			objects = append(objects, &securityv1alpha1.AgentRole{}, &securityv1alpha1.AgentAuthenticationConfig{})
-		}
-		if resources {
-			objects = append(objects, &securityv1alpha1.CredentialProvider{}, &corev1.Secret{})
+		if delegationEnabled {
+			objects = append(objects, &securityv1alpha1.AgentRole{}, &securityv1alpha1.AgentAuthenticationConfig{},
+				&securityv1alpha1.CredentialProvider{}, &corev1.Secret{})
 		}
 		for _, obj := range objects {
 			if _, err := mgr.GetCache().GetInformer(context.Background(), obj); err != nil {
@@ -332,11 +310,11 @@ func addResourceService(mgr ctrl.Manager, cfg IssuerConfig, issuer *jwtissuer.Is
 		storageNamespace = utils.DefaultSandboxDeployNamespace
 	}
 	c := mgr.GetClient()
-	sessions, err := delegation.NewSecretSessionStore(c, cfg.CredentialKeyring, storageNamespace)
+	sessions, err := delegation.NewSecretSessionStore(c, cfg.EncryptionKeyring, storageNamespace)
 	if err != nil {
 		return nil, err
 	}
-	records, err := delegation.NewSecretDelegationStore(c, cfg.CredentialKeyring, storageNamespace)
+	records, err := delegation.NewSecretDelegationStore(c, cfg.EncryptionKeyring, storageNamespace)
 	if err != nil {
 		return nil, err
 	}

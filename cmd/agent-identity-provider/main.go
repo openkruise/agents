@@ -55,7 +55,7 @@ func init() {
 func main() {
 	var metricsAddr, probeAddr string
 	var issuerCfg agentidentity.IssuerConfig
-	var encryptionKeyDir, userInfoKeyDir string
+	var encryptionKeyDir string
 	flag.StringVar(&metricsAddr, "metrics-bind-address", ":8080", "The address the metric endpoint binds to.")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
 
@@ -86,12 +86,13 @@ func main() {
 	flag.StringVar(&issuerCfg.ControlPlaneClientCAFile, "controlplane-client-ca-file", "",
 		"Dedicated CA for control plane client certificates.")
 
+	// The Provider uses this shared keyring to encrypt:
+	//   - Principal Token userinfo, including the verified user ID Token.
+	//   - Pending GitHub OAuth sessions, including the PKCE verifier, before writing them to Kubernetes Secrets.
+	//   - GitHub delegation records, including the access token and any refresh token, before writing them to Kubernetes Secrets.
 	flag.StringVar(&encryptionKeyDir, "encryption-key-dir", "",
-		"Directory of root keys sealing persisted credential records, one file per key ID "+
-			"alongside an \"active\" file naming which of them seals. GitHub delegation requires these keys and principal token issuance.")
-	flag.StringVar(&userInfoKeyDir, "userinfo-key-dir", "",
-		"Directory of root keys sealing the userinfo claim of a principal token, laid out like "+
-			"--encryption-key-dir. Empty disables ExchangePrincipalToken.")
+		"Directory of root keys sealing Principal Token userinfo and persisted GitHub delegation records, "+
+			"one file per key ID alongside an \"active\" file. Empty disables Principal Token exchange and GitHub delegation.")
 
 	opts := zap.Options{Development: true}
 	opts.BindFlags(flag.CommandLine)
@@ -145,22 +146,14 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Loaded before the issuer, which only serves ExchangePrincipalToken when
-	// it has these keys, and loaded at startup for the same reason as the
-	// credential keys below: a broken mount stops the process here.
-	issuerCfg.UserInfoKeyring, err = loadUserInfoKeys(userInfoKeyDir)
+	// Load once at startup so a broken mount fails before serving requests.
+	issuerCfg.EncryptionKeyring, err = loadEncryptionKeys(encryptionKeyDir)
 	if err != nil {
-		setupLog.Error(err, "unable to load the userinfo keys")
+		setupLog.Error(err, "unable to load the encryption keys")
 		os.Exit(1)
 	}
-
-	issuerCfg.CredentialKeyring, err = loadEncryptionKeys(encryptionKeyDir)
-	if err != nil {
-		setupLog.Error(err, "unable to load the credential encryption keys")
-		os.Exit(1)
-	}
-	if issuerCfg.CredentialKeyring != nil {
-		setupLog.Info("credential encryption keys loaded", "activeKeyID", issuerCfg.CredentialKeyring.ActiveKeyID())
+	if issuerCfg.EncryptionKeyring != nil {
+		setupLog.Info("encryption keys loaded", "activeKeyID", issuerCfg.EncryptionKeyring.ActiveKeyID())
 	}
 	if _, err := agentidentity.AddIssuer(mgr, issuerCfg); err != nil {
 		setupLog.Error(err, "unable to add the token issuer")
@@ -183,43 +176,15 @@ func main() {
 	}
 }
 
-// loadEncryptionKeys builds the keyring that seals persisted credential
-// records, or reports that credential storage is disabled.
+// loadEncryptionKeys loads the shared keyring for Principal Token exchange and
+// GitHub delegation. An empty path leaves both disabled.
 //
-// Encryption is opt-in configuration rather than a feature gate, the same shape
-// as the signing key: an empty directory means the process runs without
-// credential storage, so a deployment that has not reached the credential flow
-// does not have to invent a key to start.
-//
-// Where the keys come from is not optional. They are read from a file mount and
-// never from the API server, because session and delegation records live in
-// Secrets in sandbox-system, and a root key held in a Secret there would be
-// reachable by the same RBAC grant that reaches the ciphertext it protects.
+// Read the keys from a file mount, not the API server. A root key stored with
+// the encrypted session and delegation Secrets could be reachable by the same
+// RBAC grant that reaches the ciphertext it protects.
 func loadEncryptionKeys(dir string) (*aead.Keyring, error) {
 	if dir == "" {
-		setupLog.Info("credential record encryption is disabled: no key directory configured")
 		return nil, nil
 	}
 	return aead.LoadKeyringFromDir(dir)
-}
-
-// loadUserInfoKeys builds the keyring that seals a principal token's userinfo
-// claim, or reports that ExchangePrincipalToken is disabled.
-//
-// It is its own key set rather than the credential encryption keys: section 4
-// has the userinfo key held by the service alone and managed on its own, and
-// the two rotate on different schedules, since dropping a userinfo key
-// invalidates the principal tokens it sealed while dropping a credential key
-// invalidates stored delegations.
-func loadUserInfoKeys(dir string) (*aead.Keyring, error) {
-	if dir == "" {
-		return nil, nil
-	}
-	keys, err := aead.LoadKeyringFromDir(dir)
-	if err != nil {
-		return nil, err
-	}
-	// The active key ID, never key material, as for the credential keys.
-	setupLog.Info("principal token userinfo sealing is enabled", "activeKeyID", keys.ActiveKeyID())
-	return keys, nil
 }
