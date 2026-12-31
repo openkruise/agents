@@ -22,6 +22,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/validation"
 
 	"github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/utils"
@@ -252,6 +253,73 @@ func TestGenerateCommitJob_EmptyAgentJobImage(t *testing.T) {
 	g := newTestJobGenerator()
 	if _, err := g.GenerateCommitJob(); err == nil {
 		t.Error("expected error when AGENT_JOB_IMAGE is empty, got nil")
+	}
+}
+
+// A Commit name may be up to 253 characters, but a label value is capped at 63.
+// Every accepted name must still produce a valid Job name and valid labels.
+func TestGenerateCommitJob_CommitNameLengths(t *testing.T) {
+	tests := []struct {
+		name          string
+		commitName    string
+		wantNameLabel bool
+	}{
+		{name: "short name", commitName: "test-commit", wantNameLabel: true},
+		{name: "63 characters is the longest label value", commitName: strings.Repeat("a", 63), wantNameLabel: true},
+		{name: "64 characters does not fit a label value", commitName: strings.Repeat("a", 64)},
+		{name: "100 characters", commitName: strings.Repeat("a", 100)},
+		{name: "253 characters is the longest Commit name", commitName: strings.Repeat("a", 253)},
+		{name: "name cut right after a dot", commitName: strings.Repeat("a", 49) + ".snapshot", wantNameLabel: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			setEnv(t, EnvAgentJobImage, "agent-job:latest")
+			g := newTestJobGenerator()
+			g.Commit.Name = tt.commitName
+
+			job, err := g.GenerateCommitJob()
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			// The API server appends five random characters to GenerateName.
+			jobName := job.GenerateName + "x7k2p"
+			if errs := validation.IsDNS1123Subdomain(jobName); len(errs) != 0 {
+				t.Errorf("job name %q is invalid: %v", jobName, errs)
+			}
+			// Kubernetes copies the Job name into the job-name Pod label.
+			if errs := validation.IsValidLabelValue(jobName); len(errs) != 0 {
+				t.Errorf("job name %q does not fit a label value: %v", jobName, errs)
+			}
+
+			for owner, labels := range map[string]map[string]string{
+				"job":          job.Labels,
+				"pod template": job.Spec.Template.Labels,
+			} {
+				for key, value := range labels {
+					if errs := validation.IsValidLabelValue(value); len(errs) != 0 {
+						t.Errorf("%s label %s=%q is invalid: %v", owner, key, value, errs)
+					}
+				}
+				if got := labels[commitutil.LabelCommitUID]; got != "test-uid" {
+					t.Errorf("%s label %s=%q, want %q", owner, commitutil.LabelCommitUID, got, "test-uid")
+				}
+				got, ok := labels[commitutil.LabelCommitName]
+				if ok != tt.wantNameLabel {
+					t.Errorf("%s label %s present=%v, want %v", owner, commitutil.LabelCommitName, ok, tt.wantNameLabel)
+				}
+				if ok && got != tt.commitName {
+					t.Errorf("%s label %s=%q, want %q", owner, commitutil.LabelCommitName, got, tt.commitName)
+				}
+			}
+
+			// The owner reference keeps the full name; Job events are mapped back
+			// to the Commit through it.
+			owner := metav1.GetControllerOf(job)
+			if owner == nil || owner.Name != tt.commitName || owner.UID != g.Commit.UID {
+				t.Errorf("controller owner reference=%+v, want name %q and UID %q", owner, tt.commitName, g.Commit.UID)
+			}
+		})
 	}
 }
 

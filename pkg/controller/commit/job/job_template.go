@@ -24,6 +24,7 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/validation"
 
 	"github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/utils"
@@ -59,10 +60,16 @@ func (g *JobGenerator) commitContainerID() string {
 }
 
 func (g *JobGenerator) commitLabels() map[string]string {
-	return map[string]string{
-		commitutil.LabelCommitName: g.Commit.Name,
-		commitutil.LabelCommitUID:  string(g.Commit.UID),
+	labels := map[string]string{
+		commitutil.LabelCommitUID: string(g.Commit.UID),
 	}
+	// A Commit name can be longer than the 63-character label-value limit. Skip
+	// the name label then, rather than making the whole Job invalid. Users can
+	// select by LabelCommitUID.
+	if len(validation.IsValidLabelValue(g.Commit.Name)) == 0 {
+		labels[commitutil.LabelCommitName] = g.Commit.Name
+	}
+	return labels
 }
 
 // podTemplateLabels returns the labels set on the commit Job pod template.
