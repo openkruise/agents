@@ -437,8 +437,19 @@ func assertCredentialFile(t *testing.T, directory, name string, want []byte, mod
 	if err != nil {
 		t.Fatalf("Stat(%s) error = %v", name, err)
 	}
-	if info.Mode().Perm() != mode {
-		t.Errorf("%s mode = %o, want %o", name, info.Mode().Perm(), mode)
+	// Load writes the file with mode, which the process umask then restricts.
+	// Compare with a file written the same way so the test does not depend on
+	// the umask of the machine running it.
+	refPath := filepath.Join(t.TempDir(), name)
+	if err := os.WriteFile(refPath, nil, mode); err != nil {
+		t.Fatalf("WriteFile(reference %s) error = %v", name, err)
+	}
+	refInfo, err := os.Stat(refPath)
+	if err != nil {
+		t.Fatalf("Stat(reference %s) error = %v", name, err)
+	}
+	if got, want := info.Mode().Perm(), refInfo.Mode().Perm(); got != want {
+		t.Errorf("%s mode = %o, want %o (requested %o)", name, got, want, mode)
 	}
 }
 

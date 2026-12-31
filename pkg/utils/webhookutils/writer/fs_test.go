@@ -45,9 +45,19 @@ func TestPrepareToWrite(t *testing.T) {
 	if !info.IsDir() {
 		t.Errorf("Expected %s to be a directory", testDir)
 	}
-	// Verify directory permissions (0755)
-	if mode := info.Mode().Perm(); mode != 0755 {
-		t.Errorf("Expected directory permissions 0755, got %o", mode)
+	// prepareToWrite creates the directory with mode 0755, which the process
+	// umask then restricts. Compare with a directory created the same way so
+	// the test does not depend on the umask of the machine running it.
+	refDir := filepath.Join(t.TempDir(), "ref-dir")
+	if err := os.Mkdir(refDir, 0755); err != nil {
+		t.Fatalf("Failed to create reference dir: %v", err)
+	}
+	refInfo, err := os.Stat(refDir)
+	if err != nil {
+		t.Fatalf("Failed to stat reference dir: %v", err)
+	}
+	if mode, want := info.Mode().Perm(), refInfo.Mode().Perm(); mode != want {
+		t.Errorf("Expected directory permissions %o (requested 0755), got %o", want, mode)
 	}
 }
 
