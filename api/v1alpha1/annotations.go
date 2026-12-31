@@ -19,14 +19,37 @@ package v1alpha1
 const (
 	InternalPrefix = "agents.kruise.io/"
 
-	AnnotationLock               = InternalPrefix + "lock"
-	AnnotationOwner              = InternalPrefix + "owner"
-	AnnotationClaimTime          = InternalPrefix + "claim-timestamp"
-	AnnotationRestoreFrom        = InternalPrefix + "restore-from"
-	AnnotationSandboxTemplate    = InternalPrefix + "sandbox-template"
+	AnnotationLock            = InternalPrefix + "lock"
+	AnnotationOwner           = InternalPrefix + "owner"
+	AnnotationClaimTime       = InternalPrefix + "claim-timestamp"
+	AnnotationRestoreFrom     = InternalPrefix + "restore-from"
+	AnnotationSandboxTemplate = InternalPrefix + "sandbox-template"
+	// AnnotationReclaimAdoptedFrom is stamped on the resuming Sandbox before its
+	// donor Pod is patched, and removed once the donor Sandbox object is deleted.
+	// Its JSON value records donor and Pod names and UIDs plus the receiver's
+	// generation so retries can detect replacements and finish or unwind the transfer.
+	AnnotationReclaimAdoptedFrom = InternalPrefix + "reclaim-adopted-from"
+	// AnnotationReclaimDonorOf is stamped on the donor Sandbox at lock time so a
+	// concurrent pool reconcile can tell a Pod that is mid-adoption apart from an
+	// ordinary claimed one. Its value is the resuming Sandbox name.
+	AnnotationReclaimDonorOf     = InternalPrefix + "reclaim-donor-of"
 	AnnotationInitRuntimeRequest = InternalPrefix + "init-runtime-request"
+	// AnnotationTemplateName records the template name shared by static Builds.
+	AnnotationTemplateName = InternalPrefix + "template-name"
 	// AnnotationCheckpointName records the source Checkpoint name on the Sandbox for its initial creation.
 	AnnotationCheckpointName = InternalPrefix + "checkpoint-name"
+	// AnnotationCheckpointRestorePod records, on a shared-storage Checkpoint, the
+	// name of the Pod restored from it. The Sandbox controller writes it before
+	// creating that Pod and deletes it once the Pod is gone; the node daemon keeps
+	// the artifacts while it is set.
+	//
+	// It is not a finalizer: CheckpointFinalizer is the only finalizer on a
+	// Checkpoint and only the daemon removes it. Deleting this annotation
+	// authorises artifact reclamation, so it is a safety-critical claim rather than
+	// descriptive metadata. It deliberately does not take part in the
+	// Sandbox-to-Checkpoint annotation propagation: a copied claim would keep
+	// artifacts alive for a Pod that never restored from this checkpoint.
+	AnnotationCheckpointRestorePod = InternalPrefix + "checkpoint-restore-pod"
 	// AnnotationSandboxID records the referenced Sandbox ID on associated resources,
 	// such as Checkpoints and TrafficPolicies; LabelSandboxID is the authoritative
 	// identity for the Sandbox itself.
@@ -108,7 +131,7 @@ const (
 	// TemplateBuildStateReserved marks an E2B reservation whose complete build
 	// input has not been submitted yet.
 	TemplateBuildStateReserved = "reserved"
-	// TemplateBuildStateSubmitted marks a logical Template whose complete build
+	// TemplateBuildStateSubmitted marks a template whose complete build
 	// input is persisted and may be reconciled by the controller.
 	TemplateBuildStateSubmitted = "submitted"
 )

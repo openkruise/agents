@@ -50,6 +50,7 @@ import (
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandboxobservation"
 	"github.com/openkruise/agents/pkg/sandboxtemplate"
+	sessionbinding "github.com/openkruise/agents/pkg/sessionservice/binding"
 	"github.com/openkruise/agents/pkg/utils/runtime"
 	runtimeconfig "github.com/openkruise/agents/pkg/utils/runtime/config"
 	testutils "github.com/openkruise/agents/test/utils"
@@ -120,7 +121,7 @@ func TestTemplateUploadAfterReadyBuild(t *testing.T) {
 	previous.CreationTimestamp.Time = draft.CreationTimestamp.Add(-time.Minute)
 	createBuildObject(t, c, previous)
 
-	_, err := i.PrepareBuildSandboxForUpload(t.Context(), previous.Namespace, "app", "test-token")
+	_, err := i.PrepareBuildSandboxForUpload(t.Context(), previous.Namespace, "app")
 	require.Equal(t, managererrors.ErrorConflict, managererrors.GetErrCode(err))
 
 	box.Annotations[api.AnnotationRuntimeURL], _ = testutils.NewInitRecorder(t, nil)
@@ -134,7 +135,7 @@ func TestTemplateUploadAfterReadyBuild(t *testing.T) {
 		}
 		return c.List(ctx, list, opts...)
 	}})
-	route, err := i.PrepareBuildSandboxForUpload(t.Context(), draft.Namespace, "app", "test-token")
+	route, err := i.PrepareBuildSandboxForUpload(t.Context(), draft.Namespace, "app")
 	require.NoError(t, err)
 	require.Equal(t, draft.Name, route.Name)
 }
@@ -159,7 +160,7 @@ func TestTemplateUploadWithStaleCache(t *testing.T) {
 			return c.Get(ctx, key, obj, opts...)
 		},
 	})
-	route, err := i.PrepareBuildSandboxForUpload(t.Context(), draft.Namespace, "app", "test-token")
+	route, err := i.PrepareBuildSandboxForUpload(t.Context(), draft.Namespace, "app")
 	require.NoError(t, err)
 	var saved api.Sandbox
 	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(box), &saved))
@@ -303,6 +304,10 @@ func TestTemplateUploadChangesDuringInit(t *testing.T) {
 			w.box.Annotations[api.AnnotationRuntimeAccessToken] = "other-test-token"
 			return w.client.Update(w.ctx, w.box)
 		}, managererrors.ErrorUnavailable},
+		{"worker marked as SessionService member", func(w worker) error {
+			w.box.Labels = map[string]string{sessionbinding.SessionServiceUIDLabel: "session"}
+			return w.client.Update(w.ctx, w.box)
+		}, managererrors.ErrorConflict},
 		{"clear runtime token", func(w worker) error {
 			delete(w.box.Annotations, api.AnnotationRuntimeAccessToken)
 			return w.client.Update(w.ctx, w.box)

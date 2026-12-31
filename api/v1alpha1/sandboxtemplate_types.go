@@ -270,6 +270,10 @@ type SandboxTemplateStatus struct {
 // SandboxTemplateConditionBuildReady reports Build execution and capture progress.
 const SandboxTemplateConditionBuildReady = "BuildReady"
 
+// SandboxTemplateConditionArtifactsAccelerationSucceeded records the outcome of
+// optional acceleration independently of build readiness.
+const SandboxTemplateConditionArtifactsAccelerationSucceeded = "ArtifactsAccelerationSucceeded"
+
 // SandboxTemplateArtifactCheckpoint references a Checkpoint whose status checkpoint ID restores the artifact.
 const SandboxTemplateArtifactCheckpoint = "checkpoint"
 

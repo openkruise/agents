@@ -37,6 +37,7 @@ import (
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/sandbox-manager/config"
+	"github.com/openkruise/agents/pkg/sandbox-manager/infra/sandboxcr"
 )
 
 func TestSandboxManagerBuilderSystemKubernetesSharesSandboxControllerManager(t *testing.T) {
@@ -110,7 +111,7 @@ func TestSandboxManagerBuilderSystemKubernetesSharesSandboxControllerManager(t *
 
 	manager, err := builder.WithSandboxInfra().Build()
 	require.NoError(t, err)
-	backendCache := manager.GetInfra().GetCache()
+	backendCache := manager.infra.(*sandboxcr.Infra).Cache
 	system := manager.SystemKubernetes()
 	assert.Same(t, backendCache.GetClient(), system.Client)
 	assert.Same(t, backendCache.GetAPIReader(), system.APIReader)

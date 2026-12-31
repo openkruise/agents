@@ -25,6 +25,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/lifecycle/pool"
 )
 
 // ensureTemplateRevision builds the effective SandboxTemplateSpec, computes its
@@ -35,7 +36,7 @@ func (r *Reconciler) ensureTemplateRevision(ctx context.Context, sbs *agentsv1al
 	if err != nil {
 		return "", "", err
 	}
-	hash, err := computeRevisionHash(spec)
+	hash, err := pool.RevisionHash(spec)
 	if err != nil {
 		return "", "", err
 	}

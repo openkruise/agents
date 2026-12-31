@@ -26,11 +26,13 @@ import (
 	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
@@ -38,7 +40,10 @@ import (
 
 	api "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/discovery"
+	"github.com/openkruise/agents/pkg/features"
 	template "github.com/openkruise/agents/pkg/sandboxtemplate"
+	utilfeature "github.com/openkruise/agents/pkg/utils/feature"
+	"github.com/openkruise/agents/pkg/utils/fieldindex"
 	runtimeclient "github.com/openkruise/agents/pkg/utils/runtime"
 )
 
@@ -58,7 +63,8 @@ const (
 
 	// eventDraftExpired is the Normal event reason when an unsubmitted Draft
 	// reaches the Version lifetime and is deleted.
-	eventDraftExpired = "DraftExpired"
+	eventDraftExpired    = "DraftExpired"
+	eventDraftSuperseded = "DraftSuperseded"
 )
 
 func init() {
@@ -69,9 +75,21 @@ func init() {
 // per Version key runs a build synchronously, so this is the build fan-out.
 var concurrentReconciles = 10
 
+// Downstream builds may replace this factory in init. An accelerator
+// supplied in Options always takes precedence.
+var newArtifactsAccelerator = defaultArtifactsAccelerator
+
+func defaultArtifactsAccelerator(c client.Client) ArtifactsAccelerator {
+	if !utilfeature.DefaultFeatureGate.Enabled(features.KruiseIntegrationGate) {
+		return nil
+	}
+	return imagePullJobAccelerator{client: c}
+}
+
 type Options struct {
-	Timeout          time.Duration
-	RuntimeTLSBundle *runtimeclient.TLSBundle
+	Timeout              time.Duration
+	RuntimeTLSBundle     *runtimeclient.TLSBundle
+	ArtifactsAccelerator ArtifactsAccelerator
 }
 
 type Reconciler struct {
@@ -102,8 +120,12 @@ func Add(m manager.Manager, options Options) error {
 		return err
 	}
 	r := &Reconciler{Client: m.GetClient(), Options: options, Recorder: m.GetEventRecorderFor("sandbox-template-version")}
+	if r.Options.ArtifactsAccelerator == nil {
+		r.Options.ArtifactsAccelerator = newArtifactsAccelerator(r.Client)
+	}
 	return ctrl.NewControllerManagedBy(m).Named("sandbox-template-version").
 		For(&api.SandboxTemplate{}, builder.WithPredicates(managedVersionEvents())).
+		Watches(&api.SandboxTemplate{}, handler.Funcs{CreateFunc: r.enqueueOlderDrafts}).
 		Owns(&api.Sandbox{}, builder.WithPredicates(managedSandboxEvents())).
 		Owns(&api.Checkpoint{}, builder.WithPredicates(managedCheckpointEvents())).
 		WithOptions(controller.Options{MaxConcurrentReconciles: concurrentReconciles}).
@@ -206,33 +228,13 @@ func (r *Reconciler) ReconcileVersion(ctx context.Context, req ctrl.Request) (ct
 	if v.DeletionTimestamp != nil {
 		return ctrl.Result{}, nil
 	}
-	// A terminal result at the observed generation is immutable; checking
-	// before the Draft branch keeps a superseded Failed Draft from being
-	// flipped back to Pending and re-waiting its expiry.
+	// A terminal build can still need cleanup or an acceleration update.
+	// Never send a failed Draft back through reservation or expiry.
 	if buildTerminal(v) {
-		return r.cleanupBuild(ctx, v)
+		return r.finishBuild(ctx, v)
 	}
 	if !template.IsSubmitted(v) {
-		// The lifetime is checked before the Build Sandbox is materialized, so a
-		// Draft whose sandbox cannot be created still expires.
-		remaining := time.Until(v.CreationTimestamp.Add(r.Options.Timeout))
-		if remaining <= 0 {
-			r.Recorder.Eventf(v, corev1.EventTypeNormal, eventDraftExpired, "The draft was not submitted within the Version lifetime and is being deleted.")
-			// Deletion events requeue the reconcile while the request is pending.
-			_, err := r.requestDeletion(ctx, v, metav1.DeletePropagationForeground)
-			return ctrl.Result{}, err
-		}
-		// Materialize the Build Sandbox before the client uploads the build
-		// context: the upload address points at this same-named sandbox.
-		sandboxPresent, err := r.ensureBuildSandbox(ctx, v)
-		if err != nil {
-			return ctrl.Result{}, err
-		}
-		phase := api.SandboxTemplatePhasePending
-		if sandboxPresent {
-			phase = api.SandboxTemplatePhaseInitializing
-		}
-		return requeueAfter(remaining, r.setPhase(ctx, v, phase))
+		return r.reconcileDraft(ctx, v)
 	}
 	if (v.Spec.BuildOptions != nil && len(v.Spec.BuildOptions.Steps) > 0) || (v.Spec.Checkpoint != nil && v.Spec.Checkpoint.Enable) {
 		return r.reconcileBuild(ctx, v)
@@ -240,9 +242,79 @@ func (r *Reconciler) ReconcileVersion(ctx context.Context, req ctrl.Request) (ct
 	if err := r.setPhase(ctx, v, api.SandboxTemplatePhaseReady); err != nil {
 		return ctrl.Result{}, err
 	}
-	// The static Ready write releases the build sandbox materialized during
-	// the Draft phase; the terminal dispatch re-enters this cleanup.
-	return r.cleanupBuild(ctx, v)
+	return r.finishBuild(ctx, v)
+}
+
+func (r *Reconciler) reconcileDraft(ctx context.Context, v *api.SandboxTemplate) (ctrl.Result, error) {
+	// Check expiry first so a Draft still expires if its Sandbox cannot be created.
+	remaining := time.Until(v.CreationTimestamp.Add(r.Options.Timeout))
+	if remaining <= 0 {
+		return ctrl.Result{}, r.deleteDraft(ctx, v, eventDraftExpired, "The draft was not submitted within the Version lifetime and is being deleted.")
+	}
+	if superseded, err := r.cleanupSupersededDraft(ctx, v); err != nil || superseded {
+		return ctrl.Result{}, err
+	}
+
+	// The upload address targets the same-named Build Sandbox.
+	sandboxPresent, err := r.ensureBuildSandbox(ctx, v)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	phase := api.SandboxTemplatePhasePending
+	if sandboxPresent {
+		phase = api.SandboxTemplatePhaseInitializing
+	}
+	return requeueAfter(remaining, r.setPhase(ctx, v, phase))
+}
+
+// The returned Versions share data with the informer cache and must stay read-only.
+func (r *Reconciler) listTemplateVersions(ctx context.Context, v *api.SandboxTemplate) ([]api.SandboxTemplate, error) {
+	name := v.Labels[api.LabelTemplateName]
+	group := &api.SandboxTemplateList{}
+	if err := r.List(ctx, group, client.InNamespace(v.Namespace),
+		client.MatchingFields{fieldindex.IndexNameForTemplateName: name}, client.UnsafeDisableDeepCopy); err != nil {
+		return nil, fmt.Errorf("list builds of template %s: %w", name, err)
+	}
+	return group.Items, nil
+}
+
+// Queue each older Draft under its own key so a failed deletion retries
+// independently of the new Build. The primary watch covers the initial list.
+func (r *Reconciler) enqueueOlderDrafts(ctx context.Context, e event.CreateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+	v := e.Object.(*api.SandboxTemplate)
+	if e.IsInInitialList || !template.IsBuildVersion(v) {
+		return
+	}
+	versions, err := r.listTemplateVersions(ctx, v)
+	if err != nil {
+		logf.FromContext(ctx).Error(err, "Could not enqueue older drafts", "version", client.ObjectKeyFromObject(v))
+		return
+	}
+	for i := range versions {
+		draft := &versions[i]
+		if draft.CreationTimestamp.Before(&v.CreationTimestamp) && draft.DeletionTimestamp == nil &&
+			template.IsActiveDraftPhase(draft.Status.Phase) && !template.IsSubmitted(draft) {
+			q.Add(reconcile.Request{NamespacedName: client.ObjectKeyFromObject(draft)})
+		}
+	}
+}
+
+// Recheck the group before creating a worker, including on restart.
+// Equal timestamps cannot establish which reservation came first.
+func (r *Reconciler) cleanupSupersededDraft(ctx context.Context, v *api.SandboxTemplate) (bool, error) {
+	versions, err := r.listTemplateVersions(ctx, v)
+	if err != nil || !v.CreationTimestamp.Time.Before(template.LatestReservationTime(versions)) {
+		return false, err
+	}
+	return true, r.deleteDraft(ctx, v, eventDraftSuperseded, "A newer reservation for the same template superseded this draft.")
+}
+
+func (r *Reconciler) deleteDraft(ctx context.Context, v *api.SandboxTemplate, reason, message string) error {
+	accepted, err := r.requestDeletion(ctx, v, metav1.DeletePropagationForeground)
+	if accepted {
+		r.Recorder.Event(v, corev1.EventTypeNormal, reason, message)
+	}
+	return err
 }
 
 func (r *Reconciler) setPhase(ctx context.Context, v *api.SandboxTemplate, phase api.SandboxTemplateBuildPhase) error {

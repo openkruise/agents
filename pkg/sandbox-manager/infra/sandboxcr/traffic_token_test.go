@@ -35,6 +35,7 @@ import (
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/sandboxid"
+	"github.com/openkruise/agents/pkg/sandboxroute"
 )
 
 func TestSandboxIssueTrafficAccessToken(t *testing.T) {
@@ -42,7 +43,7 @@ func TestSandboxIssueTrafficAccessToken(t *testing.T) {
 	rootErr := errors.New("provider unavailable")
 	tests := []struct {
 		name                string
-		group               string
+		namespace           string
 		providerError       error
 		validateError       error
 		missingSandbox      bool
@@ -52,8 +53,8 @@ func TestSandboxIssueTrafficAccessToken(t *testing.T) {
 		expectProviderCalls int
 		expectValidateCalls int
 	}{
-		{name: "success", group: "default", expectProviderCalls: 1, expectValidateCalls: 2},
-		{name: "other group does not see the sandbox", group: "other", expectError: infra.ErrSandboxNotFound.Error(), expectErrorIs: infra.ErrSandboxNotFound},
+		{name: "success", namespace: "default", expectProviderCalls: 1, expectValidateCalls: 2},
+		{name: "other namespace does not see the sandbox", namespace: "other", expectError: infra.ErrSandboxNotFound.Error(), expectErrorIs: infra.ErrSandboxNotFound},
 		{name: "provider failure is returned", providerError: rootErr, expectError: rootErr.Error(), expectProviderCalls: 1, expectValidateCalls: 1},
 		{name: "policy rejection prevents issuance", validateError: errors.New("not authorized"), expectError: "not authorized", expectValidateCalls: 1},
 		{name: "replacement before signing is rejected", replacedSandbox: true, expectError: "changed during traffic access token issuance"},
@@ -96,7 +97,7 @@ func TestSandboxIssueTrafficAccessToken(t *testing.T) {
 			validateCalls := 0
 			bound := &Sandbox{Sandbox: sandbox, Cache: infraInstance.Cache, boundInfra: infraInstance}
 			result, err := bound.IssueTrafficAccessToken(t.Context(), infra.IssueTrafficAccessTokenOptions{
-				Group:             tt.group,
+				Namespace:         tt.namespace,
 				RequestedValidity: time.Hour,
 				Validate: func(infra.Sandbox) error {
 					validateCalls++
@@ -190,8 +191,24 @@ func TestSandboxIssueTrafficAccessTokenRevalidationIsBounded(t *testing.T) {
 		}})
 		t.Cleanup(func() { identity.RegisterProvider(identity.NewDefaultIdentityProvider()) })
 		sandboxID := sandboxid.Resolve(sandbox)
-		return &Sandbox{Sandbox: sandbox, Cache: cached, boundInfra: &Infra{Cache: cached, Routes: stubRouteReader{sandboxID: "10"}}}
+		routes := stubRouteReader{sandboxID: {ResourceVersion: sandbox.ResourceVersion, Owner: sandbox.Annotations[v1alpha1.AnnotationOwner]}}
+		return &Sandbox{Sandbox: sandbox, Cache: cached, boundInfra: &Infra{Cache: cached, Routes: routes}}
 	}
+
+	t.Run("another owner's route cannot prolong revalidation", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			sandbox := newVanishingSandbox(t)
+			sandbox.boundInfra.Routes.(stubRouteReader)[sandbox.GetSandboxID()] = sandboxroute.Route{
+				Namespace: sandbox.Namespace, Owner: "other", ResourceVersion: sandbox.ResourceVersion,
+			}
+			result, err := sandbox.IssueTrafficAccessToken(t.Context(), infra.IssueTrafficAccessTokenOptions{
+				Namespace: sandbox.Namespace,
+				Validate:  func(infra.Sandbox) error { return nil },
+			})
+			require.ErrorIs(t, err, infra.ErrSandboxNotFound)
+			assert.Empty(t, result)
+		})
+	})
 
 	t.Run("revalidation deadline fails the refresh", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {

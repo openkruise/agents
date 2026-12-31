@@ -25,6 +25,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"math/big"
 	"net"
@@ -34,6 +35,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
@@ -55,6 +57,7 @@ import (
 	"github.com/openkruise/agents/pkg/cache/cachetest"
 	"github.com/openkruise/agents/pkg/externalhook"
 	"github.com/openkruise/agents/pkg/features"
+	"github.com/openkruise/agents/pkg/lifecycle"
 	claimengine "github.com/openkruise/agents/pkg/lifecycle/claim"
 	"github.com/openkruise/agents/pkg/sandboxtemplate"
 	"github.com/openkruise/agents/pkg/utils/csiutils"
@@ -219,6 +222,7 @@ func TestCommonControl_BuildCheckpointClaimSandbox(t *testing.T) {
 		configurationDelta bool
 		podDelta           string
 		mounts             []agentsv1alpha1.CSIMountConfig
+		emptyGeneratedAuth bool
 		memory             bool
 		withRuntime        bool
 		disableProbes      bool
@@ -267,6 +271,7 @@ func TestCommonControl_BuildCheckpointClaimSandbox(t *testing.T) {
 		{name: "apply configuration differences only to the Sandbox CR", configurationDelta: true, podDelta: `{"spec":{"containers":[{"name":"injected","image":"runtime:v1"}]}}`},
 		{name: "Claim does not decode or apply Pod patches", configurationDelta: true, podDelta: `{"spec":{"containers":"invalid"}}`},
 		{name: "empty mount list does not inherit Checkpoint annotations", mounts: []agentsv1alpha1.CSIMountConfig{}},
+		{name: "empty generated authorization preserves explicit Claim authorization", mounts: requestedMounts, emptyGeneratedAuth: true},
 		{name: "use explicit dynamic mounts from the Claim", mounts: requestedMounts},
 		{name: "memory snapshot uses explicit dynamic mounts from the Claim", mounts: requestedMounts, memory: true},
 		{name: "template-armed external webhook copied to sandbox metadata", wantWebhookTrigger: true, mutate: func(_ *agentsv1alpha1.SandboxClaim, _ *agentsv1alpha1.Checkpoint, spec *agentsv1alpha1.SandboxSpec) {
@@ -363,6 +368,15 @@ func TestCommonControl_BuildCheckpointClaimSandbox(t *testing.T) {
 				tt.mutate(claim, cp, spec)
 			}
 			before := spec.DeepCopy()
+			if tt.emptyGeneratedAuth {
+				original := csiutils.BuildStorageAuthAnnotation
+				called := false
+				t.Cleanup(func() { csiutils.BuildStorageAuthAnnotation = original; assert.True(t, called) })
+				csiutils.BuildStorageAuthAnnotation = func(context.Context, client.Client, []agentsv1alpha1.CSIMountConfig) (string, string, error) {
+					called = true
+					return agentsv1alpha1.AnnotationStorageAuth, "", nil
+				}
+			}
 			box, err := control.buildCheckpointClaimSandbox(context.Background(), claim, cp, spec)
 			assert.Equal(t, before, spec, "creating replicas must not modify the shared restore configuration")
 			if tt.wantInvalid {
@@ -660,6 +674,9 @@ func TestCommonControl_CheckpointClaimCreation(t *testing.T) {
 		}},
 		{name: "reserved identity annotation", wantReason: "InvalidClaimSpec", mutate: func(claim *agentsv1alpha1.SandboxClaim, _ *agentsv1alpha1.Checkpoint) {
 			claim.Spec.Annotations = map[string]string{agentsv1alpha1.AnnotationSandboxTemplate: "spoofed"}
+		}},
+		{name: "reserved pool template name", wantReason: "InvalidClaimSpec", mutate: func(claim *agentsv1alpha1.SandboxClaim, _ *agentsv1alpha1.Checkpoint) {
+			claim.Spec.Annotations = map[string]string{agentsv1alpha1.AnnotationTemplateName: "other"}
 		}},
 		{name: "invalid delivery label", wantReason: "InvalidClaimSpec", mutate: func(claim *agentsv1alpha1.SandboxClaim, _ *agentsv1alpha1.Checkpoint) { claim.Name = "invalid/name" }},
 		{name: "zero replicas", wantReason: "InvalidClaimSpec", mutate: func(claim *agentsv1alpha1.SandboxClaim, _ *agentsv1alpha1.Checkpoint) {
@@ -2842,6 +2859,107 @@ func TestCommonControl_EnsureClaimCompleted(t *testing.T) {
 	}
 }
 
+func TestCommonControl_EnsureClaimCompleted_TTLDeletesOnlyTheExpiredClaim(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = agentsv1alpha1.AddToScheme(scheme)
+
+	pastTime := metav1.NewTime(time.Now().Add(-10 * time.Second))
+
+	tests := []struct {
+		name string
+		// storedUID is the UID of the claim the API server holds under the
+		// expired claim's name.
+		storedUID     types.UID
+		expectDeleted bool
+		expectedCount float64
+	}{
+		{
+			name:          "expired claim is still stored",
+			storedUID:     "expired-uid",
+			expectDeleted: true,
+			expectedCount: 1,
+		},
+		{
+			name:          "expired claim was replaced by a new claim with the same name",
+			storedUID:     "new-uid",
+			expectDeleted: false,
+			expectedCount: 0,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sandboxClaimExpiredTotal.Reset()
+
+			// The cached claim, as the reconciler sees it when the TTL fires.
+			cached := &agentsv1alpha1.SandboxClaim{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:       "test-claim",
+					Namespace:  "default",
+					UID:        "expired-uid",
+					Generation: 2,
+				},
+				Spec: agentsv1alpha1.SandboxClaimSpec{
+					TemplateName:      "test-template",
+					TTLAfterCompleted: &metav1.Duration{Duration: 5 * time.Second},
+				},
+				Status: agentsv1alpha1.SandboxClaimStatus{
+					ObservedGeneration: 1,
+					Phase:              agentsv1alpha1.SandboxClaimPhaseCompleted,
+					CompletionTime:     &pastTime,
+				},
+			}
+			// The spec was edited after the last status write, so the reconciler has a
+			// changed status to write.
+			newStatus := cached.Status.DeepCopy()
+			newStatus.ObservedGeneration = cached.Generation
+			stored := cached.DeepCopy()
+			stored.UID = tt.storedUID
+
+			// Delete like the API server: by name, unless a UID precondition
+			// names a different object.
+			fakeClient := fake.NewClientBuilder().
+				WithScheme(scheme).
+				WithObjects(stored).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+						options := &client.DeleteOptions{}
+						options.ApplyOptions(opts)
+						current := &agentsv1alpha1.SandboxClaim{}
+						if err := c.Get(ctx, client.ObjectKeyFromObject(obj), current); err != nil {
+							return err
+						}
+						if options.Preconditions != nil && options.Preconditions.UID != nil && *options.Preconditions.UID != current.UID {
+							return apierrors.NewConflict(agentsv1alpha1.Resource("sandboxclaims"), obj.GetName(), errors.New("UID precondition failed"))
+						}
+						return c.Delete(ctx, obj, opts...)
+					},
+				}).
+				Build()
+
+			control := NewCommonControl(fakeClient, record.NewFakeRecorder(10), nil, nil)
+			strategy, err := control.EnsureClaimCompleted(context.Background(), ClaimArgs{
+				Claim:     cached,
+				NewStatus: newStatus,
+			})
+
+			require.NoError(t, err)
+			assert.Equal(t, NoRequeue(), strategy)
+
+			got := &agentsv1alpha1.SandboxClaim{}
+			err = fakeClient.Get(context.Background(), client.ObjectKeyFromObject(stored), got)
+			if tt.expectDeleted {
+				assert.True(t, apierrors.IsNotFound(err), "expected the expired claim to be deleted, got %v", err)
+			} else {
+				require.NoError(t, err, "the new claim with the same name must not be deleted")
+				assert.Equal(t, tt.storedUID, got.UID)
+				assert.Equal(t, cached.Status, *newStatus, "the controller must have no status change to write to the new claim")
+			}
+			assert.Equal(t, tt.expectedCount, testutil.ToFloat64(sandboxClaimExpiredTotal.WithLabelValues("default")))
+		})
+	}
+}
+
 func TestCommonControl_buildClaimOptions(t *testing.T) {
 	scheme := runtime.NewScheme()
 	_ = agentsv1alpha1.AddToScheme(scheme)
@@ -3463,7 +3581,7 @@ func TestCommonControl_buildClaimOptions(t *testing.T) {
 			expectError: false,
 			validate: func(t *testing.T, opts claimengine.Options) {
 				require.NotNil(t, opts.ReserveFailedSandboxFor)
-				assert.Equal(t, claimengine.ReserveFailedSandboxNever, *opts.ReserveFailedSandboxFor)
+				assert.Equal(t, lifecycle.ReserveFailedSandboxNever, *opts.ReserveFailedSandboxFor)
 			},
 		},
 		{
@@ -5121,6 +5239,7 @@ func TestBuildClaimOptions_CSIMount_Test(t *testing.T) {
 				},
 				Spec: agentsv1alpha1.SandboxClaimSpec{
 					TemplateName: "test-template",
+					Annotations:  map[string]string{"security.agents.kruise.io/storage-auth": `[{"credentialProviderName":"custom"}]`},
 					DynamicVolumesMount: []agentsv1alpha1.CSIMountConfig{
 						{
 							PvName:     "test-pv-nas",
@@ -5132,6 +5251,12 @@ func TestBuildClaimOptions_CSIMount_Test(t *testing.T) {
 				},
 			},
 			setup: func(t *testing.T) {
+				originalMerge := csiutils.MergeStorageAuthAnnotation
+				csiutils.MergeStorageAuthAnnotation = func(explicit, generated string) (string, error) {
+					require.JSONEq(t, `[{"credentialProviderName":"custom"}]`, explicit)
+					return generated[:len(generated)-1] + `,{"credentialProviderName":"custom"}]`, nil
+				}
+				t.Cleanup(func() { csiutils.MergeStorageAuthAnnotation = originalMerge })
 				// Register the BuildStorageAuthAnnotation hook to simulate enterprise deployment
 				csiutils.BuildStorageAuthAnnotation = func(_ context.Context, _ client.Client, mounts []agentsv1alpha1.CSIMountConfig) (string, string, error) {
 					type storageAuthItem struct {
@@ -5192,7 +5317,8 @@ func TestBuildClaimOptions_CSIMount_Test(t *testing.T) {
 				var items []map[string]interface{}
 				err := json.Unmarshal([]byte(storageAuthVal), &items)
 				require.NoError(t, err, "storage-auth should be valid JSON")
-				assert.Len(t, items, 1, "Expected 1 storage auth item")
+				require.Len(t, items, 2)
+				assert.Equal(t, "custom", items[1]["credentialProviderName"])
 				assert.Equal(t, "my-cred-provider", items[0]["credentialProviderName"], "credentialProviderName mismatch")
 				attrs, ok := items[0]["attributes"].(map[string]interface{})
 				require.True(t, ok, "attributes should be a map")

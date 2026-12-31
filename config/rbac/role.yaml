@@ -154,7 +154,16 @@ rules:
   - controllerrevisions
   verbs:
   - create
+  - delete
   - get
+  - list
+  - watch
+- apiGroups:
+  - apps.kruise.io
+  resources:
+  - imagepulljobs
+  verbs:
+  - create
   - list
   - watch
 - apiGroups:

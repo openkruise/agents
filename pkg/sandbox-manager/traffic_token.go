@@ -68,7 +68,7 @@ func (m *SandboxManager) issueTrafficAccessToken(ctx context.Context, opts Refre
 	if err != nil {
 		return infra.TrafficAccessToken{}, err
 	}
-	if err := validateTrafficTokenSandbox(sandbox, opts.User); err != nil {
+	if err := validateTrafficTokenSandbox(sandbox); err != nil {
 		return infra.TrafficAccessToken{}, err
 	}
 	if m.trafficTokenSingleflight == nil {
@@ -115,10 +115,13 @@ func (m *SandboxManager) issueTrafficAccessToken(ctx context.Context, opts Refre
 				}()
 
 				result, issueErr = sandbox.IssueTrafficAccessToken(issueCtx, infra.IssueTrafficAccessTokenOptions{
-					Group:             opts.Namespace,
+					Namespace:         opts.Namespace,
 					RequestedValidity: m.trafficTokenOptions.RequestedValidity,
 					Validate: func(observed infra.Sandbox) error {
-						return validateTrafficTokenSandbox(observed, opts.User)
+						if observed.GetOwner() != opts.User {
+							return managererrors.NewError(managererrors.ErrorNotAllowed, "sandbox %s is not owned", observed.GetSandboxID())
+						}
+						return validateTrafficTokenSandbox(observed)
 					},
 				})
 				if issueErr != nil && managererrors.GetErrCode(issueErr) == managererrors.ErrorUnknown {
@@ -271,10 +274,7 @@ func (l *trafficTokenIssueLifecycle) stop(ctx context.Context) error {
 	}
 }
 
-func validateTrafficTokenSandbox(sandbox infra.Sandbox, user string) error {
-	if sandbox.GetOwner() != user {
-		return managererrors.NewError(managererrors.ErrorNotAllowed, "sandbox %s is not owned", sandbox.GetSandboxID())
-	}
+func validateTrafficTokenSandbox(sandbox infra.Sandbox) error {
 	state, reason := sandbox.GetState()
 	if state != sandboxstate.Running && state != sandboxstate.Paused {
 		return managererrors.NewError(managererrors.ErrorConflict, "sandbox %s cannot refresh traffic access token in state %s (%s)", sandbox.GetSandboxID(), state, reason)

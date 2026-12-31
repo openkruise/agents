@@ -71,6 +71,14 @@ func TestManagedTemplateAdmission(t *testing.T) {
 	}
 	unmanaged := submitted.DeepCopy()
 	unmanaged.Labels = nil
+	reclaim := unmanaged.DeepCopy()
+	reclaim.Spec.PauseStrategy = &api.PauseStrategy{Type: api.PauseStrategyReclaim}
+	withPVC := unmanaged.DeepCopy()
+	withPVC.Spec.Template.Spec.Volumes = []corev1.Volume{{
+		Name: "data", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "data"}},
+	}}
+	reclaimWithPVC := withPVC.DeepCopy()
+	reclaimWithPVC.Spec.PauseStrategy = reclaim.Spec.PauseStrategy
 	snapshot := unmanaged.DeepCopy()
 	snapshot.OwnerReferences = []metav1.OwnerReference{{APIVersion: api.GroupVersion.String(), Kind: "Checkpoint", Name: "capture", UID: "checkpoint-uid", Controller: ptr.To(true)}}
 	deletingDraft := draft.DeepCopy()
@@ -91,6 +99,15 @@ func TestManagedTemplateAdmission(t *testing.T) {
 	}{
 		{name: "reserve Draft with template name label", object: draft, allowed: true},
 		{name: "unmanaged updates retain existing behavior", old: unmanaged, object: unmanaged, allowed: true, mutate: func(v *api.SandboxTemplate) { v.Spec.Template.Spec.Containers[0].Image = "another/image" }},
+		{name: "enable Reclaim on ordinary template", old: unmanaged, object: reclaim, allowed: true},
+		{name: "enable Reclaim on ordinary template with PVC", old: withPVC, object: reclaimWithPVC},
+		{name: "metadata changes skip legacy Reclaim spec validation", old: reclaimWithPVC, object: reclaimWithPVC, allowed: true, mutate: func(v *api.SandboxTemplate) {
+			v.Annotations = map[string]string{"example.com/owner": "team"}
+		}},
+		{name: "status updates skip legacy Reclaim spec validation", old: reclaimWithPVC, object: reclaimWithPVC, status: true, allowed: true},
+		{name: "add memory persistence to ordinary Reclaim template", old: reclaim, object: reclaim, mutate: func(v *api.SandboxTemplate) {
+			v.Spec.PersistentContents = []string{"memory"}
+		}},
 		{name: "ordinary Snapshot template remains unmanaged", object: snapshot, allowed: true},
 		{name: "ordinary Snapshot updates retain existing behavior", old: snapshot, object: snapshot, allowed: true, mutate: func(v *api.SandboxTemplate) { v.Spec.Template.Spec.Containers[0].Image = "another/image" }},
 		{name: "existing templates cannot be adopted", old: unmanaged, object: submitted},
@@ -381,7 +398,10 @@ func TestTemplateNameAdmission(t *testing.T) {
 		{name: "empty name", templateName: ptr.To(""), code: 422},
 		{name: "reserved name", templateName: ptr.To("tags"), code: 422},
 		{name: "invalid name", templateName: ptr.To("INVALID"), code: 422},
-		{name: "DNS name cannot contain dots", templateName: ptr.To("has.dot"), code: 422},
+		{name: "internal underscore", templateName: ptr.To("python_agent"), allowed: true},
+		{name: "leading underscore", templateName: ptr.To("_agent"), code: 422},
+		{name: "trailing underscore", templateName: ptr.To("agent_"), code: 422},
+		{name: "template name cannot contain dots", templateName: ptr.To("has.dot"), code: 422},
 		{name: "maximum name length", templateName: ptr.To(strings.Repeat("a", 63)), allowed: true},
 		{name: "name too long", templateName: ptr.To(strings.Repeat("a", 64)), code: 422},
 		{name: "name lookup unavailable", getError: apierrors.NewServiceUnavailable("cache unavailable"), code: 503},

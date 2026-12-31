@@ -1,12 +1,23 @@
 # Neutral Sandbox contract
 
-## Declarative Claim and Clone
+## Declarative Sandbox creation
 
-For template and checkpoint creation, E2B sends the requested metadata, lifecycle,
-runtime, mounts and network configuration through Manager. OpenKruise
-claim options carry image and resource overrides alongside pool fallback
-and security profiles. Manager supplies quota admission and, when enabled, a
-short ID generator. Neither callback receives a candidate Sandbox.
+E2B removes one trailing `:default` from `templateID` and calls
+`CreateSandbox` with a single `Source`. Manager passes that value and
+the caller's `Namespace` to Infra, together with the requested metadata,
+lifecycle, runtime, mounts and network configuration. Manager supplies
+quota admission, credentials and, when enabled, a short ID generator.
+Neither callback receives a candidate Sandbox.
+
+`Namespace` names the resource scope within the selected backend. E2B
+derives it from the caller's Team. OpenKruise uses the Kubernetes namespace.
+
+Each backend resolves the source and chooses how to deliver the instance.
+OpenKruise checks [Builds](20260916-sandbox-template-build-and-e2b-compatibility.md#instance-creation)
+first. Only a miss allows the parallel SandboxSet and snapshot lookups.
+The first match wins. Claim handles pool delivery and static Builds.
+Clone handles captured Builds and user snapshots. The backend checks
+naming and in-place overrides before attempting delivery.
 
 The OpenKruise adapter resolves CSI requests and storage authorization
 metadata once before entering the retry loop. It translates the request into native
@@ -26,15 +37,29 @@ existing retry rules for exact names and ambiguous creates still apply.
 
 ## Sandbox views and operations
 
+E2B authenticates the API key without looking up a Sandbox or volume.
+Manager supplies the authenticated user and namespace scope. Infra applies
+both filters to single and list queries. A single lookup checks the final
+owner after any refresh and returns `ErrSandboxNotFound` for a mismatch.
+On an informer miss, OpenKruise waits for propagation only when a regular
+delivery route matches the caller's scope and owner. A cached Sandbox needs
+no local route. Missing and foreign Sandboxes have identical 404 responses. Deleting either
+returns 204 without deleting a resource, withdrawing a route or releasing quota.
+
 Manager returns a `SandboxView` for each authorized Sandbox. Its `Info()`
 method returns a copy of one observation. `Credentials()` reads the runtime
 and traffic credentials from that observation without issuing tokens.
 The API passes the view back to the same Manager for lifecycle operations.
-Resume and timeout updates return a new view. If network policy installation
-fails after Claim or Clone, Manager attempts to delete the bound instance and
-returns its resource location with the error, not a view. Cleanup shares the
-normal deletion path. After an accepted deletion, the backend may return a
-versioned route withdrawal. Missing route data does not prevent quota release.
+Resume and timeout updates return a new view.
+
+Creation succeeds only after the backend has installed the network policy.
+OpenKruise records Claim and Clone metrics and annotates the Manager span.
+If legacy policy installation fails, it deletes the bound instance outside
+the retry loop and returns the resource location and cleanup outcome with
+the error. Only an accepted deletion permits release of the original
+reservation. Existing route events withdraw the route. This internal cleanup
+does not count as a Manager delete request or start a Manager delete span.
+Explicit deletion retains proactive route withdrawal and peer sync.
 
 For E2B List, the API maps protocol states to internal states and passes the
 query criteria to Manager. The backend checks for conflicting public IDs in
@@ -102,6 +127,12 @@ source validation, ordering, delete fences and general duplicate-ID protection.
 
 ## Traffic token refresh
 
+The initial Sandbox lookup for a token refresh now has the same two-second
+limit as an ordinary lookup. Previously it could wait for the caller's full
+deadline. This bounds the wait when a route is present but the informer
+never observes the Sandbox. An earlier caller deadline still applies.
+If the lookup times out, the API returns 500 and issuance never starts.
+
 The Manager authorizes each refresh and calls the bound Sandbox handle.
 OpenKruise repeats the scoped public ID lookup before and after calling
 the issuer. Each observation must match the authorized instance's namespace,
@@ -125,10 +156,52 @@ It verifies ownership and uses UID and resource version preconditions when
 updating or deleting policies. Manager captures the view after installation
 so the response and route reflect the same observation.
 
+## Storage
+
+The volume API remains opt-in. With either setting the API resolves mount
+names in the caller's scope for both create and clone. Explicit CSI settings
+win on a shared path and can use the resolved ID when the PV name is absent.
+Volume creation takes `ByteSize` in whole bytes. Zero requests the backend
+default. OpenKruise resolves the storage class and validates the effective
+settings inside `CreateVolume`. It owns storage authorization, binding and
+CSI requests. Deletion requires an explicit owner match and uses the observed
+claim UID and version. Volume reads and deletes return 404 for a missing
+volume or a different owner. Unowned volumes remain readable.
+
+## Backend access
+
+Manager keeps its Infra instance private. Neither the service API nor the
+neutral Infra contract exposes a backend cache. Code review checks that
+`GetInfra` and `GetCache` stay out of those interfaces. Only the OpenKruise
+backend, the independent controller and `pkg/sandbox-gateway/wake` may import
+`pkg/lifecycle/claim`, including in tests. Gateway wake reuses
+`claim.RefreshFromInformer` to reject replacements and retain a newer
+observation.
+
+OpenKruise records the control plane at the creation entry point. Manager
+claims and clones use the `e2b` label. Independent SandboxClaim operations
+keep the `k8s` label. The neutral creation request carries no such label.
+
+Templates, instance views, admission and quota observations share the
+resource units defined in `pkg/sandboxresource`. Depguard keeps Kubernetes
+imports out of that root package. OpenKruise uses
+`ResourceUnits` from `pkg/sandboxresource/podresource` to read each regular
+container's requests and limits in millicores and bytes. Claim and clone pass the final units
+to the same admission callback after resource overrides and before persistence.
+E2B keeps separate template and instance display rules. Quota admission and
+reconciliation both sum CPU limits and round each memory limit up to MiB
+before summing.
+
+Public Sandbox IDs must be globally unique, immutable and never reused.
+The standard short ID generator assigns a fresh ID at each delivery.
+The legacy OpenKruise `namespace--name` format repeats an ID when a name
+is reused in the same namespace. Operators retaining that format for
+compatibility accept the risk that an old ID can address a new instance.
+
 ## System Kubernetes dependencies
 
-Sandbox-manager assembles API-key storage, team namespace validation and short
-ID Lease allocation in `SystemKubernetes`. The Sandbox backend owns access to
+Sandbox-manager assembles API-key storage and short ID Lease allocation in
+`SystemKubernetes`. The Sandbox backend owns access to
 its resources, such as Sandbox CRs and Pods for sandboxcr. With sandboxcr, the
 system dependencies and the backend share one controller-runtime manager,
 whose lifecycle is owned by the Sandbox cache. A custom backend can own its
@@ -138,14 +211,15 @@ resources. This cache can start without the Sandbox CRDs.
 
 API-key Secret bootstrap uses the system API reader before the cache starts.
 Once the key storage starts, reload confirmation uses the system cache.
-Team validation uses a cached Namespace read for either authentication
-storage mode. The Manager's primary election keeps its own Kubernetes client.
+Before issuing a key for a non-admin team, Manager checks that the team's
+namespace exists through the OpenKruise backend cache. A missing namespace
+or a failed lookup prevents issuance in both key storage modes.
+The Manager's primary election keeps its own Kubernetes client.
 Worker ID allocation retains its live Lease reads and writes.
 
 The separate cache has 30 seconds to register and initially sync the required
-informers before startup continues. With authentication enabled, it syncs
-Namespaces and, in Secret storage mode, Secrets in the system
-namespace. A startup failure is returned to the caller. An unexpected cache
+informers before startup continues. In Secret storage mode, it syncs Secrets
+in the system namespace. A startup failure is returned to the caller. An unexpected cache
 exit after the startup check terminates the process, as for the shared
 controller manager.
 
@@ -162,9 +236,10 @@ member is gone or no longer eligible, Gateway returns
 `502 BoundSandboxUnavailable` and preserves the session binding. Service
 unavailability or a failed backend read returns `503 SessionManagerUnavailable`.
 
-Sandboxes controlled by a SandboxTemplate Version still publish the template
-build route for authenticated context uploads. They stay outside service lists
-and quota accounting.
+Sandboxes controlled by a SandboxTemplate Version use ordinary routes and
+stay outside service lists and quota accounting. Gateway identifies context
+uploads on the runtime port and applies the template upload token check and
+multipart conversion.
 
 The OpenKruise adapter projects delivered observations into the existing
 `sandboxroute.Route` model before publishing them to Manager. Manager wires the

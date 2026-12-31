@@ -25,23 +25,25 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/utils/ptr"
 
+	"github.com/openkruise/agents/api/v1alpha1"
 	infracache "github.com/openkruise/agents/pkg/cache"
 	"github.com/openkruise/agents/pkg/lifecycle/claim"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
+	"github.com/openkruise/agents/pkg/sandboxresource"
 	"github.com/openkruise/agents/pkg/utils/runtime/config"
 )
 
 // claimOptions resolves request-scoped inputs once. Only the native engine
 // sees the modifier, which runs on each hot or cold candidate before binding.
-func (i *Infra) claimOptions(ctx context.Context, opts infra.ClaimSandboxOptions) (claim.Options, error) {
+func (i *Infra) claimOptions(ctx context.Context, opts infra.CreateSandboxOptions) (claim.Options, error) {
 	if err := validateLifecycleTimeout(opts.Lifecycle.RelativeTimeout); err != nil {
 		return claim.Options{}, err
 	}
 	if err := validateUserMetadata(opts.Metadata, opts.OpenKruise.Labels); err != nil {
 		return claim.Options{}, err
 	}
-	mounts, err := i.resolveRequestMounts(ctx, opts.Mounts)
+	mounts, err := i.resolveRequestMounts(ctx, opts.Mounts, opts.Metadata)
 	if err != nil {
 		return claim.Options{}, err
 	}
@@ -56,20 +58,22 @@ func (i *Infra) claimOptions(ctx context.Context, opts infra.ClaimSandboxOptions
 			AccessToken: opts.AccessToken,
 		}
 	}
+	// Only extension labels propagate to Pods. E2B metadata stays on the Sandbox.
 	native, err := claim.ValidateAndInitClaimOptions(claim.Options{
 		RuntimeTLSBundle:           i.RuntimeTLSBundle,
 		CSIMount:                   mounts.options,
 		Namespace:                  opts.Namespace,
 		User:                       opts.User,
-		Template:                   opts.Template,
-		ControlPlaneSource:         opts.ControlPlaneSource,
+		Template:                   opts.Source,
+		ControlPlaneSource:         v1alpha1.SandboxSourceE2B,
+		UserMetadataKeys:           claim.BuildUserMetadataKeys(opts.OpenKruise.Labels, nil),
 		Admission:                  opts.Admission,
 		ReserveFailedSandboxFor:    opts.OpenKruise.ReserveFailedSandboxFor,
 		InplaceUpdate:              inplace,
 		InitRuntime:                initRuntime,
 		AccessToken:                opts.AccessToken,
 		MemoryPersistence:          opts.MemoryPersistence,
-		ClaimTimeout:               opts.ClaimTimeout,
+		ClaimTimeout:               opts.CreateTimeout,
 		WaitReadyTimeout:           opts.WaitReadyTimeout,
 		CreateOnNoStock:            ptr.Deref(opts.OpenKruise.CreateOnNoStock, true),
 		TrafficAccessTokenValidity: opts.TrafficAccessTokenValidity,
@@ -84,7 +88,7 @@ func (i *Infra) claimOptions(ctx context.Context, opts infra.ClaimSandboxOptions
 	inputs := createInputs{
 		metadata:        opts.Metadata,
 		labels:          opts.OpenKruise.Labels,
-		returnSandboxIP: opts.ReturnSandboxIP,
+		returnSandboxIP: opts.OpenKruise.ReturnSandboxIP,
 		lifecycle:       opts.Lifecycle,
 		generateID:      opts.GenerateID,
 	}
@@ -137,19 +141,19 @@ func parseQuantityMap(values map[string]string) (corev1.ResourceList, error) {
 // intercept creation.
 var DefaultCreateSandbox = claim.CreateSandbox
 
-// waitForSandboxReady delegates to the neutral engine and copies the refreshed
+// waitForSandboxReady delegates to the native engine and copies the refreshed
 // CR back onto the sandboxcr wrapper so subsequent clone steps observe the
-// ready pod's capabilities (see the transport-resolution ordering in CloneSandbox).
-func waitForSandboxReady(ctx context.Context, sbx *Sandbox, waitReadyTimeout time.Duration, cache infracache.Provider, observeCreation bool) (time.Duration, *infra.SandboxCreationResult, error) {
+// ready pod's capabilities (see the transport-resolution ordering in tryCloneSandbox).
+func waitForSandboxReady(ctx context.Context, sbx *Sandbox, waitReadyTimeout time.Duration, cache infracache.Provider, observeCreation bool) (time.Duration, *claim.SandboxCreationResult, error) {
 	view := claim.NewSandbox(sbx.Sandbox, sbx.Cache)
 	cost, creation, err := claim.WaitForSandboxReady(ctx, view, waitReadyTimeout, cache, observeCreation)
 	sbx.Sandbox = view.Sandbox
 	return cost, creation, err
 }
 
-// clearFailedSandbox delegates cleanup/reserve of a failed clone to the neutral
+// clearFailedSandbox delegates cleanup/reserve of a failed clone to the native
 // engine so both paths share one admission-release and retention policy.
-func clearFailedSandbox(ctx context.Context, sbx *Sandbox, err error, reserveFor *time.Duration, admission *infra.SandboxAdmission, lockString string) error {
+func clearFailedSandbox(ctx context.Context, sbx *Sandbox, err error, reserveFor *time.Duration, admission *sandboxresource.SandboxAdmission, lockString string) error {
 	if sbx == nil {
 		return err
 	}

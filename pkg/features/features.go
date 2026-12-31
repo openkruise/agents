@@ -39,9 +39,6 @@ const (
 	// SandboxCreatePodRateLimitGate enables rate limiting for sandbox controller creating pod.
 	SandboxCreatePodRateLimitGate featuregate.Feature = "SandboxCreatePodRateLimitGate"
 
-	// SandboxCreatePodInjectConfigGate enables injecting sidecar config for sandbox pod
-	SandboxCreatePodInjectConfigGate featuregate.Feature = "SandboxCreatePodInjectConfigGate"
-
 	// CachePodLabelSelectorGate enables label selector filtering on the Pod informer cache
 	// to reduce memory consumption.
 	CachePodLabelSelectorGate featuregate.Feature = "CachePodLabelSelector"
@@ -62,12 +59,6 @@ const (
 	// identity provider service instead of random UUID generation.
 	SecurityIdentityProviderGate featuregate.Feature = "SecurityIdentityProvider"
 
-	// SandboxPauseCheckpointGate historically enabled creating Checkpoint CRs
-	// during sandbox pause to capture pod state for resume. It is now always
-	// on and no longer consumed anywhere; the definition is kept so existing
-	// --feature-gates configurations referencing it do not fail validation.
-	SandboxPauseCheckpointGate featuregate.Feature = "SandboxPauseCheckpoint"
-
 	// CommitGate enables the Commit controller to commit container images from Sandbox pods.
 	CommitGate featuregate.Feature = "Commit"
 
@@ -86,9 +77,9 @@ const (
 	AutoPauseControllerGate featuregate.Feature = "AutoPauseController"
 
 	// KruiseIntegrationGate enables the controller's access to OpenKruise
-	// cluster resources — today the PodProbeMarker CRD that delivers Spec.Probes
-	// to pods on real (non virtual-kubelet) nodes, where kruise-daemon executes
-	// them. It only matters while AutoPauseControllerGate is enabled.
+	// resources. PodProbeMarker delivers Spec.Probes to real nodes when
+	// AutoPauseControllerGate is enabled. ImagePullJob pre-pulls static
+	// template images when a Build requests acceleration.
 	//
 	// Enabled, it declares that the cluster runs OpenKruise: a missing
 	// PodProbeMarker CRD is logged and reported with a Warning event and keeps
@@ -115,13 +106,11 @@ var defaultFeatureGates = map[featuregate.Feature]featuregate.FeatureSpec{
 	SandboxClaimGate:                       {Default: true, PreRelease: featuregate.Alpha},
 	SandboxRouteSyncGate:                   {Default: false, PreRelease: featuregate.Alpha},
 	SandboxCreatePodRateLimitGate:          {Default: false, PreRelease: featuregate.Alpha},
-	SandboxCreatePodInjectConfigGate:       {Default: false, PreRelease: featuregate.Alpha},
 	CachePodLabelSelectorGate:              {Default: true, PreRelease: featuregate.Alpha},
 	SandboxInPlaceResourceResizeGate:       {Default: true, PreRelease: featuregate.Alpha},
 	SandboxMultiClusterNaming:              {Default: false, PreRelease: featuregate.Alpha},
 	SandboxUpgradeResumeFromFailedStepGate: {Default: true, PreRelease: featuregate.Alpha},
 	SecurityIdentityProviderGate:           {Default: false, PreRelease: featuregate.Alpha},
-	SandboxPauseCheckpointGate:             {Default: false, PreRelease: featuregate.Alpha},
 	CommitGate:                             {Default: false, PreRelease: featuregate.Alpha},
 	PoolAutoscalerGate:                     {Default: true, PreRelease: featuregate.Alpha},
 	AutoPauseControllerGate:                {Default: true, PreRelease: featuregate.Alpha},

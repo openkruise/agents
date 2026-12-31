@@ -29,6 +29,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -46,7 +47,6 @@ import (
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/util/retry"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
@@ -194,28 +194,22 @@ func TestInitKeyStorageValidatesSystemDependencies(t *testing.T) {
 	for _, tt := range []struct {
 		name        string
 		cfg         *keys.Config
-		kube        sandboxmanager.SystemKubernetes
 		want        string
 		wantObjects []ctrlclient.Object
 	}{
 		{name: "authentication disabled"},
 		{
 			name: "Secret storage requires Kubernetes dependencies", cfg: &keys.Config{},
-			want: "secret key storage requires", wantObjects: []ctrlclient.Object{&corev1.Namespace{}, &corev1.Secret{}},
+			want: "secret key storage requires", wantObjects: []ctrlclient.Object{&corev1.Secret{}},
 		},
 		{
-			name: "MySQL requires team namespace reader", cfg: &keys.Config{Mode: keys.StorageModeMySQL},
-			want: "team namespace validation requires", wantObjects: []ctrlclient.Object{&corev1.Namespace{}},
-		},
-		{
-			name: "MySQL accepts cached team reads without Secret dependencies", cfg: &keys.Config{Mode: keys.StorageModeMySQL},
-			kube: sandboxmanager.SystemKubernetes{Client: fake.NewClientBuilder().Build()}, wantObjects: []ctrlclient.Object{&corev1.Namespace{}},
+			name: "MySQL requires no Kubernetes dependencies", cfg: &keys.Config{Mode: keys.StorageModeMySQL},
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			sc := &Controller{keyCfg: tt.cfg}
 			assert.Equal(t, tt.wantObjects, sc.systemCacheObjects())
-			err := sc.initKeyStorage(tt.kube)
+			err := sc.initKeyStorage(sandboxmanager.SystemKubernetes{})
 			if tt.want != "" {
 				require.ErrorContains(t, err, tt.want)
 				require.Nil(t, sc.keys)
@@ -223,7 +217,6 @@ func TestInitKeyStorageValidatesSystemDependencies(t *testing.T) {
 			}
 			require.NoError(t, err)
 			assert.Equal(t, tt.cfg != nil, sc.keys != nil)
-			assert.Equal(t, tt.kube.Client, sc.teamNamespaceReader)
 		})
 	}
 }
@@ -429,18 +422,19 @@ func setupWithInfraCache(t *testing.T, quotaEnforcer sandboxmanager.QuotaEnforce
 	require.NoError(t, fc.Create(t.Context(), secret))
 
 	proxyServer := proxy.NewServer(opts)
+	builder := sandboxcr.NewInfraBuilder(opts).WithCache(infraCache).WithAPIReader(fc).WithRouteReader(proxyServer)
 	sandboxManager, err := sandboxmanager.NewSandboxManagerBuilder(opts).
 		WithRequestAdapter(controller.adapter).
 		WithQuotaEnforcer(quotaEnforcer).
 		WithCustomInfra(func() (infra.Builder, error) {
-			return sandboxcr.NewInfraBuilder(opts).
-				WithCache(infraCache).
-				WithAPIReader(fc).
-				WithRouteReader(proxyServer), nil
+			return builder, nil
 		}).
 		Build()
 	require.NoError(t, err)
-	require.NoError(t, sandboxManager.GetInfra().Run(t.Context()))
+	backend := builder.Build().(*sandboxcr.Infra)
+	require.NoError(t, backend.Run(t.Context()))
+	testBackends.Store(controller, backend)
+	t.Cleanup(func() { testBackends.Delete(controller) })
 
 	controller.manager = sandboxManager
 	controller.registerRoutes()
@@ -963,8 +957,20 @@ func CreateCheckpointAndTemplateInNamespace(t *testing.T, controller *Controller
 	}
 }
 
+// Keep test access to the injected backend outside the production Manager API.
+var testBackends sync.Map
+
+func getTestBackend(controller *Controller) *sandboxcr.Infra {
+	backend, _ := testBackends.Load(controller)
+	return backend.(*sandboxcr.Infra)
+}
+
 func getTestCache(controller *Controller) infracache.Provider {
-	return controller.manager.GetInfra().GetCache()
+	return getTestBackend(controller).Cache
+}
+
+func getTestInfraRoutes(controller *Controller) *proxy.Server {
+	return getTestBackend(controller).Routes.(*proxy.Server)
 }
 
 func getTestCRClient(controller *Controller) ctrlclient.Client {

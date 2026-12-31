@@ -39,6 +39,7 @@ import (
 	"github.com/openkruise/agents/pkg/sandbox-manager/config"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
+	runtimeconfig "github.com/openkruise/agents/pkg/utils/runtime/config"
 )
 
 func withCSIMountCountLimit(t *testing.T, limit int) {
@@ -48,8 +49,8 @@ func withCSIMountCountLimit(t *testing.T, limit int) {
 	t.Cleanup(func() { claim.CSIMountCountLimit = orig })
 }
 
-func csiMountOptionsWithCount(n int) *config.CSIMountOptions {
-	return &config.CSIMountOptions{MountOptionList: make([]config.MountConfig, n)}
+func csiMountOptionsWithCount(n int) *runtimeconfig.CSIMountOptions {
+	return &runtimeconfig.CSIMountOptions{MountOptionList: make([]runtimeconfig.MountConfig, n)}
 }
 
 func csiMountConfigAnnotation(t *testing.T, n int) string {
@@ -70,13 +71,13 @@ func TestValidateAndInitClaimOptions_CSIMountLimit(t *testing.T) {
 	base := claim.Options{
 		User:        "test-user",
 		Template:    "test-template",
-		InitRuntime: &config.InitRuntimeOptions{},
+		InitRuntime: &runtimeconfig.InitRuntimeOptions{},
 	}
 
 	tests := []struct {
 		name      string
 		limit     int
-		mount     *config.CSIMountOptions
+		mount     *runtimeconfig.CSIMountOptions
 		wantError bool
 	}{
 		{name: "max int limit allows 11 mounts", limit: math.MaxInt, mount: csiMountOptionsWithCount(11)},
@@ -175,13 +176,13 @@ func TestCloneSandbox_CSIMountLimit(t *testing.T) {
 			}
 			t.Cleanup(func() { DefaultCreateSandbox = origCreateSandbox })
 
-			sbx, _, err := testInfra.CloneSandbox(t.Context(), infra.CloneSandboxOptions{
+			sbx, _, err := testInfra.cloneSandbox(t.Context(), createOptions{CreateSandboxOptions: infra.CreateSandboxOptions{
 				User:             "test-user",
-				CheckPointID:     checkpointID,
+				Source:           checkpointID,
 				WaitReadyTimeout: 20 * time.Millisecond,
-				CloneTimeout:     time.Second,
+				CreateTimeout:    time.Second,
 				Mounts:           cloneTestMounts(t, testInfra, tt.requestCount),
-			})
+			}})
 			require.Error(t, err)
 			assert.Nil(t, sbx)
 			if tt.wantCreate {

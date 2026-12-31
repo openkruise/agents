@@ -249,6 +249,7 @@ okactl create suo -l <key=value> <container=image> [container=image ...] [flags]
 
 ### Validation
 
+- The selector must not be empty or whitespace only; an empty selector would match every sandbox
 - The selector must match at least one existing sandbox (validated via server-side label filtering)
 - The selector supports full Kubernetes label selector syntax, including `key=value`,
   `key!=value`, `key in (v1,v2)`, and `!key`

@@ -18,6 +18,7 @@ package quota
 
 import (
 	"context"
+	"math"
 	"strconv"
 	"strings"
 	"testing"
@@ -144,6 +145,28 @@ func TestAcquireUpsert(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRedisRejectsUnrepresentableCPUWithoutOpeningBreaker(t *testing.T) {
+	backend, client := newTestRedisBackend(t)
+	manager := NewManager(NewBreakerBackend(backend, 1, time.Minute))
+	req := AcquireRequest{
+		User: "K", LockString: "oversized",
+		Quota: &quotaspec.QuotaSpec{Limits: []quotaspec.QuotaLimit{{
+			Dimension: quotaspec.DimSandboxCount, Scope: quotaspec.ScopeAll, Limit: 1,
+		}}},
+		Footprint: map[quotaspec.QuotaDimension]int64{quotaspec.DimLimitsCPU: math.MaxInt64},
+	}
+	require.ErrorIs(t, manager.Acquire(t.Context(), req), ErrQuotaExceeded)
+	assert.False(t, keyExists(t, client, liveKey(req.User)))
+	assert.Zero(t, readSum(t, client, req.User, quotaspec.DimSandboxCount, quotaspec.ScopeAll))
+
+	req.Footprint[quotaspec.DimLimitsCPU] = 1000
+	req.LockString = "first"
+	require.NoError(t, manager.Acquire(t.Context(), req))
+	assert.Equal(t, int64(1), readSum(t, client, req.User, quotaspec.DimSandboxCount, quotaspec.ScopeAll))
+	req.LockString = "second"
+	require.ErrorIs(t, manager.Acquire(t.Context(), req), ErrQuotaExceeded)
 }
 
 func TestRedisKeysFollowDimensionOrder(t *testing.T) {

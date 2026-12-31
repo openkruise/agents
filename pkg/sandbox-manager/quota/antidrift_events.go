@@ -27,12 +27,12 @@ func (d *AntiDriftDriver) enqueueQuotaEvent(event infra.QuotaSandboxEvent) {
 		return
 	}
 	user := event.Snapshot.Owner
-	lockString := event.Snapshot.LockString
-	if user == "" || lockString == "" {
+	allocationID := event.Snapshot.AllocationID
+	if user == "" || allocationID == "" {
 		return
 	}
 
-	key := eventKey(user, lockString)
+	key := eventKey(user, allocationID)
 	d.mu.Lock()
 	if d.stopped {
 		d.mu.Unlock()

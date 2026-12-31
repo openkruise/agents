@@ -9,6 +9,7 @@ on:
       - 'docs/**'
       - '**/*.md'
       - 'examples/**'
+      - '.agents/**'
   schedule:
     # Nightly at 04:00 UTC, staggered after the E2B-latest suite (02:00).
     - cron: '0 4 * * *'
@@ -18,6 +19,7 @@ on:
       - 'docs/**'
       - '**/*.md'
       - 'examples/**'
+      - '.agents/**'
   workflow_dispatch: { }
 
 # Declare default permissions as read only.
@@ -233,6 +235,7 @@ jobs:
           } >> config/sandbox-manager/configuration_patch.yaml
           echo "deployment patch:"
           cat config/sandbox-manager/configuration_patch.yaml
+          sed -i "s|code-interpreter:latest|${CODE_INTERPRETER_IMG}|" config/default/image_patch.yaml
           make deploy-agent-sandbox-controller
           kubectl rollout status deployment/sandbox-controller-manager -n sandbox-system --timeout=5m
           kubectl apply -f test/e2b/assets/quota-redis.yaml

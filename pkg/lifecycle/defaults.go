@@ -14,17 +14,15 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package sandboxcr
+package lifecycle
 
-import (
-	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
-	"github.com/openkruise/agents/pkg/lifecycle/claim"
-	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
+import "time"
+
+const (
+	DefaultWaitReadyTimeout = 60 * time.Second
+
+	// ReserveFailedSandboxNever requests immediate deletion on failure.
+	ReserveFailedSandboxNever = time.Duration(0)
+	// ReserveFailedSandboxForever adds no new deadline. An existing shutdown time still applies.
+	ReserveFailedSandboxForever = time.Duration(-1)
 )
-
-func templateResourceFromSandboxSet(tmpl *agentsv1alpha1.SandboxSet) infra.ResourceList {
-	if tmpl == nil || tmpl.Spec.Template == nil {
-		return infra.ResourceList{}
-	}
-	return claim.CalculateResourceFromContainers(tmpl.Spec.Template.Spec.Containers).Effective()
-}

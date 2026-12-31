@@ -1,30 +1,10 @@
 name: E2E for E2B SDK - sdk v2.10.0 with e2b v2.51.0
 
 on:
-  push:
-    branches:
-      - master
-      - release-*
-    paths-ignore:
-      - 'docs/**'
-      - '**/*.md'
-      - 'examples/**'
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
-    paths-ignore:
-      - 'docs/**'
-      - '**/*.md'
-      - 'examples/**'
-  workflow_dispatch: { }
+  workflow_call:
 
-# Declare default permissions as read only.
-permissions: read-all
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
-  # Cancel superseded PR runs; push/dispatch runs get a per-commit group so they always run.
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
+permissions:
+  contents: read
 
 env:
   # Common versions
@@ -32,24 +12,18 @@ env:
   KIND_VERSION: 'v0.22.0'
   KIND_IMAGE: 'kindest/node:v1.32.0'
   KIND_CLUSTER_NAME: 'ci-testing'
-  CONTROLLER_IMG: agent-sandbox-controller:latest
-  MANAGER_IMG: sandbox-manager:latest
-  RUNTIME_IMG: agent-runtime:latest
-  GATEWAY_IMG: sandbox-gateway:latest
   CODE_INTERPRETER_IMG: registry-ap-southeast-1.ack.aliyuncs.com/acs/code-interpreter:v1.6
   INPLACE_UPDATE_IMG: registry-ap-southeast-1.ack.aliyuncs.com/acs/code-interpreter:v1.6-new
 
 jobs:
   sandbox:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: with sandbox-gateway
-    name: sandbox (${{ matrix.name }})
+        suite: [sandbox, other]
+    name: E2B 2.51.0 (${{ matrix.suite }})
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -116,60 +90,12 @@ jobs:
             docker save ${INPLACE_UPDATE_IMG} -o /tmp/docker-images/inplace-update.tar
             echo "Cached inplace-update image"
           fi
-      # Retry transient GitHub runner resource failures (OOM / disk pressure) during image builds.
-      - name: Build image
-        uses: nick-fields/retry@ad984534de44a9489a53aefd81eb77f87c70dc60 # v4.0.0
-        with:
-          timeout_minutes: 45
-          max_attempts: 3
-          retry_wait_seconds: 60
-          retry_on: error
-          shell: bash
-          on_retry_command: |
-            echo "Build image failed; pruning Docker state before retry..."
-            docker builder prune -af || true
-            docker system prune -f || true
-            df -h || true
-          command: |
-            make docker-build-manager
-            make docker-build-controller
-            make docker-build-runtime
-            kind load docker-image --name=${KIND_CLUSTER_NAME} ${CONTROLLER_IMG} || { echo >&2 "kind not installed or error loading image: ${CONTROLLER_IMG}"; exit 1; }
-            docker rmi ${CONTROLLER_IMG}
-            kind load docker-image --name=${KIND_CLUSTER_NAME} ${MANAGER_IMG} || { echo >&2 "kind not installed or error loading image: ${MANAGER_IMG}"; exit 1; }
-            docker rmi ${MANAGER_IMG}
-            kind load docker-image --name=${KIND_CLUSTER_NAME} ${RUNTIME_IMG} || { echo >&2 "kind not installed or error loading image: ${RUNTIME_IMG}"; exit 1; }
-            docker rmi ${RUNTIME_IMG}
-            kind load docker-image --name=${KIND_CLUSTER_NAME} ${CODE_INTERPRETER_IMG} || { echo >&2 "kind not installed or error loading image: ${CODE_INTERPRETER_IMG}"; exit 1; }
-            docker rmi ${CODE_INTERPRETER_IMG}
-            kind load docker-image --name=${KIND_CLUSTER_NAME} ${INPLACE_UPDATE_IMG} || { echo >&2 "kind not installed or error loading image: ${INPLACE_UPDATE_IMG}"; exit 1; }
-            docker rmi ${INPLACE_UPDATE_IMG}
 
-      - name: Build sandbox-gateway image
-        uses: nick-fields/retry@ad984534de44a9489a53aefd81eb77f87c70dc60 # v4.0.0
-        with:
-          timeout_minutes: 20
-          max_attempts: 3
-          retry_wait_seconds: 60
-          retry_on: error
-          shell: bash
-          on_retry_command: |
-            echo "Build sandbox-gateway image failed; pruning Docker state before retry..."
-            docker builder prune -af || true
-            docker system prune -f || true
-            df -h || true
-          command: |
-            make docker-build-sandbox-gateway
-            kind load docker-image --name=${KIND_CLUSTER_NAME} ${GATEWAY_IMG} || { echo >&2 "kind not installed or error loading image: ${GATEWAY_IMG}"; exit 1; }
-            docker rmi ${GATEWAY_IMG}
+      - name: Load shared images
+        uses: $/.github/actions/load-e2e-images
 
       - name: Install Kruise Agents
         run: |
-          cat >> config/default/image_patch.yaml <<EOF
-          - op: add
-            path: /spec/template/spec/containers/0/args/-
-            value: --sandboxtemplate-placeholder-image=${CODE_INTERPRETER_IMG}
-          EOF
           # Leave room for two 1-CPU Draft workers on the single kind node.
           # This workflow routes traffic through the standalone gateway.
           cat >> config/sandbox-manager/configuration_patch.yaml <<EOF
@@ -177,6 +103,7 @@ jobs:
             path: /spec/template/spec/containers/1/resources/requests/cpu
             value: 100m
           EOF
+          sed -i "s|code-interpreter:latest|${CODE_INTERPRETER_IMG}|" config/default/image_patch.yaml
           make deploy-agent-sandbox-controller
           make deploy-sandbox-manager
           bash hack/wait-agent-sandbox-controller.sh
@@ -186,13 +113,25 @@ jobs:
 
       - name: Run E2E Tests
         id: e2b-tests
+        env:
+          SUITE: ${{ matrix.suite }}
         run: |
           export KUBECONFIG=/home/runner/.kube/config
           export E2B_DOMAIN=localhost
           export E2B_API_KEY=some-api-key
           export TEMPLATE_BUILD_PLACEHOLDER_IMAGE="${CODE_INTERPRETER_IMG}"
           export INPLACE_UPDATE_IMAGE="${INPLACE_UPDATE_IMG}"
-          bash hack/run-e2b-e2e-test.sh --e2b-version 2.51.0 --sdk-version 2.10.0 --with-gateway --pytest-extra-args "-s -x"
+          # Keep default collection for the second shard so new files run automatically.
+          sandbox_file=test/e2b/test_sandbox.py
+          args=()
+          pytest_args="-s -x --durations=20"
+          if [[ "$SUITE" == sandbox ]]; then
+            args+=(--test-file "$sandbox_file")
+          else
+            pytest_args+=" --ignore=$sandbox_file"
+          fi
+          bash hack/run-e2b-e2e-test.sh --e2b-version 2.51.0 --sdk-version 2.10.0 \
+            --with-gateway "${args[@]}" --pytest-extra-args "$pytest_args"
 
       - name: Show Pod events on E2E failure
         if: failure() && steps.e2b-tests.outcome == 'failure'

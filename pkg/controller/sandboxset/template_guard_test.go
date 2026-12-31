@@ -28,6 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -69,10 +70,32 @@ func TestTemplateGuardBeforeMaterialization(t *testing.T) {
 	require.NoError(t, c.List(context.Background(), boxes))
 	require.Empty(t, boxes.Items)
 
-	legacy := template.DeepCopy()
-	legacy.Labels = nil
-	legacy.Status = api.SandboxTemplateStatus{}
-	require.NoError(t, r.validateTemplateRef(context.Background(), legacy))
+	t.Run("regular template gains a PVC after the pool is admitted", func(t *testing.T) {
+		ctx := t.Context()
+		legacy := template.DeepCopy()
+		legacy.Labels = nil
+		legacy.Status = api.SandboxTemplateStatus{}
+		sbs := pool.DeepCopy()
+		sbs.Spec.PauseStrategy = &api.PauseStrategy{Type: api.PauseStrategyReclaim}
+		r := newRevisionTestReconciler(legacy, sbs)
+		rec := record.NewFakeRecorder(2)
+		r.Recorder = rec
+		_, err := r.buildSandboxTemplateSpec(ctx, sbs)
+		require.NoError(t, err)
+		legacy.Spec.Template.Spec.Volumes = []corev1.Volume{{
+			Name: "data", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "data"}},
+		}}
+		require.NoError(t, r.Update(ctx, legacy))
+		_, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sbs)})
+		require.ErrorContains(t, err, "PVC")
+		CheckEvent(t, rec, corev1.EventTypeWarning, EventCreateSandboxFailed)
+		_, err = r.createSandbox(ctx, sbs, "revision")
+		require.ErrorContains(t, err, "PVC")
+		CheckEvent(t, rec, corev1.EventTypeWarning, EventCreateSandboxFailed)
+		sbs.Spec.PauseStrategy = nil
+		_, err = r.buildSandboxTemplateSpec(ctx, sbs)
+		require.NoError(t, err)
+	})
 
 	current.Status.Phase = api.SandboxTemplatePhaseReady
 	require.NoError(t, c.Status().Update(t.Context(), current))

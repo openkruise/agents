@@ -24,6 +24,7 @@ import (
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/sandboxstate"
+	"github.com/openkruise/agents/pkg/utils/timeout"
 )
 
 // AnnotationEnableJWTAuth is the annotation that opts a Sandbox into JWT traffic authentication.
@@ -147,4 +148,16 @@ func WakeOnIngressTrafficEnabled(sbx *agentsv1alpha1.Sandbox) bool {
 	return sbx != nil && sbx.Spec.AutoPausePolicy != nil &&
 		sbx.Spec.AutoPausePolicy.Resume != nil &&
 		sbx.Spec.AutoPausePolicy.Resume.OnIngressTraffic != nil
+}
+
+// Timeout reads the lifecycle deadlines at the precision persisted by Kubernetes.
+func Timeout(sbx *agentsv1alpha1.Sandbox) timeout.Options {
+	opts := timeout.Options{}
+	if sbx.Spec.ShutdownTime != nil {
+		opts.ShutdownTime = timeout.NormalizeTime(sbx.Spec.ShutdownTime.Time)
+	}
+	if sbx.Spec.PauseTime != nil {
+		opts.PauseTime = timeout.NormalizeTime(sbx.Spec.PauseTime.Time)
+	}
+	return opts
 }

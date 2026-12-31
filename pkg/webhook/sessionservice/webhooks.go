@@ -128,6 +128,8 @@ func (h *ValidatingHandler) Handle(_ context.Context, req admission.Request) adm
 	}
 	if validatePolicy {
 		errs = append(errs, validateSessionPolicy(&obj.Spec.SessionPolicy)...)
+		errs = append(errs, webhookutils.ValidateReclaimPauseStrategy(obj.Spec.PauseStrategy,
+			len(obj.Spec.VolumeClaimTemplates), obj.Spec.Template, obj.Spec.PersistentContents, field.NewPath("spec"))...)
 	}
 	if obj.Spec.Template != nil {
 		template := obj.Spec.Template.DeepCopy()

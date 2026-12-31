@@ -36,10 +36,11 @@ import (
 	"github.com/openkruise/agents/pkg/sandboxobservation"
 )
 
-// detectCheckpointGateEnabled probes the cluster to determine whether the
-// SandboxPauseCheckpoint feature gate is enabled on the controller. It creates
-// a temporary sandbox, pauses it, and observes whether a Checkpoint CR appears.
-func detectCheckpointGateEnabled(ctx context.Context) bool {
+// detectCheckpointPauseEnabled probes the cluster to determine whether the
+// controller creates a Checkpoint CR on pause. It creates a temporary sandbox,
+// pauses it, and observes whether a Checkpoint CR appears before the sandbox
+// reaches the Paused phase.
+func detectCheckpointPauseEnabled(ctx context.Context) bool {
 	ns := createNamespace(ctx)
 	sandbox := newCheckpointSandbox(ns)
 	nn := types.NamespacedName{Name: sandbox.Name, Namespace: ns}
@@ -52,23 +53,23 @@ func detectCheckpointGateEnabled(ctx context.Context) bool {
 	sandbox = getSandbox(ctx, nn)
 	pauseSandbox(ctx, sandbox)
 
-	var gateEnabled bool
+	var checkpointPause bool
 	Eventually(func() bool {
 		cpList := listCheckpoints(ctx, ns, string(sandbox.UID))
 		if len(cpList) > 0 {
-			gateEnabled = true
+			checkpointPause = true
 			return true
 		}
 		s := &agentsv1alpha1.Sandbox{}
 		_ = k8sClient.Get(ctx, nn, s)
 		if s.Status.Phase == agentsv1alpha1.SandboxPaused {
-			gateEnabled = false
+			checkpointPause = false
 			return true
 		}
 		return false
-	}, 60*time.Second, 500*time.Millisecond).Should(BeTrue(), "timed out detecting checkpoint gate state")
+	}, 60*time.Second, 500*time.Millisecond).Should(BeTrue(), "timed out detecting checkpoint pause behavior")
 
-	return gateEnabled
+	return checkpointPause
 }
 
 func newCheckpointSandbox(namespace string) *agentsv1alpha1.Sandbox {
@@ -162,15 +163,15 @@ func getSandbox(ctx context.Context, nn types.NamespacedName) *agentsv1alpha1.Sa
 
 var _ = Describe("Sandbox Checkpoint", Ordered, func() {
 	var (
-		ctx         = context.Background()
-		namespace   string
-		sandbox     *agentsv1alpha1.Sandbox
-		nn          types.NamespacedName
-		gateEnabled bool
+		ctx             = context.Background()
+		namespace       string
+		sandbox         *agentsv1alpha1.Sandbox
+		nn              types.NamespacedName
+		checkpointPause bool
 	)
 
 	BeforeAll(func() {
-		gateEnabled = detectCheckpointGateEnabled(ctx)
+		checkpointPause = detectCheckpointPauseEnabled(ctx)
 	})
 
 	BeforeEach(func() {
@@ -184,10 +185,10 @@ var _ = Describe("Sandbox Checkpoint", Ordered, func() {
 		}
 	})
 
-	Context("without SandboxPauseCheckpoint gate", func() {
+	Context("without checkpoint pause", func() {
 		BeforeEach(func() {
-			if gateEnabled {
-				Skip("SandboxPauseCheckpoint gate is enabled on the cluster")
+			if checkpointPause {
+				Skip("the controller creates Checkpoint CRs on pause")
 			}
 		})
 
@@ -231,10 +232,10 @@ var _ = Describe("Sandbox Checkpoint", Ordered, func() {
 		})
 	})
 
-	Context("with SandboxPauseCheckpoint gate", func() {
+	Context("with checkpoint pause", func() {
 		BeforeEach(func() {
-			if !gateEnabled {
-				Skip("SandboxPauseCheckpoint gate is not enabled on the cluster")
+			if !checkpointPause {
+				Skip("the controller does not create Checkpoint CRs on pause")
 			}
 		})
 

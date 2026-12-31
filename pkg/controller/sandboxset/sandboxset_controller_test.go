@@ -40,6 +40,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	"github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/lifecycle/pool"
 	"github.com/openkruise/agents/pkg/sandboxstate"
 	"github.com/openkruise/agents/pkg/utils"
 	"github.com/openkruise/agents/pkg/utils/expectations"
@@ -1126,7 +1127,7 @@ func TestReconcile_ScaleDown_RecycledFirst(t *testing.T) {
 	// Compute the real template hash to match what the reconciler will produce.
 	spec, err := reconciler.buildSandboxTemplateSpec(ctx, sbs)
 	require.NoError(t, err)
-	hash, err := computeRevisionHash(spec)
+	hash, err := pool.RevisionHash(spec)
 	require.NoError(t, err)
 
 	ownerRef := []metav1.OwnerReference{*metav1.NewControllerRef(sbs, v1alpha1.SandboxSetControllerKind)}
@@ -1175,7 +1176,7 @@ func testReconcileScaleDownPriorityHelper(t *testing.T, useUpdatedHash bool) {
 
 	spec, err := reconciler.buildSandboxTemplateSpec(ctx, sbs)
 	require.NoError(t, err)
-	updatedHash, err := computeRevisionHash(spec)
+	updatedHash, err := pool.RevisionHash(spec)
 	require.NoError(t, err)
 
 	var hash string

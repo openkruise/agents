@@ -27,6 +27,7 @@ import (
 
 // Span name constants for sandbox-manager.
 const (
+	SpanManagerCreateSandbox     = "manager.CreateSandbox"
 	SpanManagerClaimSandbox      = "manager.ClaimSandbox"
 	SpanManagerCloneSandbox      = "manager.CloneSandbox"
 	SpanManagerDeleteSandbox     = "manager.DeleteSandbox"

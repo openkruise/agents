@@ -18,13 +18,60 @@ limitations under the License.
 package templatebuild
 
 import (
+	"errors"
 	"path"
 	"regexp"
 	"strings"
+	"time"
+
+	"github.com/google/uuid"
 )
 
-// IDPrefix starts every generated template Build ID.
-const IDPrefix = "st-"
+// ValidID recognizes Build UUIDs. Template names can also be UUIDs.
+func ValidID(id string) bool {
+	return uuid.Validate(id) == nil
+}
+
+var tagPattern = regexp.MustCompile(`^[a-z0-9._-]+$`)
+
+// Normalize trims and lowercases template names and tags.
+func Normalize(value string) string {
+	return strings.ToLower(strings.TrimSpace(value))
+}
+
+// ValidateTag checks a normalized tag or Build ID in a reference.
+func ValidateTag(tag string) error {
+	if !tagPattern.MatchString(tag) {
+		return errors.New("template tag must contain only letters, digits, dots, underscores, and hyphens")
+	}
+	return nil
+}
+
+// ParseReference parses a template name with an optional tag or Build ID.
+func ParseReference(value string) (name, tag string, err error) {
+	name, tag, tagged := strings.Cut(value, ":")
+	name, tag = Normalize(name), Normalize(tag)
+	if err = ValidateName(name); err == nil && tagged {
+		err = ValidateTag(tag)
+	}
+	return name, tag, err
+}
+
+var namePattern = regexp.MustCompile(`^[a-z0-9]([-a-z0-9_]*[a-z0-9])?$`)
+
+// ValidateName checks the template name stored as a label value.
+// Kubernetes resource names such as the Build ID have their own validation.
+func ValidateName(name string) error {
+	if len(name) > 63 || !namePattern.MatchString(name) {
+		return errors.New("template name must be 1-63 lowercase letters or digits with optional internal hyphens or underscores")
+	}
+	return nil
+}
+
+// IsNewer compares Build creation or tag assignment times and breaks ties by Build ID.
+func IsNewer(candidateTime time.Time, candidateID string, currentTime time.Time, currentID string) bool {
+	return candidateTime.After(currentTime) || candidateTime.Equal(currentTime) && candidateID > currentID
+}
 
 // State describes progress. A Ready Build may still be ineligible for delivery.
 type State uint8

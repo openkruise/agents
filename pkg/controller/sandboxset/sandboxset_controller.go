@@ -410,8 +410,7 @@ func (r *Reconciler) createSandbox(ctx context.Context, sbs *agentsv1alpha1.Sand
 			r.Recorder.Eventf(sbs, corev1.EventTypeWarning, EventCreateSandboxFailed, "Failed to validate template ref: %s", err)
 			return nil, err
 		}
-		if refTemplate.Spec.Template == nil {
-			err := fmt.Errorf("sandbox template %s/%s has no pod template", sbs.Namespace, sbs.Spec.TemplateRef.Name)
+		if err := pool.ValidateResolvedTemplate(sbs, refTemplate); err != nil {
 			r.Recorder.Eventf(sbs, corev1.EventTypeWarning, EventCreateSandboxFailed, "Failed to build sandbox: %s", err)
 			return nil, err
 		}

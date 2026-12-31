@@ -48,6 +48,7 @@ import (
 	infracache "github.com/openkruise/agents/pkg/cache"
 	"github.com/openkruise/agents/pkg/cache/cachetest"
 	"github.com/openkruise/agents/pkg/identity"
+	"github.com/openkruise/agents/pkg/lifecycle"
 	"github.com/openkruise/agents/pkg/lifecycle/claim"
 	"github.com/openkruise/agents/pkg/sandbox-manager/config"
 	"github.com/openkruise/agents/pkg/sandbox-manager/consts"
@@ -55,10 +56,12 @@ import (
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/sandboxid"
 	"github.com/openkruise/agents/pkg/sandboxobservation"
+	"github.com/openkruise/agents/pkg/sandboxresource"
 	"github.com/openkruise/agents/pkg/servers/e2b/models"
 	"github.com/openkruise/agents/pkg/utils"
 	utilfeature "github.com/openkruise/agents/pkg/utils/feature"
 	"github.com/openkruise/agents/pkg/utils/runtime"
+	runtimeconfig "github.com/openkruise/agents/pkg/utils/runtime/config"
 	utestutils "github.com/openkruise/agents/pkg/utils/testutils"
 	testutils "github.com/openkruise/agents/test/utils"
 )
@@ -66,45 +69,45 @@ import (
 func TestValidateAndInitCloneOptions(t *testing.T) {
 	for _, tt := range []struct {
 		name        string
-		opts        infra.CloneSandboxOptions
+		opts        infra.CreateSandboxOptions
 		expectError string
 	}{
 		{
 			name: "empty user",
-			opts: infra.CloneSandboxOptions{
-				CheckPointID: "test-checkpoint",
+			opts: infra.CreateSandboxOptions{
+				Source: "test-checkpoint",
 			},
 			expectError: "user is required",
 		},
 		{
 			name: "empty checkpoint id",
-			opts: infra.CloneSandboxOptions{
+			opts: infra.CreateSandboxOptions{
 				User: "test-user",
 			},
 			expectError: "checkpoint id is required",
 		},
 		{
 			name: "protected storage annotation",
-			opts: infra.CloneSandboxOptions{
-				User: "test-user", CheckPointID: "cp",
+			opts: infra.CreateSandboxOptions{
+				User: "test-user", Source: "cp",
 				Metadata: map[string]string{v1alpha1.AnnotationStorageAuth: "forged"},
 			},
 			expectError: "reserved",
 		},
 		{
 			name: "user label cannot replace the sandbox identity",
-			opts: infra.CloneSandboxOptions{
-				User: "test-user", CheckPointID: "cp",
-				OpenKruise: infra.OpenKruiseCloneOptions{Labels: map[string]string{v1alpha1.LabelSandboxID: "forged"}},
+			opts: infra.CreateSandboxOptions{
+				User: "test-user", Source: "cp",
+				OpenKruise: infra.OpenKruiseCreateOptions{Labels: map[string]string{v1alpha1.LabelSandboxID: "forged"}},
 			},
 			expectError: "reserved",
 		},
 		{
 			name: "both name and generateName",
-			opts: infra.CloneSandboxOptions{
-				User:         "test-user",
-				CheckPointID: "test-checkpoint",
-				OpenKruise:   infra.OpenKruiseCloneOptions{Name: "a", GenerateName: "b-"},
+			opts: infra.CreateSandboxOptions{
+				User:       "test-user",
+				Source:     "test-checkpoint",
+				OpenKruise: infra.OpenKruiseCreateOptions{Name: "a", GenerateName: "b-"},
 			},
 			expectError: "mutually exclusive",
 		},
@@ -123,30 +126,30 @@ func TestCloneOptionDefaults(t *testing.T) {
 		reserve               *time.Duration
 		wantWait, wantReserve time.Duration
 	}{
-		{name: "unset", wantWait: consts.DefaultWaitReadyTimeout, wantReserve: consts.ReserveFailedSandboxNever},
+		{name: "unset", wantWait: lifecycle.DefaultWaitReadyTimeout, wantReserve: lifecycle.ReserveFailedSandboxNever},
 		{
-			name: "explicit never", reserve: ptr.To(consts.ReserveFailedSandboxNever),
-			wantWait: consts.DefaultWaitReadyTimeout, wantReserve: consts.ReserveFailedSandboxNever,
+			name: "explicit never", reserve: ptr.To(lifecycle.ReserveFailedSandboxNever),
+			wantWait: lifecycle.DefaultWaitReadyTimeout, wantReserve: lifecycle.ReserveFailedSandboxNever,
 		},
 		{
 			name: "custom wait and finite reserve", wait: 30 * time.Second, reserve: ptr.To(90 * time.Minute),
 			wantWait: 30 * time.Second, wantReserve: 90 * time.Minute,
 		},
 		{
-			name: "forever", reserve: ptr.To(consts.ReserveFailedSandboxForever),
-			wantWait: consts.DefaultWaitReadyTimeout, wantReserve: consts.ReserveFailedSandboxForever,
+			name: "forever", reserve: ptr.To(lifecycle.ReserveFailedSandboxForever),
+			wantWait: lifecycle.DefaultWaitReadyTimeout, wantReserve: lifecycle.ReserveFailedSandboxForever,
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			opts := infra.CloneSandboxOptions{
-				User: "test-user", CheckPointID: "test-checkpoint",
+			opts := infra.CreateSandboxOptions{
+				User: "test-user", Source: "test-checkpoint",
 				WaitReadyTimeout: tt.wait,
-				OpenKruise:       infra.OpenKruiseCloneOptions{ReserveFailedSandboxFor: tt.reserve},
+				OpenKruise:       infra.OpenKruiseCreateOptions{ReserveFailedSandboxFor: tt.reserve},
 			}
 			got, err := ValidateAndInitCloneOptions(opts)
 			require.NoError(t, err)
 			assert.Equal(t, opts.User, got.User)
-			assert.Equal(t, opts.CheckPointID, got.CheckPointID)
+			assert.Equal(t, opts.Source, got.Source)
 			assert.Equal(t, tt.wantWait, got.WaitReadyTimeout)
 			assert.Equal(t, &tt.wantReserve, got.OpenKruise.ReserveFailedSandboxFor)
 			if tt.reserve != nil {
@@ -246,10 +249,10 @@ func TestNewSandboxFromTemplate_DeepCopiesTemplate(t *testing.T) {
 				},
 			}
 
-			sbx, err := newSandboxFromTemplate(infra.CloneSandboxOptions{
-				User:         "test-user",
-				CheckPointID: "checkpoint-template",
-			}, tmpl, nil)
+			sbx, err := newSandboxFromTemplate(createOptions{CreateSandboxOptions: infra.CreateSandboxOptions{
+				User:   "test-user",
+				Source: "checkpoint-template",
+			}}, tmpl, nil)
 			require.NoError(t, err)
 			tt.mutate(sbx)
 			tt.verifyInitial(t, tmpl)
@@ -280,22 +283,21 @@ func TestNewSandboxFromTemplate_NamingAndClaimIsolation(t *testing.T) {
 
 	tests := []struct {
 		name               string
-		opts               infra.CloneSandboxOptions
+		opts               infra.CreateSandboxOptions
 		expectName         string
 		expectGenerateName string
 		wantWakeTimeout    time.Duration
 	}{
 		{
 			name: "explicit name",
-			opts: infra.CloneSandboxOptions{
-				User:         "test-user",
-				CheckPointID: "checkpoint-template",
-				OpenKruise:   infra.OpenKruiseCloneOptions{Name: "my-sbx"},
+			opts: infra.CreateSandboxOptions{
+				User:       "test-user",
+				Source:     "checkpoint-template",
+				OpenKruise: infra.OpenKruiseCreateOptions{Name: "my-sbx"},
 				Lifecycle: infra.LifecycleOptions{
 					RelativeTimeout:      &infra.SandboxTimeoutOffsets{PauseAfter: ptr.To(time.Minute)},
 					WakeOnIngressTraffic: true,
 				},
-				ControlPlaneSource: v1alpha1.SandboxSourceE2B,
 			},
 			expectName:         "my-sbx",
 			expectGenerateName: "",
@@ -303,21 +305,20 @@ func TestNewSandboxFromTemplate_NamingAndClaimIsolation(t *testing.T) {
 		},
 		{
 			name: "explicit generateName",
-			opts: infra.CloneSandboxOptions{
-				User:               "test-user",
-				CheckPointID:       "checkpoint-template",
-				OpenKruise:         infra.OpenKruiseCloneOptions{GenerateName: "pool-"},
-				Lifecycle:          infra.LifecycleOptions{WakeOnIngressTraffic: true},
-				ControlPlaneSource: v1alpha1.SandboxSourceK8s,
+			opts: infra.CreateSandboxOptions{
+				User:       "test-user",
+				Source:     "checkpoint-template",
+				OpenKruise: infra.OpenKruiseCreateOptions{GenerateName: "pool-"},
+				Lifecycle:  infra.LifecycleOptions{WakeOnIngressTraffic: true},
 			},
 			expectName:         "",
 			expectGenerateName: "pool-",
 		},
 		{
 			name: "default fallback",
-			opts: infra.CloneSandboxOptions{
-				User:         "test-user",
-				CheckPointID: "checkpoint-template",
+			opts: infra.CreateSandboxOptions{
+				User:   "test-user",
+				Source: "checkpoint-template",
 			},
 			expectName:         "",
 			expectGenerateName: "checkpoint-template-",
@@ -328,15 +329,11 @@ func TestNewSandboxFromTemplate_NamingAndClaimIsolation(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			tt.opts.Metadata = map[string]string{"user.example/key": "keep"}
 			tt.opts.OpenKruise.Labels = map[string]string{"app": "demo"}
-			sbx, err := newSandboxFromTemplate(tt.opts, tmpl, nil)
+			sbx, err := newSandboxFromTemplate(createOptions{CreateSandboxOptions: tt.opts}, tmpl, nil)
 			require.NoError(t, err)
 			assert.Equal(t, tt.expectName, sbx.GetName())
 			assert.Equal(t, tt.expectGenerateName, sbx.GetGenerateName())
-			wantSource := v1alpha1.SandboxSourceK8s
-			if tt.opts.ControlPlaneSource == v1alpha1.SandboxSourceE2B {
-				wantSource = v1alpha1.SandboxSourceE2B
-			}
-			assert.Equal(t, wantSource, sbx.Labels[v1alpha1.LabelSandboxSource])
+			assert.Equal(t, v1alpha1.SandboxSourceE2B, sbx.Labels[v1alpha1.LabelSandboxSource])
 			assert.NotContains(t, sbx.Labels, v1alpha1.LabelSandboxClaimMethod)
 			assert.Equal(t, "keep", sbx.Annotations["user.example/key"])
 			assert.Equal(t, "demo", sbx.Labels["app"])
@@ -389,10 +386,10 @@ func TestNewSandboxFromTemplate_StripsPodIdentityLabels(t *testing.T) {
 				},
 			}
 
-			sbx, err := newSandboxFromTemplate(infra.CloneSandboxOptions{
-				User:         "test-user",
-				CheckPointID: "checkpoint-template",
-			}, tmpl, nil)
+			sbx, err := newSandboxFromTemplate(createOptions{CreateSandboxOptions: infra.CreateSandboxOptions{
+				User:   "test-user",
+				Source: "checkpoint-template",
+			}}, tmpl, nil)
 			require.NoError(t, err)
 
 			require.NotNil(t, sbx.Spec.Template)
@@ -485,10 +482,10 @@ func TestNewSandboxFromTemplate_CarriesPauseConfiguration(t *testing.T) {
 				Spec:       spec,
 			}
 
-			sbx, err := newSandboxFromTemplate(infra.CloneSandboxOptions{
-				User:         "test-user",
-				CheckPointID: "cp-1",
-			}, tmpl, nil)
+			sbx, err := newSandboxFromTemplate(createOptions{CreateSandboxOptions: infra.CreateSandboxOptions{
+				User:   "test-user",
+				Source: "cp-1",
+			}}, tmpl, nil)
 			require.NoError(t, err)
 
 			assert.Equal(t, tt.spec.PauseStrategy, sbx.Spec.PauseStrategy)
@@ -513,7 +510,7 @@ func TestPrepareSandboxFromCheckpoint_CSIMountConfigPrecedence(t *testing.T) {
 
 	tests := []struct {
 		name              string
-		csiMount          *config.CSIMountOptions
+		csiMount          *runtimeconfig.CSIMountOptions
 		checkpointCSIAnno string
 		expectCSIAnno     string
 		requestAuth       string
@@ -527,7 +524,7 @@ func TestPrepareSandboxFromCheckpoint_CSIMountConfigPrecedence(t *testing.T) {
 		{
 			name:        "user-provided csi mount config overrides checkpoint",
 			requestAuth: "new-credential", wantAuth: "new-credential",
-			csiMount:          &config.CSIMountOptions{MountOptionListRaw: userCSIConfig},
+			csiMount:          &runtimeconfig.CSIMountOptions{MountOptionListRaw: userCSIConfig},
 			checkpointCSIAnno: checkpointCSIConfig,
 			expectCSIAnno:     userCSIConfig,
 		},
@@ -540,14 +537,14 @@ func TestPrepareSandboxFromCheckpoint_CSIMountConfigPrecedence(t *testing.T) {
 		},
 		{
 			name:              "empty user raw keeps checkpoint",
-			csiMount:          &config.CSIMountOptions{MountOptionListRaw: ""},
+			csiMount:          &runtimeconfig.CSIMountOptions{MountOptionListRaw: ""},
 			checkpointCSIAnno: checkpointCSIConfig,
 			expectCSIAnno:     checkpointCSIConfig,
 			wantAuth:          "old-credential",
 		},
 		{
 			name:              "user-provided csi mount config with no checkpoint annotation",
-			csiMount:          &config.CSIMountOptions{MountOptionListRaw: userCSIConfig},
+			csiMount:          &runtimeconfig.CSIMountOptions{MountOptionListRaw: userCSIConfig},
 			checkpointCSIAnno: "",
 			expectCSIAnno:     userCSIConfig,
 		},
@@ -574,12 +571,12 @@ func TestPrepareSandboxFromCheckpoint_CSIMountConfigPrecedence(t *testing.T) {
 				t.Cleanup(func() { DefaultPostProcessClonedSandbox = original })
 			}
 
-			opts := infra.CloneSandboxOptions{
-				User:         "test-user",
-				CheckPointID: "cp-1",
+			opts := infra.CreateSandboxOptions{
+				User:   "test-user",
+				Source: "cp-1",
 			}
 
-			sbx, _, err := prepareSandboxFromCheckpoint(t.Context(), opts, tmpl, cp, nil, requestMounts{options: tt.csiMount, authKey: authKey, authValue: tt.requestAuth}, nil)
+			sbx, _, err := prepareSandboxFromCheckpoint(t.Context(), createOptions{CreateSandboxOptions: opts}, tmpl, cp, nil, requestMounts{options: tt.csiMount, authKey: authKey, authValue: tt.requestAuth}, nil)
 			require.NoError(t, err)
 			require.NotNil(t, sbx)
 			assert.Equal(t, tt.expectCSIAnno, sbx.GetAnnotations()[v1alpha1.AnnotationCSIVolumeConfig])
@@ -620,12 +617,12 @@ func TestPrepareSandboxFromCheckpoint_JWTAuthMerge(t *testing.T) {
 			if tt.checkpointSetting != nil {
 				cp.Annotations = map[string]string{identity.AnnotationEnableJwtAuth: *tt.checkpointSetting}
 			}
-			opts := infra.CloneSandboxOptions{User: "test-user", CheckPointID: "cp-jwt"}
+			opts := infra.CreateSandboxOptions{User: "test-user", Source: "cp-jwt"}
 			if tt.requestSetting != nil {
 				opts.Metadata = map[string]string{identity.AnnotationEnableJwtAuth: *tt.requestSetting}
 			}
 
-			sbx, _, err := prepareSandboxFromCheckpoint(t.Context(), opts, tmpl, cp, nil, requestMounts{}, nil)
+			sbx, _, err := prepareSandboxFromCheckpoint(t.Context(), createOptions{CreateSandboxOptions: opts}, tmpl, cp, nil, requestMounts{}, nil)
 			require.NoError(t, err)
 			value, present := sbx.GetAnnotations()[identity.AnnotationEnableJwtAuth]
 			if tt.expectSetting == nil {
@@ -673,9 +670,9 @@ func TestPrepareSandboxFromCheckpoint_TokenRotation(t *testing.T) {
 			if tt.checkpointInit != "" {
 				cp.Annotations = map[string]string{v1alpha1.AnnotationInitRuntimeRequest: tt.checkpointInit}
 			}
-			opts := infra.CloneSandboxOptions{User: "test-user", CheckPointID: "cp-token"}
+			opts := infra.CreateSandboxOptions{User: "test-user", Source: "cp-token"}
 
-			sbx, initRuntimeOpts, err := prepareSandboxFromCheckpoint(t.Context(), opts, tmpl, cp, nil, requestMounts{}, nil)
+			sbx, initRuntimeOpts, err := prepareSandboxFromCheckpoint(t.Context(), createOptions{CreateSandboxOptions: opts}, tmpl, cp, nil, requestMounts{}, nil)
 			require.NoError(t, err)
 			require.NotNil(t, sbx)
 
@@ -694,7 +691,7 @@ func TestPrepareSandboxFromCheckpoint_TokenRotation(t *testing.T) {
 			assert.NotEqual(t, "source-token", token)
 			assert.Equal(t, token, initRuntimeOpts.AccessToken)
 
-			var persisted config.InitRuntimeOptions
+			var persisted runtimeconfig.InitRuntimeOptions
 			require.NoError(t, json.Unmarshal([]byte(sbx.GetAnnotations()[v1alpha1.AnnotationInitRuntimeRequest]), &persisted))
 			assert.Equal(t, token, persisted.AccessToken)
 			assert.Equal(t, tt.expectEnvVars, persisted.EnvVars)
@@ -734,10 +731,10 @@ func TestFindCheckpointAndTemplateById_NamespaceScoped(t *testing.T) {
 	cache, _, err := cachetest.NewTestCache(t, objects...)
 	require.NoError(t, err)
 
-	tmpl, cp, _, err := findCheckpointAndTemplateById(t.Context(), infra.CloneSandboxOptions{
-		Namespace:    "team-b",
-		CheckPointID: "shared-checkpoint-id",
-	}, cache, CloneAttemptMetrics{})
+	tmpl, cp, _, err := findCheckpointAndTemplateById(t.Context(), createOptions{CreateSandboxOptions: infra.CreateSandboxOptions{
+		Namespace: "team-b",
+		Source:    "shared-checkpoint-id",
+	}}, cache, CloneAttemptMetrics{})
 	require.NoError(t, err)
 	assert.Equal(t, "team-b", cp.Namespace)
 	assert.Equal(t, "cp-b", cp.Name)
@@ -797,14 +794,14 @@ func TestCloneSandboxMemoryPersistenceIsPersistedPerCreate(t *testing.T) {
 	}
 	t.Cleanup(func() { DefaultCreateSandbox = origCreateSandbox })
 
-	cloned, _, err := testInfra.CloneSandbox(t.Context(), infra.CloneSandboxOptions{
+	cloned, _, err := testInfra.cloneSandbox(t.Context(), createOptions{CreateSandboxOptions: infra.CreateSandboxOptions{
 		User:              "test-user",
-		CheckPointID:      checkpointID,
-		OpenKruise:        infra.OpenKruiseCloneOptions{Name: "clone-memory-persistence"},
-		CloneTimeout:      time.Second,
+		Source:            checkpointID,
+		OpenKruise:        infra.OpenKruiseCreateOptions{Name: "clone-memory-persistence"},
+		CreateTimeout:     time.Second,
 		WaitReadyTimeout:  time.Second,
 		MemoryPersistence: ptr.To(false),
-	})
+	}})
 	require.NoError(t, err)
 	require.NotNil(t, cloned)
 
@@ -838,14 +835,14 @@ func newAdmissionQuotaTracker(t *testing.T, limit int) *admissionQuotaTracker {
 	}
 }
 
-func (q *admissionQuotaTracker) admission() *infra.SandboxAdmission {
-	return &infra.SandboxAdmission{
+func (q *admissionQuotaTracker) admission() *sandboxresource.SandboxAdmission {
+	return &sandboxresource.SandboxAdmission{
 		Acquire: q.acquire,
 		Release: q.release,
 	}
 }
 
-func (q *admissionQuotaTracker) acquire(ctx context.Context, lockString string, _ infra.SandboxResource) error {
+func (q *admissionQuotaTracker) acquire(ctx context.Context, lockString string, _ []sandboxresource.ResourceUnit) error {
 	q.t.Helper()
 
 	q.mu.Lock()
@@ -933,16 +930,17 @@ func TestCloneSandbox_AdmissionReceivesPreparedResource(t *testing.T) {
 	t.Cleanup(func() { DefaultCreateSandbox = origCreate })
 
 	recorder := &resourceRecordingAdmission{}
-	sbx, _, err := testInfra.CloneSandbox(t.Context(), infra.CloneSandboxOptions{
-		User: "test-user", CheckPointID: checkpointID,
-		CloneTimeout: time.Second,
-		Admission:    recorder.admission(),
-	})
+	sbx, _, err := testInfra.cloneSandbox(t.Context(), createOptions{CreateSandboxOptions: infra.CreateSandboxOptions{
+		User: "test-user", Source: checkpointID,
+		CreateTimeout: time.Second,
+		Admission:     recorder.admission(),
+	}})
 	require.ErrorContains(t, err, "sandbox create rejected")
 	assert.Nil(t, sbx)
-	require.Len(t, recorder.resources, 1)
-	assert.Equal(t, int64(500), recorder.resources[0].Requests.CPUMilli)
-	assert.Equal(t, int64(1000), recorder.resources[0].Limits.CPUMilli)
+	require.Len(t, recorder.attempts, 1)
+	require.Len(t, recorder.attempts[0], 1)
+	assert.Equal(t, int64(500), recorder.attempts[0][0].Requests.CPUMilli)
+	assert.Equal(t, int64(1000), recorder.attempts[0][0].Limits.CPUMilli)
 }
 
 func TestCloneSandbox_AdmissionQuotaExceededIsTerminalBeforeCreate(t *testing.T) {
@@ -962,13 +960,13 @@ func TestCloneSandbox_AdmissionQuotaExceededIsTerminalBeforeCreate(t *testing.T)
 	}
 
 	quota := newAdmissionQuotaTracker(t, 0)
-	opts := infra.CloneSandboxOptions{
-		User:         "test-user",
-		CheckPointID: checkpointID,
-		CloneTimeout: time.Second,
-		Admission:    quota.admission(),
+	opts := infra.CreateSandboxOptions{
+		User:          "test-user",
+		Source:        checkpointID,
+		CreateTimeout: time.Second,
+		Admission:     quota.admission(),
 	}
-	sbx, _, err := testInfra.CloneSandbox(t.Context(), opts)
+	sbx, _, err := testInfra.cloneSandbox(t.Context(), createOptions{CreateSandboxOptions: opts})
 	require.Error(t, err)
 	assert.Nil(t, sbx)
 	assert.Equal(t, managererrors.ErrorQuotaExceeded, managererrors.GetErrCode(err))
@@ -993,21 +991,21 @@ func TestInfraCloneSandbox_IDErrorStopsBeforeCreate(t *testing.T) {
 	generatorErr := claim.NoAvailableError(checkpointID, expectError)
 	generatorCalls := 0
 	admissionCalls := 0
-	cloned, metrics, err := testInfra.CloneSandbox(t.Context(), infra.CloneSandboxOptions{
-		User:         "test-user",
-		CheckPointID: checkpointID,
-		CloneTimeout: time.Second,
+	cloned, metrics, err := testInfra.cloneSandbox(t.Context(), createOptions{CreateSandboxOptions: infra.CreateSandboxOptions{
+		User:          "test-user",
+		Source:        checkpointID,
+		CreateTimeout: time.Second,
 		GenerateID: func() (string, error) {
 			generatorCalls++
 			return "", generatorErr
 		},
-		Admission: &infra.SandboxAdmission{
-			Acquire: func(context.Context, string, infra.SandboxResource) error {
+		Admission: &sandboxresource.SandboxAdmission{
+			Acquire: func(context.Context, string, []sandboxresource.ResourceUnit) error {
 				admissionCalls++
 				return nil
 			},
 		},
-	})
+	}})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), expectError)
 	assert.ErrorIs(t, err, generatorErr)
@@ -1079,15 +1077,15 @@ func TestCloneSandbox_ReleasesQuotaAfterKilledFailedCloneAllowsRetryWithFreshLoc
 				return created, nil
 			}
 
-			opts := infra.CloneSandboxOptions{
+			opts := infra.CreateSandboxOptions{
 				User:             "test-user",
-				CheckPointID:     checkpointID,
+				Source:           checkpointID,
 				WaitReadyTimeout: 20 * time.Millisecond,
-				CloneTimeout:     time.Second,
-				OpenKruise:       infra.OpenKruiseCloneOptions{ReserveFailedSandboxFor: ptr.To(consts.ReserveFailedSandboxNever)},
+				CreateTimeout:    time.Second,
+				OpenKruise:       infra.OpenKruiseCreateOptions{ReserveFailedSandboxFor: ptr.To(lifecycle.ReserveFailedSandboxNever)},
 				Admission:        quota.admission(),
 			}
-			sbx, metrics, err := testInfra.CloneSandbox(t.Context(), opts)
+			sbx, metrics, err := testInfra.cloneSandbox(t.Context(), createOptions{CreateSandboxOptions: opts})
 			if tt.uncertainCleanup {
 				require.ErrorContains(t, err, "failed sandbox cleanup unconfirmed")
 				assert.Nil(t, sbx)
@@ -1100,9 +1098,9 @@ func TestCloneSandbox_ReleasesQuotaAfterKilledFailedCloneAllowsRetryWithFreshLoc
 			require.NotNil(t, sbx)
 			assert.Equal(t, "clone-quota-release-2", sbx.GetName())
 			require.Len(t, createdNames, 2)
-			wantResults := []infra.SandboxCreationResult{{UID: createdUIDs[1], Namespace: "default", Ready: true}}
+			wantResults := []claim.SandboxCreationResult{{UID: createdUIDs[1], Namespace: "default", Ready: true}}
 			if tt.firstFailed {
-				wantResults = append([]infra.SandboxCreationResult{{UID: createdUIDs[0], Namespace: "default"}}, wantResults...)
+				wantResults = append([]claim.SandboxCreationResult{{UID: createdUIDs[0], Namespace: "default"}}, wantResults...)
 			}
 			assert.Equal(t, wantResults, metrics.CreationResults, "outer retries accumulate all observed instance outcomes")
 			assert.Len(t, quota.acquireCalls(), 2)
@@ -1145,15 +1143,15 @@ func TestCloneSandbox_ForeverReserveRetainsQuotaOnWaitReadyFailure(t *testing.T)
 		return origCreateSandbox(ctx, sbx, c)
 	}
 
-	opts := infra.CloneSandboxOptions{
+	opts := infra.CreateSandboxOptions{
 		User:             "test-user",
-		CheckPointID:     checkpointID,
+		Source:           checkpointID,
 		WaitReadyTimeout: 20 * time.Millisecond,
-		CloneTimeout:     time.Second,
+		CreateTimeout:    time.Second,
 		Admission:        quota.admission(),
-		OpenKruise:       infra.OpenKruiseCloneOptions{ReserveFailedSandboxFor: ptr.To(consts.ReserveFailedSandboxForever)},
+		OpenKruise:       infra.OpenKruiseCreateOptions{ReserveFailedSandboxFor: ptr.To(lifecycle.ReserveFailedSandboxForever)},
 	}
-	sbx, _, err := testInfra.CloneSandbox(t.Context(), opts)
+	sbx, _, err := testInfra.cloneSandbox(t.Context(), createOptions{CreateSandboxOptions: opts})
 	require.Error(t, err)
 	assert.Nil(t, sbx)
 	assert.Equal(t, managererrors.ErrorQuotaExceeded, managererrors.GetErrCode(err))
@@ -1198,16 +1196,16 @@ func TestCloneSandbox_AmbiguousCreateFailureRetainsAdmissionAndStopsRetry(t *tes
 		return created, nil
 	}
 
-	opts, err := ValidateAndInitCloneOptions(infra.CloneSandboxOptions{
+	opts, err := ValidateAndInitCloneOptions(infra.CreateSandboxOptions{
 		User:             "test-user",
-		CheckPointID:     checkpointID,
+		Source:           checkpointID,
 		WaitReadyTimeout: 20 * time.Millisecond,
-		CloneTimeout:     time.Second,
+		CreateTimeout:    time.Second,
 		Admission:        quota.admission(),
 	})
 	require.NoError(t, err)
 
-	sbx, metrics, err := testInfra.CloneSandbox(t.Context(), opts)
+	sbx, metrics, err := testInfra.cloneSandbox(t.Context(), createOptions{CreateSandboxOptions: opts})
 	require.Error(t, err)
 	assert.Nil(t, sbx)
 	assert.Empty(t, metrics.CreationResults, "ambiguous Create responses have no attributable instance outcome")
@@ -1237,11 +1235,11 @@ func TestCloneSandbox_RetryAfterCreateUsesPublicIdentity(t *testing.T) {
 		wantRetry  bool
 		runtimeErr bool
 	}{
-		{name: "legacy exact name keeps the failed instance", exact: true, reserveFor: consts.ReserveFailedSandboxForever},
+		{name: "legacy exact name keeps the failed instance", exact: true, reserveFor: lifecycle.ReserveFailedSandboxForever},
 		{name: "legacy exact name still stops after deleting the failed instance", exact: true},
 		{name: "short ID retries the exact name with a new ID", exact: true, shortID: true, wantRetry: true},
 		{name: "legacy generated name retries with a new name", wantRetry: true},
-		{name: "legacy exact name reports runtime failure with downstream detail", exact: true, reserveFor: consts.ReserveFailedSandboxForever, runtimeErr: true},
+		{name: "legacy exact name reports runtime failure with downstream detail", exact: true, reserveFor: lifecycle.ReserveFailedSandboxForever, runtimeErr: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1261,12 +1259,12 @@ func TestCloneSandbox_RetryAfterCreateUsesPublicIdentity(t *testing.T) {
 				annotations = map[string]string{v1alpha1.AnnotationInitRuntimeRequest: `{"accessToken":"checkpoint-token"}`}
 			}
 			createCloneTestSource(t, fc, testInfra.Cache, newCloneTestTemplate(checkpointID), annotations)
-			opts := infra.CloneSandboxOptions{
+			opts := infra.CreateSandboxOptions{
 				User:             "test-user",
-				CheckPointID:     checkpointID,
+				Source:           checkpointID,
 				WaitReadyTimeout: 100 * time.Millisecond,
-				CloneTimeout:     3 * time.Second,
-				OpenKruise:       infra.OpenKruiseCloneOptions{ReserveFailedSandboxFor: ptr.To(tt.reserveFor)},
+				CreateTimeout:    3 * time.Second,
+				OpenKruise:       infra.OpenKruiseCreateOptions{ReserveFailedSandboxFor: ptr.To(tt.reserveFor)},
 			}
 			if tt.exact {
 				opts.OpenKruise.Name = exactName
@@ -1301,7 +1299,7 @@ func TestCloneSandbox_RetryAfterCreateUsesPublicIdentity(t *testing.T) {
 				return created, err
 			}
 
-			cloned, _, err := testInfra.CloneSandbox(t.Context(), opts)
+			cloned, _, err := testInfra.cloneSandbox(t.Context(), createOptions{CreateSandboxOptions: opts})
 			if tt.wantRetry {
 				require.NoError(t, err)
 				require.Len(t, attempts, 2)
@@ -1321,7 +1319,7 @@ func TestCloneSandbox_RetryAfterCreateUsesPublicIdentity(t *testing.T) {
 			assert.Equal(t, []string{"default--" + exactName}, attempts)
 			persisted := &v1alpha1.Sandbox{}
 			getErr := fc.Get(t.Context(), client.ObjectKey{Namespace: "default", Name: exactName}, persisted)
-			if tt.reserveFor == consts.ReserveFailedSandboxForever {
+			if tt.reserveFor == lifecycle.ReserveFailedSandboxForever {
 				require.NoError(t, getErr)
 				assert.Equal(t, v1alpha1.True, persisted.Labels[v1alpha1.LabelSandboxReservedFailed])
 			} else {
@@ -1342,7 +1340,7 @@ func TestCloneSandbox_CleansFailedCreatedSandbox(t *testing.T) {
 		{name: "deletion preserves the observed startup Failed outcome", failed: true, expectDeleted: true},
 		{
 			name:          "reserve for zero deletes failed created sandbox",
-			reserveFor:    consts.ReserveFailedSandboxNever,
+			reserveFor:    lifecycle.ReserveFailedSandboxNever,
 			expectDeleted: true,
 		},
 		{
@@ -1352,7 +1350,7 @@ func TestCloneSandbox_CleansFailedCreatedSandbox(t *testing.T) {
 		},
 		{
 			name:       "reserve forever keeps sandbox without shutdown time",
-			reserveFor: consts.ReserveFailedSandboxForever,
+			reserveFor: lifecycle.ReserveFailedSandboxForever,
 		},
 	}
 
@@ -1384,14 +1382,14 @@ func TestCloneSandbox_CleansFailedCreatedSandbox(t *testing.T) {
 				return created, nil
 			}
 
-			opts := infra.CloneSandboxOptions{
+			opts := infra.CreateSandboxOptions{
 				User:             "test-user",
-				CheckPointID:     checkpointID,
+				Source:           checkpointID,
 				WaitReadyTimeout: 20 * time.Millisecond,
-				CloneTimeout:     200 * time.Millisecond,
-				OpenKruise:       infra.OpenKruiseCloneOptions{ReserveFailedSandboxFor: ptr.To(tt.reserveFor)},
+				CreateTimeout:    200 * time.Millisecond,
+				OpenKruise:       infra.OpenKruiseCreateOptions{ReserveFailedSandboxFor: ptr.To(tt.reserveFor)},
 			}
-			sbx, metrics, err := (&Infra{Cache: cache}).cloneSandbox(t.Context(), opts, requestMounts{}, nil)
+			sbx, metrics, err := (&Infra{Cache: cache}).tryCloneSandbox(t.Context(), createOptions{CreateSandboxOptions: opts}, requestMounts{}, nil)
 			require.Error(t, err)
 			if tt.failed {
 				require.Len(t, metrics.CreationResults, 1)
@@ -1417,7 +1415,7 @@ func TestCloneSandbox_CleansFailedCreatedSandbox(t *testing.T) {
 				return
 			}
 			assert.Nil(t, got.Spec.ShutdownTime)
-			if tt.reserveFor == consts.ReserveFailedSandboxForever {
+			if tt.reserveFor == lifecycle.ReserveFailedSandboxForever {
 				assert.Equal(t, v1alpha1.True, got.Labels[v1alpha1.LabelSandboxReservedFailed])
 			}
 		})
@@ -1443,18 +1441,18 @@ func TestCloneSandbox_GeneratesLockStringPerAttemptWithoutQuota(t *testing.T) {
 		return created, err
 	}
 
-	opts, err := ValidateAndInitCloneOptions(infra.CloneSandboxOptions{
-		User:         "test-user",
-		CheckPointID: checkpointID,
+	opts, err := ValidateAndInitCloneOptions(infra.CreateSandboxOptions{
+		User:   "test-user",
+		Source: checkpointID,
 	})
 	require.NoError(t, err)
 
 	var lockStrings []string
 	for range 2 {
-		cloned, _, err := testInfra.cloneSandbox(t.Context(), opts, requestMounts{}, nil)
+		cloned, _, err := testInfra.tryCloneSandbox(t.Context(), createOptions{CreateSandboxOptions: opts}, requestMounts{}, nil)
 		require.NoError(t, err)
 		persisted := &v1alpha1.Sandbox{}
-		require.NoError(t, fc.Get(t.Context(), client.ObjectKey{Namespace: cloned.GetGroup(), Name: cloned.GetName()}, persisted))
+		require.NoError(t, fc.Get(t.Context(), client.ObjectKey{Namespace: cloned.GetNamespace(), Name: cloned.GetName()}, persisted))
 		lock := persisted.Annotations[v1alpha1.AnnotationLock]
 		_, parseErr := uuid.Parse(lock)
 		require.NoError(t, parseErr)
@@ -1530,10 +1528,10 @@ func TestCloneSandbox(t *testing.T) {
 
 	tests := []struct {
 		name                  string
-		opts                  infra.CloneSandboxOptions
+		opts                  infra.CreateSandboxOptions
 		requestMount          bool
 		serverOpts            testutils.TestRuntimeServerOptions
-		initRuntime           *config.InitRuntimeOptions
+		initRuntime           *runtimeconfig.InitRuntimeOptions
 		sbxOverride           sbxOverride
 		checkpointAnnotations map[string]string
 		preProcess            func(t *testing.T, cache infracache.Provider, c client.Client)
@@ -1547,9 +1545,9 @@ func TestCloneSandbox(t *testing.T) {
 	}{
 		{
 			name: "successful clone",
-			opts: infra.CloneSandboxOptions{
+			opts: infra.CreateSandboxOptions{
 				User:             user,
-				CheckPointID:     checkpointID,
+				Source:           checkpointID,
 				WaitReadyTimeout: 30 * time.Second,
 			},
 			serverOpts: testutils.TestRuntimeServerOptions{
@@ -1581,9 +1579,9 @@ func TestCloneSandbox(t *testing.T) {
 		},
 		{
 			name: "clone with metadata",
-			opts: infra.CloneSandboxOptions{
+			opts: infra.CreateSandboxOptions{
 				User:             user,
-				CheckPointID:     checkpointID,
+				Source:           checkpointID,
 				WaitReadyTimeout: 30 * time.Second,
 				Metadata:         map[string]string{"custom-annotation": "custom-value"},
 			},
@@ -1602,12 +1600,12 @@ func TestCloneSandbox(t *testing.T) {
 		},
 		{
 			name: "re-init runtime success",
-			opts: infra.CloneSandboxOptions{
+			opts: infra.CreateSandboxOptions{
 				User:             user,
-				CheckPointID:     checkpointID,
+				Source:           checkpointID,
 				WaitReadyTimeout: 30 * time.Second,
 			},
-			initRuntime: &config.InitRuntimeOptions{
+			initRuntime: &runtimeconfig.InitRuntimeOptions{
 				AccessToken: "test-access-token",
 				EnvVars: map[string]string{
 					"VAR1": "value1",
@@ -1632,7 +1630,7 @@ func TestCloneSandbox(t *testing.T) {
 				assert.NotEqual(t, "test-access-token", token)
 				// The persisted init request must carry the rotated token and
 				// keep the checkpoint env vars for later resume/recreate cycles.
-				var persisted config.InitRuntimeOptions
+				var persisted runtimeconfig.InitRuntimeOptions
 				require.NoError(t, json.Unmarshal([]byte(sbx.GetAnnotations()[v1alpha1.AnnotationInitRuntimeRequest]), &persisted))
 				assert.Equal(t, token, persisted.AccessToken)
 				assert.Equal(t, map[string]string{"VAR1": "value1", "VAR2": "value2"}, persisted.EnvVars)
@@ -1640,12 +1638,12 @@ func TestCloneSandbox(t *testing.T) {
 		},
 		{
 			name: "re-init runtime 401 fails with rotated token",
-			opts: infra.CloneSandboxOptions{
+			opts: infra.CreateSandboxOptions{
 				User:             user,
-				CheckPointID:     checkpointID,
+				Source:           checkpointID,
 				WaitReadyTimeout: 30 * time.Second,
 			},
-			initRuntime: &config.InitRuntimeOptions{
+			initRuntime: &runtimeconfig.InitRuntimeOptions{
 				AccessToken: "test-access-token",
 				EnvVars: map[string]string{
 					"VAR1": "value1",
@@ -1666,12 +1664,12 @@ func TestCloneSandbox(t *testing.T) {
 		},
 		{
 			name: "re-init runtime 500 error",
-			opts: infra.CloneSandboxOptions{
+			opts: infra.CreateSandboxOptions{
 				User:             user,
-				CheckPointID:     checkpointID,
+				Source:           checkpointID,
 				WaitReadyTimeout: 30 * time.Second,
 			},
-			initRuntime: &config.InitRuntimeOptions{
+			initRuntime: &runtimeconfig.InitRuntimeOptions{
 				AccessToken: "test-access-token",
 				EnvVars: map[string]string{
 					"VAR1": "value1",
@@ -1691,13 +1689,13 @@ func TestCloneSandbox(t *testing.T) {
 		},
 		{
 			name: "re-init runtime cancellation is preserved",
-			opts: infra.CloneSandboxOptions{
+			opts: infra.CreateSandboxOptions{
 				User:             user,
-				CheckPointID:     checkpointID,
+				Source:           checkpointID,
 				WaitReadyTimeout: 30 * time.Second,
-				CloneTimeout:     2 * time.Second,
+				CreateTimeout:    2 * time.Second,
 			},
-			initRuntime: &config.InitRuntimeOptions{
+			initRuntime: &runtimeconfig.InitRuntimeOptions{
 				AccessToken: "test-access-token",
 			},
 			serverOpts: testutils.TestRuntimeServerOptions{
@@ -1715,10 +1713,10 @@ func TestCloneSandbox(t *testing.T) {
 		},
 		{
 			name: "checkpoint not found",
-			opts: infra.CloneSandboxOptions{
+			opts: infra.CreateSandboxOptions{
 				User:             user,
-				CheckPointID:     "non-existent-checkpoint",
-				CloneTimeout:     10 * time.Second,
+				Source:           "non-existent-checkpoint",
+				CreateTimeout:    10 * time.Second,
 				WaitReadyTimeout: 30 * time.Second,
 			},
 			serverOpts: testutils.TestRuntimeServerOptions{
@@ -1734,9 +1732,9 @@ func TestCloneSandbox(t *testing.T) {
 		},
 		{
 			name: "checkpoint without template label",
-			opts: infra.CloneSandboxOptions{
+			opts: infra.CreateSandboxOptions{
 				User:             user,
-				CheckPointID:     "checkpoint-no-template",
+				Source:           "checkpoint-no-template",
 				WaitReadyTimeout: 30 * time.Second,
 			},
 			serverOpts: testutils.TestRuntimeServerOptions{
@@ -1769,9 +1767,9 @@ func TestCloneSandbox(t *testing.T) {
 		},
 		{
 			name: "template not found",
-			opts: infra.CloneSandboxOptions{
+			opts: infra.CreateSandboxOptions{
 				User:             user,
-				CheckPointID:     "checkpoint-no-sbt",
+				Source:           "checkpoint-no-sbt",
 				WaitReadyTimeout: 30 * time.Second,
 			},
 			serverOpts: testutils.TestRuntimeServerOptions{
@@ -1807,13 +1805,13 @@ func TestCloneSandbox(t *testing.T) {
 		},
 		{
 			name: "csi mount success",
-			opts: infra.CloneSandboxOptions{
+			opts: infra.CreateSandboxOptions{
 				User:             user,
-				CheckPointID:     checkpointID,
+				Source:           checkpointID,
 				WaitReadyTimeout: 30 * time.Second,
 			},
 			requestMount: true,
-			initRuntime:  &config.InitRuntimeOptions{},
+			initRuntime:  &runtimeconfig.InitRuntimeOptions{},
 			serverOpts: testutils.TestRuntimeServerOptions{
 				RunCommandResult: runtime.RunCommandResult{
 					PID:      1,
@@ -1834,9 +1832,9 @@ func TestCloneSandbox(t *testing.T) {
 		},
 		{
 			name: "csi mount failure - non-zero exit code",
-			opts: infra.CloneSandboxOptions{
+			opts: infra.CreateSandboxOptions{
 				User:             user,
-				CheckPointID:     checkpointID,
+				Source:           checkpointID,
 				WaitReadyTimeout: 30 * time.Second,
 			},
 			requestMount: true,
@@ -1855,9 +1853,9 @@ func TestCloneSandbox(t *testing.T) {
 		},
 		{
 			name: "annotation fallback - invalid json in checkpoint annotation",
-			opts: infra.CloneSandboxOptions{
+			opts: infra.CreateSandboxOptions{
 				User:             user,
-				CheckPointID:     checkpointID,
+				Source:           checkpointID,
 				WaitReadyTimeout: 30 * time.Second,
 			},
 			serverOpts: testutils.TestRuntimeServerOptions{
@@ -1875,9 +1873,9 @@ func TestCloneSandbox(t *testing.T) {
 		},
 		{
 			name: "annotation fallback - valid json but pv not found",
-			opts: infra.CloneSandboxOptions{
+			opts: infra.CreateSandboxOptions{
 				User:             user,
-				CheckPointID:     checkpointID,
+				Source:           checkpointID,
 				WaitReadyTimeout: 30 * time.Second,
 			},
 			serverOpts: testutils.TestRuntimeServerOptions{
@@ -1895,9 +1893,9 @@ func TestCloneSandbox(t *testing.T) {
 		},
 		{
 			name: "annotation fallback - no csi annotation in checkpoint",
-			opts: infra.CloneSandboxOptions{
+			opts: infra.CreateSandboxOptions{
 				User:             user,
-				CheckPointID:     checkpointID,
+				Source:           checkpointID,
 				WaitReadyTimeout: 30 * time.Second,
 			},
 			serverOpts: testutils.TestRuntimeServerOptions{
@@ -1929,8 +1927,8 @@ func TestCloneSandbox(t *testing.T) {
 			require.NoError(t, cache.Run(t.Context()))
 			defer cache.Stop(t.Context())
 
-			if tt.opts.CloneTimeout == 0 {
-				tt.opts.CloneTimeout = 500 * time.Millisecond
+			if tt.opts.CreateTimeout == 0 {
+				tt.opts.CreateTimeout = 500 * time.Millisecond
 			}
 
 			// Create SandboxTemplate with same name as checkpoint
@@ -1959,7 +1957,7 @@ func TestCloneSandbox(t *testing.T) {
 			require.NoError(t, fc.Create(t.Context(), sbt))
 
 			// Create Checkpoint with same name as SandboxTemplate
-			if tt.opts.CheckPointID != "non-existent-checkpoint" && tt.name != "checkpoint without template label" && tt.name != "template not found" {
+			if tt.opts.Source != "non-existent-checkpoint" && tt.name != "checkpoint without template label" && tt.name != "template not found" {
 				cpAnnotations := make(map[string]string)
 				for k, v := range tt.checkpointAnnotations {
 					cpAnnotations[k] = v
@@ -2011,7 +2009,7 @@ func TestCloneSandbox(t *testing.T) {
 			if tt.requestMount {
 				backend.StorageRegistry = storages.NewStorageProvider()
 				tt.opts.Mounts = cloneTestMounts(t, backend, 1)
-				mounts, err = backend.resolveRequestMounts(ctx, tt.opts.Mounts)
+				mounts, err = backend.resolveRequestMounts(ctx, tt.opts.Mounts, tt.opts.Metadata)
 				require.NoError(t, err)
 				require.Len(t, mounts.options.MountOptionList, 1)
 				mount := mounts.options.MountOptionList[0]
@@ -2019,17 +2017,17 @@ func TestCloneSandbox(t *testing.T) {
 				assert.Equal(t, "/mnt/data-0", mount.PublishRequest.GetTargetPath())
 				assert.True(t, strings.HasPrefix(mount.PublishRequest.GetVolumeId(), "test-volume-"))
 			}
-			callClone := func(ctx context.Context) (infra.Sandbox, CloneAttemptMetrics, error) {
-				if tt.opts.CloneTimeout > 0 {
+			callClone := func(ctx context.Context) (*Sandbox, CloneAttemptMetrics, error) {
+				if tt.opts.CreateTimeout > 0 {
 					var cancel context.CancelFunc
-					ctx, cancel = context.WithTimeout(ctx, tt.opts.CloneTimeout)
+					ctx, cancel = context.WithTimeout(ctx, tt.opts.CreateTimeout)
 					defer cancel()
 				}
-				return backend.cloneSandbox(ctx, tt.opts, mounts, nil)
+				return backend.tryCloneSandbox(ctx, createOptions{CreateSandboxOptions: tt.opts}, mounts, nil)
 			}
 
 			// Call CloneSandbox
-			var sbx infra.Sandbox
+			var sbx *Sandbox
 			var metrics CloneAttemptMetrics
 			if tt.useSynctest {
 				synctest.Test(t, func(t *testing.T) {
@@ -2067,7 +2065,7 @@ func TestCloneSandbox(t *testing.T) {
 				require.NoError(t, err)
 				require.NotNil(t, sbx)
 				if tt.postCheck != nil {
-					tt.postCheck(t, sbx.(*Sandbox), metrics)
+					tt.postCheck(t, sbx, metrics)
 				}
 			}
 		})
@@ -2091,13 +2089,13 @@ func TestCloneSandbox_WithRateLimiter(t *testing.T) {
 	infraInstance.createLimiter = rate.NewLimiter(rate.Limit(1), 0)
 	createCloneTestCheckpoint(t, fc, infraInstance.Cache, checkpointID)
 
-	opts := infra.CloneSandboxOptions{
+	opts := infra.CreateSandboxOptions{
 		User:             user,
-		CheckPointID:     checkpointID,
+		Source:           checkpointID,
 		WaitReadyTimeout: 30 * time.Second,
 	}
 
-	sbx, metrics, err := infraInstance.CloneSandbox(t.Context(), opts)
+	sbx, metrics, err := infraInstance.cloneSandbox(t.Context(), createOptions{CreateSandboxOptions: opts})
 
 	assert.Nil(t, sbx, "sandbox should be nil when rate limited")
 	assert.Error(t, err, "should return error when rate limited")
@@ -2109,7 +2107,7 @@ func TestCloneSandbox_WithRateLimiter(t *testing.T) {
 	assert.Empty(t, metrics.CreationResults)
 
 	t.Run("attempt timings", func(t *testing.T) {
-		_, metrics, err := infraInstance.cloneSandbox(t.Context(), opts, requestMounts{}, nil)
+		_, metrics, err := infraInstance.tryCloneSandbox(t.Context(), createOptions{CreateSandboxOptions: opts}, requestMounts{}, nil)
 		require.ErrorContains(t, err, "rate:")
 		assert.Greater(t, metrics.Wait, time.Duration(0))
 		assert.GreaterOrEqual(t, metrics.Total, metrics.Wait)
@@ -2182,14 +2180,14 @@ func TestCloneSandbox_ContextCanceled(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 
-	opts := infra.CloneSandboxOptions{
+	opts := infra.CreateSandboxOptions{
 		User:             user,
-		CheckPointID:     checkpointID,
+		Source:           checkpointID,
 		WaitReadyTimeout: 30 * time.Second,
 	}
 
 	// Call CloneSandbox with canceled context
-	sbx, _, err := (&Infra{Cache: cache}).cloneSandbox(ctx, opts, requestMounts{}, nil)
+	sbx, _, err := (&Infra{Cache: cache}).tryCloneSandbox(ctx, createOptions{CreateSandboxOptions: opts}, requestMounts{}, nil)
 
 	assert.Nil(t, sbx, "sandbox should be nil when context is canceled")
 	assert.Error(t, err, "should return error when context is canceled")
@@ -3082,15 +3080,15 @@ func TestCloneSandboxAdmissionUsesPersistedLockString(t *testing.T) {
 	}
 
 	quota := newAdmissionQuotaTracker(t, 1)
-	opts := infra.CloneSandboxOptions{
+	opts := infra.CreateSandboxOptions{
 		User:             "user-1",
-		CheckPointID:     checkpointID,
+		Source:           checkpointID,
 		Admission:        quota.admission(),
 		WaitReadyTimeout: 20 * time.Millisecond,
-		CloneTimeout:     time.Second,
-		OpenKruise:       infra.OpenKruiseCloneOptions{ReserveFailedSandboxFor: ptr.To(consts.ReserveFailedSandboxNever)},
+		CreateTimeout:    time.Second,
+		OpenKruise:       infra.OpenKruiseCreateOptions{ReserveFailedSandboxFor: ptr.To(lifecycle.ReserveFailedSandboxNever)},
 	}
-	sbx, _, err := testInfra.CloneSandbox(t.Context(), opts)
+	sbx, _, err := testInfra.cloneSandbox(t.Context(), createOptions{CreateSandboxOptions: opts})
 	require.NoError(t, err)
 	require.NotNil(t, sbx)
 	acquired := quota.acquireCalls()
@@ -3283,17 +3281,17 @@ func TestCloneSandbox_SecurityToken(t *testing.T) {
 			}
 			t.Cleanup(func() { DefaultCreateSandbox = origCreateSandbox })
 
-			opts := infra.CloneSandboxOptions{
+			opts := infra.CreateSandboxOptions{
 				User:             user,
-				CheckPointID:     checkpointID,
+				Source:           checkpointID,
 				WaitReadyTimeout: 30 * time.Second,
-				CloneTimeout:     500 * time.Millisecond,
+				CreateTimeout:    500 * time.Millisecond,
 			}
 
-			ctx, cancel := context.WithTimeout(t.Context(), opts.CloneTimeout)
+			ctx, cancel := context.WithTimeout(t.Context(), opts.CreateTimeout)
 			defer cancel()
 
-			sbx, metrics, cloneErr := (&Infra{Cache: cache}).cloneSandbox(ctx, opts, requestMounts{}, nil)
+			sbx, metrics, cloneErr := (&Infra{Cache: cache}).tryCloneSandbox(ctx, createOptions{CreateSandboxOptions: opts}, requestMounts{}, nil)
 			assertCloneAttemptTotalConsistent(t, metrics)
 
 			if tt.expectError != "" {
@@ -3307,7 +3305,7 @@ func TestCloneSandbox_SecurityToken(t *testing.T) {
 			}
 
 			if tt.postCheck != nil {
-				tt.postCheck(t, sbx.(*Sandbox), metrics)
+				tt.postCheck(t, sbx, metrics)
 			}
 		})
 	}
@@ -3405,13 +3403,13 @@ func TestCloneSandbox_TrafficAccessToken(t *testing.T) {
 			}
 			t.Cleanup(func() { DefaultCreateSandbox = origCreateSandbox })
 
-			sbx, metrics, cloneErr := (&Infra{Cache: cache}).cloneSandbox(t.Context(), infra.CloneSandboxOptions{
+			sbx, metrics, cloneErr := (&Infra{Cache: cache}).tryCloneSandbox(t.Context(), createOptions{CreateSandboxOptions: infra.CreateSandboxOptions{
 				User:                       "test-user",
-				CheckPointID:               checkpointID,
+				Source:                     checkpointID,
 				WaitReadyTimeout:           time.Second,
-				OpenKruise:                 infra.OpenKruiseCloneOptions{ReserveFailedSandboxFor: ptr.To(consts.ReserveFailedSandboxNever)},
+				OpenKruise:                 infra.OpenKruiseCreateOptions{ReserveFailedSandboxFor: ptr.To(lifecycle.ReserveFailedSandboxNever)},
 				TrafficAccessTokenValidity: tokenValidity,
-			}, requestMounts{}, nil)
+			}}, requestMounts{}, nil)
 			assertCloneAttemptTotalConsistent(t, metrics)
 
 			if tt.expectError != "" {

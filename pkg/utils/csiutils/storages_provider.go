@@ -36,6 +36,7 @@ import (
 const (
 	volumeAttributePath          = "path"
 	volumeAttributeAuthType      = "authType"
+	volumeAttributeSandboxID     = "sandboxId"
 	csiStorageAttributeKeyPrefix = "csi.storage.k8s.io/"
 )
 
@@ -178,12 +179,44 @@ var NodePublishVolumeEnricher func(ctx context.Context, mountRequest v1alpha1.CS
 //   - err: any error encountered during construction
 var BuildStorageAuthAnnotation func(ctx context.Context, client ctrlclient.Client, mounts []v1alpha1.CSIMountConfig) (annotationKey string, annotationValue string, err error)
 
+// MergeStorageAuthAnnotation optionally combines request-supplied metadata with
+// generated metadata. Hook implementations own the format and precedence;
+// nil preserves the community behavior of using the generated value.
+var MergeStorageAuthAnnotation func(explicit, generated string) (string, error)
+
+// BuildRequestStorageAuthAnnotation applies the optional metadata hooks using
+// only this request's annotations, never metadata inherited from another delivery.
+// The annotations provide explicit authorization that mount-derived metadata must
+// not silently replace when a request combines mounts with different providers.
+// Only the key returned by the build hook is read. Each caller's existing
+// metadata restrictions apply before merging. A reserved key can still be generated.
+func BuildRequestStorageAuthAnnotation(ctx context.Context, client ctrlclient.Client, mounts []v1alpha1.CSIMountConfig, annotations map[string]string) (string, string, error) {
+	if BuildStorageAuthAnnotation == nil {
+		return "", "", nil
+	}
+	key, value, err := BuildStorageAuthAnnotation(ctx, client, mounts)
+	if err != nil {
+		return "", "", err
+	}
+	if key != "" && value != "" && annotations[key] != "" && MergeStorageAuthAnnotation != nil {
+		value, err = MergeStorageAuthAnnotation(annotations[key], value)
+		if err != nil {
+			return "", "", fmt.Errorf("failed to merge storage auth annotation: %w", err)
+		}
+	}
+	return key, value, nil
+}
+
 // validateMountAttributes prevents Claim-scoped values from replacing fields
 // whose meaning and provenance are owned by the platform. All other keys are
 // provider-specific and pass through without interpretation.
 func validateMountAttributes(attributes map[string]string) error {
 	for key := range attributes {
-		if key == volumeAttributePath || key == volumeAttributeAuthType || strings.HasPrefix(key, csiStorageAttributeKeyPrefix) {
+		// Some CSI plugins trim and case-fold identity keys. Reject aliases
+		// before merging, without normalizing opaque client attributes.
+		trimmedKey := strings.TrimSpace(key)
+		if key == volumeAttributePath || strings.HasPrefix(key, csiStorageAttributeKeyPrefix) ||
+			strings.EqualFold(trimmedKey, volumeAttributeAuthType) || strings.EqualFold(trimmedKey, volumeAttributeSandboxID) {
 			return fmt.Errorf("attribute %q is reserved and cannot be set in dynamicVolumesMount.attributes", key)
 		}
 	}

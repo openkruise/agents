@@ -21,7 +21,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
+	"github.com/openkruise/agents/pkg/lifecycle/claim"
 )
 
 // CloneAttemptMetrics is the implementation-level recording of one clone
@@ -38,7 +38,7 @@ type CloneAttemptMetrics struct {
 	CSIMount        time.Duration
 	Total           time.Duration
 	LastError       error
-	CreationResults []infra.SandboxCreationResult
+	CreationResults []claim.SandboxCreationResult
 }
 
 // Merge accumulates per-attempt durations from src into m. Retries and
@@ -55,15 +55,6 @@ func (m *CloneAttemptMetrics) Merge(src CloneAttemptMetrics) {
 	m.CSIMount += src.CSIMount
 	m.Total += src.Total
 	m.CreationResults = append(m.CreationResults, src.CreationResults...)
-}
-
-// Summary converts the attempt metrics into the neutral clone result. The
-// per-stage timing breakdown stays implementation-local.
-func (m *CloneAttemptMetrics) Summary() infra.CloneMetrics {
-	return infra.CloneMetrics{
-		Total:           m.Total,
-		CreationResults: m.CreationResults,
-	}
 }
 
 // String implements fmt.Stringer with control characters sanitized.

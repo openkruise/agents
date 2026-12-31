@@ -22,15 +22,10 @@ import (
 	"path/filepath"
 	"strconv"
 
-	sandboxclient "github.com/openkruise/agents/client/clientset/versioned"
-	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 	"k8s.io/client-go/util/homedir"
 )
-
-type K8sClient kubernetes.Interface
-type SandboxClient sandboxclient.Interface
 
 func NewRestConfig(qps float32, burst int) (*rest.Config, error) {
 	config, err := rest.InClusterConfig()

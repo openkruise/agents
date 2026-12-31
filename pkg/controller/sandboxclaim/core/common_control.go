@@ -43,6 +43,7 @@ import (
 	"github.com/openkruise/agents/pkg/controller/sandboxset"
 	"github.com/openkruise/agents/pkg/externalhook"
 	"github.com/openkruise/agents/pkg/features"
+	"github.com/openkruise/agents/pkg/lifecycle"
 	claimengine "github.com/openkruise/agents/pkg/lifecycle/claim"
 	"github.com/openkruise/agents/pkg/utils"
 	annotationutils "github.com/openkruise/agents/pkg/utils/annotations"
@@ -289,12 +290,25 @@ func (c *commonControl) EnsureClaimCompleted(ctx context.Context, args ClaimArgs
 		if elapsed >= ttl {
 			log.Info("TTL expired, deleting SandboxClaim", "ttl", ttl, "elapsed", elapsed)
 			c.recorder.Event(claim, "Normal", "SandboxClaimTTLDelete", fmt.Sprintf("Deleting SandboxClaim after TTL of %v", ttl))
-			if err := c.Delete(ctx, claim); err != nil {
+			// The claim comes from the informer cache. If the user deleted it and
+			// created a new claim with the same name, a delete by name alone would
+			// remove the new claim, so delete only the claim with this UID.
+			uid := claim.UID
+			if err := c.Delete(ctx, claim, client.Preconditions{UID: &uid}); err != nil {
 				// The informer cache can lag behind a deletion by the user or another
 				// actor. The claim is already gone, so TTL cleanup has nothing left to
 				// do and must not count the deletion as a TTL expiration.
 				if apierrors.IsNotFound(err) {
 					log.Info("SandboxClaim already deleted, skipping TTL deletion")
+					return NoRequeue(), nil
+				}
+				// A UID conflict means the expired claim is gone and a new claim now
+				// has its name. Leave the new claim alone.
+				if apierrors.IsConflict(err) {
+					log.Info("SandboxClaim was replaced by a new claim with the same name, skipping TTL deletion")
+					// The controller writes a changed status by name, which would mark the new
+					// claim as completed. Leave no change to write.
+					claim.Status.DeepCopyInto(args.NewStatus)
 					return NoRequeue(), nil
 				}
 				log.Error(err, "failed to delete SandboxClaim")
@@ -390,8 +404,10 @@ func validateClaimReservedKeys(claim *agentsv1alpha1.SandboxClaim) error {
 	if _, exists := claim.Spec.Labels[agentsv1alpha1.LabelSandboxID]; exists {
 		return fmt.Errorf("%w: label %q is reserved and cannot be set by SandboxClaim", ErrInvalidClaimSpec, agentsv1alpha1.LabelSandboxID)
 	}
-	if _, exists := claim.Spec.Annotations[agentsv1alpha1.AnnotationSandboxID]; exists {
-		return fmt.Errorf("%w: annotation %q is reserved and cannot be set by SandboxClaim", ErrInvalidClaimSpec, agentsv1alpha1.AnnotationSandboxID)
+	for _, key := range []string{agentsv1alpha1.AnnotationSandboxID, agentsv1alpha1.AnnotationTemplateName} {
+		if _, exists := claim.Spec.Annotations[key]; exists {
+			return fmt.Errorf("%w: annotation %q is reserved and cannot be set by SandboxClaim", ErrInvalidClaimSpec, key)
+		}
 	}
 	// A claim may arm the gate by setting the external webhook trigger to
 	// "true", but any other value (including false) is rejected so a claim
@@ -464,7 +480,7 @@ func (c *commonControl) buildClaimOptions(ctx context.Context, claim *agentsv1al
 	}
 	var reserveFailedSandboxFor *time.Duration
 	if claim.Spec.ReserveFailedSandbox {
-		reserveFailedSandboxFor = ptr.To(claimengine.ReserveFailedSandboxForever)
+		reserveFailedSandboxFor = ptr.To(lifecycle.ReserveFailedSandboxForever)
 	}
 	// known-limit: Recycled Sandboxes reset spec only; existing VKPod execution
 	// config may remain stale even when probe claims skip virtual-node candidates.
@@ -519,7 +535,7 @@ func (c *commonControl) buildClaimOptions(ctx context.Context, claim *agentsv1al
 	}
 	if len(claim.Spec.DynamicVolumesMount) > 0 {
 		var err error
-		opts.CSIMount, storageAuthKey, storageAuthValue, err = c.buildCSIMountOptions(ctx, claim.Spec.DynamicVolumesMount)
+		opts.CSIMount, storageAuthKey, storageAuthValue, err = c.buildCSIMountOptions(ctx, claim.Spec.DynamicVolumesMount, claim.Spec.Annotations)
 		if err != nil {
 			return opts, err
 		}
@@ -651,7 +667,7 @@ func (c *commonControl) applyInitRuntimeOptions(ctx context.Context, opts *claim
 
 // buildCSIMountOptions generates CSI mount options and storage-auth annotation
 // metadata from the given mount configurations.
-func (c *commonControl) buildCSIMountOptions(ctx context.Context, mounts []agentsv1alpha1.CSIMountConfig) (*runtimeconfig.CSIMountOptions, string, string, error) {
+func (c *commonControl) buildCSIMountOptions(ctx context.Context, mounts []agentsv1alpha1.CSIMountConfig, annotations map[string]string) (*runtimeconfig.CSIMountOptions, string, string, error) {
 	logger := logf.FromContext(ctx)
 	csiMountOptions := make([]runtimeconfig.MountConfig, 0, len(mounts))
 	csiClient := csiutils.NewCSIMountHandler(c.cache.GetClient(), c.cache.GetAPIReader(), c.storageRegistry, utils.DefaultSandboxDeployNamespace)
@@ -682,15 +698,10 @@ func (c *commonControl) buildCSIMountOptions(ctx context.Context, mounts []agent
 	}
 	opts.MountOptionListRaw = string(csiMountOptionsRaw)
 
-	// Build storage-auth annotation via hook when enterprise agent-identity
-	// storage authentication is enabled.
-	var storageAuthKey, storageAuthValue string
-	if csiutils.BuildStorageAuthAnnotation != nil {
-		storageAuthKey, storageAuthValue, err = csiutils.BuildStorageAuthAnnotation(ctx, c.cache.GetClient(), mounts)
-		if err != nil {
-			logger.Error(err, "failed to build storage auth annotation")
-			return nil, "", "", fmt.Errorf("failed to build storage auth annotation: %v", err)
-		}
+	storageAuthKey, storageAuthValue, err := csiutils.BuildRequestStorageAuthAnnotation(ctx, c.cache.GetClient(), mounts, annotations)
+	if err != nil {
+		logger.Error(err, "failed to build storage auth annotation")
+		return nil, "", "", fmt.Errorf("failed to build storage auth annotation: %v", err)
 	}
 
 	return opts, storageAuthKey, storageAuthValue, nil

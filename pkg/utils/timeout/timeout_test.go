@@ -21,70 +21,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-
-	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 )
-
-func TestGetTimeoutFromSandbox(t *testing.T) {
-	baseTime := time.Now()
-
-	tests := []struct {
-		name     string
-		sandbox  *agentsv1alpha1.Sandbox
-		expected Options
-	}{
-		{
-			name: "No timeout configured",
-			sandbox: &agentsv1alpha1.Sandbox{
-				Spec: agentsv1alpha1.SandboxSpec{},
-			},
-			expected: Options{},
-		},
-		{
-			name: "Has shutdown timeout",
-			sandbox: &agentsv1alpha1.Sandbox{
-				Spec: agentsv1alpha1.SandboxSpec{
-					ShutdownTime: &metav1.Time{Time: baseTime.Add(time.Minute)},
-				},
-			},
-			expected: Options{
-				ShutdownTime: NormalizeTime(baseTime.Add(time.Minute)),
-			},
-		},
-		{
-			name: "Has pause timeout",
-			sandbox: &agentsv1alpha1.Sandbox{
-				Spec: agentsv1alpha1.SandboxSpec{
-					PauseTime: &metav1.Time{Time: baseTime.Add(2 * time.Minute)},
-				},
-			},
-			expected: Options{
-				PauseTime: NormalizeTime(baseTime.Add(2 * time.Minute)),
-			},
-		},
-		{
-			name: "Has both timeouts",
-			sandbox: &agentsv1alpha1.Sandbox{
-				Spec: agentsv1alpha1.SandboxSpec{
-					ShutdownTime: &metav1.Time{Time: baseTime.Add(3 * time.Minute)},
-					PauseTime:    &metav1.Time{Time: baseTime.Add(4 * time.Minute)},
-				},
-			},
-			expected: Options{
-				ShutdownTime: NormalizeTime(baseTime.Add(3 * time.Minute)),
-				PauseTime:    NormalizeTime(baseTime.Add(4 * time.Minute)),
-			},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got := GetTimeoutFromSandbox(tt.sandbox)
-			assert.Equal(t, tt.expected, got)
-		})
-	}
-}
 
 func TestEqual(t *testing.T) {
 	base := time.Now()

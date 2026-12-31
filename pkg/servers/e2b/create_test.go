@@ -55,7 +55,6 @@ import (
 	quotaspec "github.com/openkruise/agents/pkg/sandbox-manager/quota/spec"
 	"github.com/openkruise/agents/pkg/servers/e2b/keys"
 	"github.com/openkruise/agents/pkg/servers/e2b/models"
-	"github.com/openkruise/agents/pkg/servers/web"
 	"github.com/openkruise/agents/pkg/utils/timeout"
 )
 
@@ -164,13 +163,13 @@ func TestBuildLifecycleOptions(t *testing.T) {
 func TestBuildMountOptions(t *testing.T) {
 	for _, tt := range []struct {
 		name    string
-		configs []v1alpha1.CSIMountConfig
+		configs []models.CSIMountConfig
 		want    []infra.MountConfig
 	}{
-		{name: "no mounts", configs: []v1alpha1.CSIMountConfig{}},
+		{name: "no mounts", configs: []models.CSIMountConfig{}},
 		{
 			name: "mount identity and access options",
-			configs: []v1alpha1.CSIMountConfig{{
+			configs: []models.CSIMountConfig{{
 				MountID: "mount-a", PvName: "pv-a", MountPath: "/data", SubPath: "user", ReadOnly: true,
 			}},
 			want: []infra.MountConfig{{
@@ -179,7 +178,7 @@ func TestBuildMountOptions(t *testing.T) {
 		},
 		{
 			name: "preserve order and per-mount provider attributes",
-			configs: []v1alpha1.CSIMountConfig{
+			configs: []models.CSIMountConfig{
 				{PvName: "pv-oss", MountPath: "/models", Attributes: map[string]string{"credentialProviderName": "reader", "kmsKeyId": "key"}},
 				{PvName: "pv-nas", MountPath: "/workspace"},
 				{PvName: "pv-bucket", MountPath: "/output", Attributes: map[string]string{"bucketSpace": "results", "bucketSpacePrefix": "job", "region": "cn-hangzhou"}},
@@ -201,12 +200,14 @@ func TestBuildMountOptions(t *testing.T) {
 
 func TestCreateSandboxStorageAuthFailureClassification(t *testing.T) {
 	for _, tt := range []struct {
-		name                                 string
-		hasVolume, skipInit, providerFailure bool
-		wantCode                             int
+		name                                        string
+		clone, hasVolume, skipInit, providerFailure bool
+		wantCode                                    int
 	}{
 		{name: "claim missing volume", wantCode: http.StatusBadRequest},
+		{name: "clone missing volume", clone: true, wantCode: http.StatusBadRequest},
 		{name: "claim provider error", hasVolume: true, providerFailure: true, wantCode: http.StatusInternalServerError},
+		{name: "clone provider error", clone: true, hasVolume: true, providerFailure: true, wantCode: http.StatusInternalServerError},
 		{name: "missing volume before skip init", skipInit: true, wantCode: http.StatusBadRequest},
 		{name: "provider error before skip init", skipInit: true, hasVolume: true, providerFailure: true, wantCode: http.StatusInternalServerError},
 		{name: "resolved mount requires init", skipInit: true, hasVolume: true, wantCode: http.StatusInternalServerError},
@@ -218,7 +219,11 @@ func TestCreateSandboxStorageAuthFailureClassification(t *testing.T) {
 			user := adminTestUser()
 			user.QuotaSpec = quotaSpecForAPIKeyTest(2)
 			const template = "storage-auth-template"
-			defer CreateSandboxPool(t, controller, template, 1)()
+			if tt.clone {
+				defer CreateCheckpointAndTemplateInNamespace(t, controller, Namespace, template, template, user.ID.String(), "source", "2024-07-01T00:00:01Z")()
+			} else {
+				defer CreateSandboxPool(t, controller, template, 1)()
+			}
 			if tt.hasVolume {
 				createTestCSIVolumes(t, controller, "storage-auth-test-pv")
 			}
@@ -232,6 +237,8 @@ func TestCreateSandboxStorageAuthFailureClassification(t *testing.T) {
 				return v1alpha1.AnnotationStorageAuth, secret, errors.New("storage provider unavailable")
 			})
 
+			before := &v1alpha1.SandboxList{}
+			require.NoError(t, fc.List(t.Context(), before))
 			metadata := map[string]string{
 				models.ExtensionKeyClaimWithCSIMount_VolumeName: "storage-auth-test-pv",
 				models.ExtensionKeyClaimWithCSIMount_MountPoint: "/data",
@@ -260,104 +267,40 @@ func TestCreateSandboxStorageAuthFailureClassification(t *testing.T) {
 			assert.Zero(t, quotaManager.acquireCalls.Load())
 			after := &v1alpha1.SandboxList{}
 			require.NoError(t, fc.List(t.Context(), after))
-			require.Len(t, after.Items, 1, "failure must leave the original pool unclaimed")
-			sbx := after.Items[0]
-			assert.Equal(t, v1alpha1.False, sbx.Labels[v1alpha1.LabelSandboxIsClaimed])
-			assert.Empty(t, sbx.Annotations[v1alpha1.AnnotationOwner])
-			assert.Empty(t, sbx.Annotations[v1alpha1.AnnotationLock])
-
+			assert.Len(t, after.Items, len(before.Items), "failure must precede persistence")
+			for _, sbx := range after.Items {
+				assert.Equal(t, v1alpha1.False, sbx.Labels[v1alpha1.LabelSandboxIsClaimed])
+				assert.Empty(t, sbx.Annotations[v1alpha1.AnnotationOwner])
+				assert.Empty(t, sbx.Annotations[v1alpha1.AnnotationLock])
+			}
 		})
 	}
 }
 
-func TestCreateSandboxWithClaim_NamingExtensionRejected(t *testing.T) {
-	user := &models.CreatedTeamAPIKey{ID: uuid.New(), Name: "test-user"}
-	tests := []struct {
-		name      string
-		extension models.NewSandboxRequestExtension
-	}{
-		{
-			name: "sandbox name",
-			extension: models.NewSandboxRequestExtension{
-				Name: "test-sandbox",
-			},
-		},
-		{
-			name: "sandbox generate name",
-			extension: models.NewSandboxRequestExtension{
-				GenerateName: "test-sandbox-",
-			},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			ctrl := &Controller{}
-			request := models.NewSandboxRequest{
-				TemplateID: "test-template",
-				Extensions: tt.extension,
-			}
-
-			var apiErr *web.ApiError
-			require.NotPanics(t, func() {
-				_, apiErr = ctrl.createSandboxWithClaim(context.Background(), request, user, "", nil)
-			})
+func TestCreateSandboxSourceRestrictions(t *testing.T) {
+	ctrl, _, teardown := Setup(t)
+	defer teardown()
+	defer CreateSandboxPool(t, ctrl, "test-template", 1)()
+	defer CreateCheckpointAndTemplate(t, ctrl, "test-checkpoint")()
+	for _, tt := range []struct{ source, key, value, want string }{
+		{"test-template:default", models.ExtensionKeySandboxName, "test-sandbox", "sandbox-name and sandbox-generate-name are only supported for clone"},
+		{"test-template", models.ExtensionKeySandboxGenerateName, "test-sandbox-", "sandbox-name and sandbox-generate-name are only supported for clone"},
+		{"test-checkpoint:default", models.ExtensionKeyClaimWithImage, "nginx:latest", "InplaceUpdate is not supported for clone"},
+		{"test-checkpoint", models.ExtensionKeyClaimWithMemoryRequest, "512Mi", "InplaceUpdate is not supported for clone"},
+	} {
+		t.Run(tt.key, func(t *testing.T) {
+			request := models.NewSandboxRequest{TemplateID: tt.source, Metadata: map[string]string{tt.key: tt.value}}
+			_, apiErr := ctrl.CreateSandbox(NewRequest(t, nil, request, nil, adminTestUser()))
 			require.NotNil(t, apiErr)
-			assert.Equal(t, http.StatusBadRequest, apiErr.Code)
-			assert.Contains(t, apiErr.Message, "only supported for clone")
-		})
-	}
-}
-
-func TestCreateSandboxWithClone_InplaceUpdateRejected(t *testing.T) {
-	tests := []struct {
-		name        string
-		inplace     models.InplaceUpdateExtension
-		expectError string
-	}{
-		{
-			name: "image update rejected",
-			inplace: models.InplaceUpdateExtension{
-				Image: "nginx:latest",
-			},
-			expectError: "InplaceUpdate is not supported for clone",
-		},
-		{
-			name: "memory resize rejected",
-			inplace: models.InplaceUpdateExtension{
-				Resources: &models.InplaceUpdateResourcesExtension{
-					Requests: corev1.ResourceList{
-						corev1.ResourceMemory: resource.MustParse("512Mi"),
-					},
-				},
-			},
-			expectError: "InplaceUpdate is not supported for clone",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			ctrl := &Controller{}
-			request := models.NewSandboxRequest{
-				TemplateID: "test-checkpoint",
-				Extensions: models.NewSandboxRequestExtension{
-					InplaceUpdate: tt.inplace,
-					CSIMount:      models.CSIMountExtension{MountConfigs: []v1alpha1.CSIMountConfig{{PvName: "test-pv", MountPath: "/data"}}},
-				},
-			}
-			user := &models.CreatedTeamAPIKey{ID: uuid.New(), Name: "test-user"}
-
-			_, apiErr := ctrl.createSandboxWithClone(context.Background(), request, user, "", nil)
-			require.NotNil(t, apiErr)
-			assert.Equal(t, http.StatusBadRequest, apiErr.Code)
-			assert.Contains(t, apiErr.Message, tt.expectError)
+			require.Equal(t, http.StatusBadRequest, apiErr.Code)
+			require.Equal(t, tt.want, apiErr.Message)
 		})
 	}
 }
 
 // TestCreateSandboxWithClone_Naming asserts that Extensions.Name and
 // Extensions.GenerateName flow through the controller into the
-// CloneSandboxOptions and onto the resulting Sandbox ObjectMeta.
+// CreateSandboxOptions and onto the resulting Sandbox ObjectMeta.
 func TestCreateSandboxWithClone_Naming(t *testing.T) {
 	controller, _, teardown := setupWithQuota(t, nil, true)
 	defer teardown()
@@ -440,9 +383,14 @@ func TestCreateSandboxWithClone_Naming(t *testing.T) {
 			request := models.NewSandboxRequest{
 				TemplateID: "cp-id",
 				Timeout:    600,
-				Extensions: tt.ext,
+				Metadata:   map[string]string{},
 			}
-			_, apiErr := controller.createSandboxWithClone(t.Context(), request, user, "", nil)
+			if tt.ext.Name != "" {
+				request.Metadata[models.ExtensionKeySandboxName] = tt.ext.Name
+			} else {
+				request.Metadata[models.ExtensionKeySandboxGenerateName] = tt.ext.GenerateName
+			}
+			_, apiErr := controller.CreateSandbox(NewRequest(t, nil, request, nil, user))
 			require.Nil(t, apiErr)
 			assert.Equal(t, tt.expectName, capturedName, "ObjectMeta.Name should reflect Extensions.Name")
 			assert.Equal(t, tt.expectGenerateName, capturedGenerateName, "ObjectMeta.GenerateName should reflect Extensions.GenerateName")
@@ -452,7 +400,7 @@ func TestCreateSandboxWithClone_Naming(t *testing.T) {
 	t.Run("clone persists network and native profile annotations", func(t *testing.T) {
 		const profile = `{"tcpRules":[{"name":"deny-ssh","match":[{"ports":[22]}],"action":"Deny"}]}`
 		_, apiErr := controller.CreateSandbox(NewRequest(t, nil, models.NewSandboxRequest{
-			TemplateID:          "cp-id",
+			TemplateID:          "cp-id:default",
 			AllowInternetAccess: ptr.To(false),
 			Metadata:            map[string]string{securityProfileMetadataKey: profile},
 		}, nil, user))
@@ -810,7 +758,7 @@ func TestMergeVolumeMounts(t *testing.T) {
 	tests := []struct {
 		name        string
 		body        string
-		wantConfigs []agentsv1alpha1.CSIMountConfig
+		wantConfigs []models.CSIMountConfig
 		expectError string
 		errorCode   int
 	}{
@@ -823,7 +771,7 @@ func TestMergeVolumeMounts(t *testing.T) {
 					{"name":"model-weights","path":"/models"}
 				]
 			}`,
-			wantConfigs: []agentsv1alpha1.CSIMountConfig{
+			wantConfigs: []models.CSIMountConfig{
 				{PvName: "pv-data-001", MountPath: "/data"},
 				{PvName: "pv-models-002", MountPath: "/models"},
 			},
@@ -841,7 +789,7 @@ func TestMergeVolumeMounts(t *testing.T) {
 					{"name":"model-weights","path":"/volume-path"}
 				]
 			}`,
-			wantConfigs: []agentsv1alpha1.CSIMountConfig{
+			wantConfigs: []models.CSIMountConfig{
 				{PvName: "oss-pv-sandbox-system", MountPath: "/data-oss", SubPath: "data-subPath"},
 				{PvName: "pv-models-002", MountPath: "/volume-path"},
 			},
@@ -856,7 +804,7 @@ func TestMergeVolumeMounts(t *testing.T) {
 					{"name":"model-weights","path":"/models"}
 				]
 			}`,
-			wantConfigs: []agentsv1alpha1.CSIMountConfig{
+			wantConfigs: []models.CSIMountConfig{
 				{PvName: "metadata-pv", MountPath: "/data", SubPath: "sub", ReadOnly: true},
 				{PvName: "pv-models-002", MountPath: "/models"},
 			},
@@ -870,7 +818,7 @@ func TestMergeVolumeMounts(t *testing.T) {
 					{"name":"harness-data","path":"/data"}
 				]
 			}`,
-			wantConfigs: []agentsv1alpha1.CSIMountConfig{
+			wantConfigs: []models.CSIMountConfig{
 				{PvName: "pv-data-001", MountPath: "/data", SubPath: "sub", ReadOnly: true},
 			},
 		},
@@ -884,7 +832,7 @@ func TestMergeVolumeMounts(t *testing.T) {
 					{"name":"model-weights","path":"/extra"}
 				]
 			}`,
-			wantConfigs: []agentsv1alpha1.CSIMountConfig{
+			wantConfigs: []models.CSIMountConfig{
 				{PvName: "pv-data-001", MountPath: "/data"},
 				{PvName: "metadata-pv", MountPath: "/models"},
 				{PvName: "pv-models-002", MountPath: "/extra"},
@@ -1167,14 +1115,14 @@ func TestCreateSandboxWaitsForEitherSource(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			controller, client, teardown := Setup(t)
 			defer teardown()
-			instance := controller.manager.GetInfra().(*sandboxcr.Infra)
+			instance := getTestBackend(controller)
 			// Exercise the real cache lookup with an indexed fake store.
 			instance.Cache = &templateLookupTestCache{
 				Provider: instance.Cache.(*cachetest.Cache).Cache, templateErr: tt.templateErr, checkpointErr: tt.checkpointErr,
 				block: tt.block,
 			}
 			if tt.build {
-				newCatalogFixture(t, client, controller.templateNamespace(adminTestUser()), templateID, "st-01234567890123456789", v1alpha1.SandboxTemplatePhaseReady, 100, nil)
+				newCatalogFixture(t, client, controller.templateNamespace(adminTestUser()), templateID, uuid.NewString(), v1alpha1.SandboxTemplatePhaseReady, 100, nil)
 			}
 			synctest.Test(t, func(t *testing.T) {
 				publish := func() {
@@ -1279,11 +1227,13 @@ func TestCreateSandbox_TopLevelLookupErrors(t *testing.T) {
 			fakeQuota := &fakeQuotaManager{}
 			controller, client, teardown := SetupWithQuota(t, fakeQuota)
 			defer teardown()
-			instance := controller.manager.GetInfra().(*sandboxcr.Infra)
+			instance := getTestBackend(controller)
+			original := instance.Cache
 			lookupCache := &templateLookupTestCache{
-				Provider: instance.Cache, templateErr: tt.templateErr, checkpointErr: tt.checkpointErr,
+				Provider: original, templateErr: tt.templateErr, checkpointErr: tt.checkpointErr,
 			}
 			instance.Cache = lookupCache
+			t.Cleanup(func() { instance.Cache = original })
 			user := quotaLimitedUser([]quotaspec.QuotaLimit{{
 				Dimension: quotaspec.DimLimitsCPU,
 				Scope:     quotaspec.ScopeRunning,

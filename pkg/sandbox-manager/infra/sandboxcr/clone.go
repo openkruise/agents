@@ -26,7 +26,6 @@ import (
 	"strings"
 	"time"
 
-	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
@@ -40,17 +39,18 @@ import (
 	infracache "github.com/openkruise/agents/pkg/cache"
 	cacheutils "github.com/openkruise/agents/pkg/cache/utils"
 	"github.com/openkruise/agents/pkg/identity"
+	"github.com/openkruise/agents/pkg/lifecycle"
 	"github.com/openkruise/agents/pkg/lifecycle/claim"
-	"github.com/openkruise/agents/pkg/sandbox-manager/config"
+	"github.com/openkruise/agents/pkg/lifecycle/pool"
 	"github.com/openkruise/agents/pkg/sandbox-manager/consts"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/sandboxid"
 	"github.com/openkruise/agents/pkg/sandboxtemplate"
-	"github.com/openkruise/agents/pkg/templatebuild"
 	"github.com/openkruise/agents/pkg/tracing"
 	"github.com/openkruise/agents/pkg/utils"
 	"github.com/openkruise/agents/pkg/utils/runtime"
+	"github.com/openkruise/agents/pkg/utils/runtime/config"
 
 	"go.opentelemetry.io/otel/attribute"
 )
@@ -61,27 +61,27 @@ var (
 	DefaultCreateCheckpoint         = createCheckpoint
 )
 
-func ValidateAndInitCloneOptions(opts infra.CloneSandboxOptions) (infra.CloneSandboxOptions, error) {
+func ValidateAndInitCloneOptions(opts infra.CreateSandboxOptions) (infra.CreateSandboxOptions, error) {
 	if opts.User == "" {
-		return infra.CloneSandboxOptions{}, fmt.Errorf("user is required")
+		return infra.CreateSandboxOptions{}, fmt.Errorf("user is required")
 	}
-	if opts.CheckPointID == "" {
-		return infra.CloneSandboxOptions{}, fmt.Errorf("checkpoint id is required")
+	if opts.Source == "" {
+		return infra.CreateSandboxOptions{}, fmt.Errorf("checkpoint id is required")
 	}
 	if err := validateUserMetadata(opts.Metadata, opts.OpenKruise.Labels); err != nil {
-		return infra.CloneSandboxOptions{}, err
+		return infra.CreateSandboxOptions{}, err
 	}
 	if err := validateLifecycleTimeout(opts.Lifecycle.RelativeTimeout); err != nil {
-		return infra.CloneSandboxOptions{}, err
+		return infra.CreateSandboxOptions{}, err
 	}
 	if opts.OpenKruise.Name != "" && opts.OpenKruise.GenerateName != "" {
-		return infra.CloneSandboxOptions{}, fmt.Errorf("name and generateName are mutually exclusive")
+		return infra.CreateSandboxOptions{}, fmt.Errorf("name and generateName are mutually exclusive")
 	}
 	if opts.WaitReadyTimeout <= 0 {
-		opts.WaitReadyTimeout = consts.DefaultWaitReadyTimeout
+		opts.WaitReadyTimeout = lifecycle.DefaultWaitReadyTimeout
 	}
-	if opts.CloneTimeout <= 0 {
-		opts.CloneTimeout = DefaultCloneTimeout
+	if opts.CreateTimeout <= 0 {
+		opts.CreateTimeout = DefaultCloneTimeout
 	}
 	if opts.OpenKruise.ReserveFailedSandboxFor == nil {
 		opts.OpenKruise.ReserveFailedSandboxFor = ptr.To(claim.DefaultReserveFailedSandboxFor)
@@ -96,15 +96,15 @@ func ValidateAndInitCheckpointOptions(opts infra.CreateCheckpointOptions) infra.
 	return opts
 }
 
-func (i *Infra) cloneSandbox(ctx context.Context, opts infra.CloneSandboxOptions,
-	mounts requestMounts, network *createNetworkPolicy) (cloned infra.Sandbox, metrics CloneAttemptMetrics, err error) {
+func (i *Infra) tryCloneSandbox(ctx context.Context, opts createOptions,
+	mounts requestMounts, network *createNetworkPolicy) (cloned *Sandbox, metrics CloneAttemptMetrics, err error) {
 	ctx, span := tracing.StartManagerSpan(ctx, tracing.SpanInfraCloneSandbox,
-		attribute.String(tracing.AttrCloneCheckpointID, opts.CheckPointID),
+		attribute.String(tracing.AttrCloneCheckpointID, opts.Source),
 	)
 	// Keep the closure: a direct defer tracing.EndSpan(ctx, span, err) would
 	// evaluate err while still nil and record every failure as success.
 	defer func() { tracing.EndSpan(ctx, span, err) }()
-	log := klog.FromContext(ctx).WithValues("checkpointID", opts.CheckPointID)
+	log := klog.FromContext(ctx).WithValues("checkpointID", opts.Source)
 	cache := i.Cache
 
 	select {
@@ -122,10 +122,9 @@ func (i *Infra) cloneSandbox(ctx context.Context, opts infra.CloneSandboxOptions
 	log = log.WithValues("template", klog.KObj(tmpl), "checkpoint", klog.KObj(cp))
 
 	// Step 2: block on the create rate limiter so a single Infra.createLimiter
-	// gates both claim and clone create traffic. Unlike newSandboxFromSandboxSet
-	// (which uses Allow() and fails fast with a retriable error), clone blocks
-	// here because the lookup above already proved this attempt is worth doing.
-	if metrics, err = i.waitCloneCreateLimiter(ctx, opts.CheckPointID, metrics); err != nil {
+	// gates both claim and clone create traffic. Clone waits because the
+	// checkpoint lookup already confirmed this attempt is worth doing.
+	if metrics, err = i.waitCloneCreateLimiter(ctx, opts.Source, metrics); err != nil {
 		return nil, metrics, err
 	}
 
@@ -154,14 +153,8 @@ func (i *Infra) cloneSandbox(ctx context.Context, opts infra.CloneSandboxOptions
 		return nil, metrics, err
 	}
 	lockString := utils.NewLockString()
-	if admission := opts.Admission; admission != nil && admission.Acquire != nil {
-		if err := admission.Acquire(ctx, lockString, sbx.GetResource()); err != nil {
-			log.Error(err, "failed to acquire sandbox admission", "lockString", lockString)
-			return nil, metrics, err
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		claim.ReleaseAdmission(ctx, opts.Admission, lockString)
+	admission := opts.Admission
+	if err := claim.AcquireAdmission(klog.NewContext(ctx, log), admission, lockString, sbx.Spec.Template); err != nil {
 		return nil, metrics, err
 	}
 	utils.LockSandbox(sbx.Sandbox, lockString, opts.User)
@@ -169,7 +162,7 @@ func (i *Infra) cloneSandbox(ctx context.Context, opts infra.CloneSandboxOptions
 	created, metrics, err = createPreparedSandbox(ctx, opts, sbx, cache, metrics)
 	if err != nil {
 		if claim.IsSandboxWriteRejected(err) {
-			claim.ReleaseAdmission(ctx, opts.Admission, lockString)
+			claim.ReleaseAdmission(ctx, admission, lockString)
 		}
 		// Preserve the explicit-name collision mapping in buildCloneError.
 		if opts.OpenKruise.Name != "" && apierrors.IsAlreadyExists(err) {
@@ -179,7 +172,7 @@ func (i *Infra) cloneSandbox(ctx context.Context, opts infra.CloneSandboxOptions
 	}
 	sbx = created
 	defer func() {
-		err = clearFailedSandbox(ctx, created, err, opts.OpenKruise.ReserveFailedSandboxFor, opts.Admission, lockString)
+		err = clearFailedSandbox(ctx, created, err, opts.OpenKruise.ReserveFailedSandboxFor, admission, lockString)
 		err = cloneErrorAfterCreate(err, opts.OpenKruise.Name, created)
 	}()
 
@@ -256,7 +249,7 @@ func (i *Infra) cloneSandbox(ctx context.Context, opts infra.CloneSandboxOptions
 	// csiMount was resolved once before create; only the mount happens here.
 	if csiMount != nil {
 		log.Info("starting to perform csi mount")
-		metrics.CSIMount, err = traceCSIMounts(ctx, sbx.Sandbox, *csiMount, rtOpts...)
+		metrics.CSIMount, err = claim.TraceCSIMounts(ctx, sbx.Sandbox, *csiMount, rtOpts...)
 		metrics.Total += metrics.CSIMount
 		if err != nil {
 			log.Error(err, "failed to perform csi mount")
@@ -283,22 +276,22 @@ func cloneErrorAfterCreate(err error, name string, created *Sandbox) error {
 
 // findCheckpointAndTemplateById reads a Build artifact or a legacy checkpoint
 // from the cache. The legacy companion template lookup can use the API server.
-func findCheckpointAndTemplateById(ctx context.Context, opts infra.CloneSandboxOptions, cache infracache.Provider, metrics CloneAttemptMetrics) (*v1alpha1.SandboxTemplate, *v1alpha1.Checkpoint, CloneAttemptMetrics, error) {
-	log := klog.FromContext(ctx).WithValues("checkpointID", opts.CheckPointID, "step", "1.findCheckpointAndTemplate")
+func findCheckpointAndTemplateById(ctx context.Context, opts createOptions, cache infracache.Provider, metrics CloneAttemptMetrics) (*v1alpha1.SandboxTemplate, *v1alpha1.Checkpoint, CloneAttemptMetrics, error) {
+	log := klog.FromContext(ctx).WithValues("checkpointID", opts.Source, "step", "1.findCheckpointAndTemplate")
 	start := time.Now()
 
 	var template *v1alpha1.SandboxTemplate
 	var checkpoint *v1alpha1.Checkpoint
 	var err error
-	if build := opts.TemplateBuild; build != nil {
+	if build := opts.build; build != nil {
 		log = log.WithValues("buildID", build.BuildID)
-		template, checkpoint, err = getTemplateBuildCheckpoint(ctx, cache, opts)
+		template, checkpoint, err = getTemplateBuildCheckpoint(ctx, cache, build)
 	} else {
-		template, checkpoint, err = getLegacyTemplateAndCheckpoint(ctx, cache, opts.Namespace, opts.CheckPointID)
+		template, checkpoint, err = getLegacyTemplateAndCheckpoint(ctx, cache, opts.Namespace, opts.Source)
 		// A checkpoint can disappear between the initial lookup and clone.
 		// Preserve NotFound regardless of when it disappears.
 		if errors.Is(err, infracache.ErrCheckpointNotFound) {
-			err = managererrors.WrapError(managererrors.ErrorNotFound, err, "checkpoint %s not found", opts.CheckPointID)
+			err = managererrors.WrapError(managererrors.ErrorNotFound, err, "checkpoint %s not found", opts.Source)
 		}
 	}
 	if err != nil {
@@ -342,10 +335,8 @@ func findCheckpointForDelete(ctx context.Context, cache infracache.Provider, nam
 
 // waitCloneCreateLimiter blocks on i.createLimiter (when set) and records
 // the wait cost in metrics so callers see it under metrics.Wait / metrics.Total.
-// The limiter itself is the same Infra.createLimiter used by
-// newSandboxFromSandboxSet, so claim and clone share one rate-limit choke
-// point; the gating style differs (blocking Wait here vs non-blocking Allow
-// there) and callers should not assume identical back-pressure semantics.
+// TryClaimSandbox uses the same limiter with a non-blocking Allow and retries
+// when the budget is exhausted.
 func (i *Infra) waitCloneCreateLimiter(ctx context.Context, checkpointID string, metrics CloneAttemptMetrics) (CloneAttemptMetrics, error) {
 	if i.createLimiter == nil {
 		return metrics, nil
@@ -397,10 +388,10 @@ func cloneRuntimeOptions(cp *v1alpha1.Checkpoint, override *infra.InitRuntimeOpt
 	return opts, nil
 }
 
-func prepareSandboxFromCheckpoint(ctx context.Context, opts infra.CloneSandboxOptions,
+func prepareSandboxFromCheckpoint(ctx context.Context, opts createOptions,
 	tmpl *v1alpha1.SandboxTemplate, cp *v1alpha1.Checkpoint, cache infracache.Provider,
 	mounts requestMounts, network *createNetworkPolicy) (*Sandbox, *config.InitRuntimeOptions, error) {
-	log := klog.FromContext(ctx).WithValues("checkpointID", opts.CheckPointID, "step", "3.prepareSandboxFromCheckpoint")
+	log := klog.FromContext(ctx).WithValues("checkpointID", opts.Source, "step", "3.prepareSandboxFromCheckpoint")
 	initRuntimeOpts, err := cloneRuntimeOptions(cp, opts.InitRuntime, opts.AccessToken)
 	if err != nil {
 		log.Error(err, "failed to get init runtime request")
@@ -424,12 +415,12 @@ func prepareSandboxFromCheckpoint(ctx context.Context, opts infra.CloneSandboxOp
 	requestJWTAuth, requestJWTAuthProvided := opts.Metadata[identity.AnnotationEnableJwtAuth]
 	RestoreAnnotationsFromCheckpoint(cp, sbx.Sandbox)
 
-	// A direct snapshot ID (TemplateBuild == nil) uses the Checkpoint's same-named
+	// A direct snapshot ID uses the Checkpoint's same-named
 	// companion SandboxTemplate to populate the clone's inline template. Do not
 	// record the companion as the baseline: deleting the Checkpoint also deletes it.
 	// A template name or Build ID that resolves to a Build Version with a Checkpoint
-	// (TemplateBuild != nil) uses that Version as the baseline. Keep its reference.
-	if opts.TemplateBuild == nil {
+	// uses that Version as the baseline. Keep its reference.
+	if opts.build == nil {
 		delete(sbx.Annotations, v1alpha1.AnnotationSandboxTemplate)
 	}
 
@@ -451,8 +442,8 @@ func prepareSandboxFromCheckpoint(ctx context.Context, opts infra.CloneSandboxOp
 	return sbx, initRuntimeOpts, nil
 }
 
-func createPreparedSandbox(ctx context.Context, opts infra.CloneSandboxOptions, sbx *Sandbox, cache infracache.Provider, metrics CloneAttemptMetrics) (*Sandbox, CloneAttemptMetrics, error) {
-	log := klog.FromContext(ctx).WithValues("checkpointID", opts.CheckPointID, "step", "3.createSandboxFromCheckpoint")
+func createPreparedSandbox(ctx context.Context, opts createOptions, sbx *Sandbox, cache infracache.Provider, metrics CloneAttemptMetrics) (*Sandbox, CloneAttemptMetrics, error) {
+	log := klog.FromContext(ctx).WithValues("checkpointID", opts.Source, "step", "3.createSandboxFromCheckpoint")
 	start := time.Now()
 	log.Info("creating new sandbox from checkpoint")
 	created, err := DefaultCreateSandbox(ctx, sbx.Sandbox, cache.GetClient())
@@ -469,10 +460,10 @@ func createPreparedSandbox(ctx context.Context, opts infra.CloneSandboxOptions, 
 }
 
 // cloneWaitSandboxReady waits for the sandbox to be ready
-func cloneWaitSandboxReady(ctx context.Context, sbx *Sandbox, opts infra.CloneSandboxOptions, cache infracache.Provider, metrics CloneAttemptMetrics) (CloneAttemptMetrics, error) {
-	log := klog.FromContext(ctx).WithValues("checkpointID", opts.CheckPointID, "step", "4.waitSandboxReady")
+func cloneWaitSandboxReady(ctx context.Context, sbx *Sandbox, opts createOptions, cache infracache.Provider, metrics CloneAttemptMetrics) (CloneAttemptMetrics, error) {
+	log := klog.FromContext(ctx).WithValues("checkpointID", opts.Source, "step", "4.waitSandboxReady")
 	var err error
-	var creation *infra.SandboxCreationResult
+	var creation *claim.SandboxCreationResult
 	metrics.WaitReady, creation, err = waitForSandboxReady(ctx, sbx, opts.WaitReadyTimeout, cache, true)
 	if creation != nil {
 		metrics.CreationResults = append(metrics.CreationResults, *creation)
@@ -486,8 +477,8 @@ func cloneWaitSandboxReady(ctx context.Context, sbx *Sandbox, opts infra.CloneSa
 }
 
 // cloneReInitRuntime re-initializes the runtime if needed
-func cloneReInitRuntime(ctx context.Context, sbx *Sandbox, opts infra.CloneSandboxOptions, initRuntimeOpts *config.InitRuntimeOptions, metrics CloneAttemptMetrics, rtOpts ...runtime.Option) (CloneAttemptMetrics, error) {
-	log := klog.FromContext(ctx).WithValues("checkpointID", opts.CheckPointID, "step", "5.reInitRuntime")
+func cloneReInitRuntime(ctx context.Context, sbx *Sandbox, opts createOptions, initRuntimeOpts *config.InitRuntimeOptions, metrics CloneAttemptMetrics, rtOpts ...runtime.Option) (CloneAttemptMetrics, error) {
+	log := klog.FromContext(ctx).WithValues("checkpointID", opts.Source, "step", "5.reInitRuntime")
 	if initRuntimeOpts == nil {
 		return metrics, nil
 	}
@@ -522,80 +513,39 @@ func pauseResumeLifecycle(lifecycle *v1alpha1.SandboxLifecycle) *v1alpha1.Sandbo
 	}
 }
 
-// stripPodIdentityLabels drops controller-owned pod identity labels from a pod
-// template. They describe the sandbox a template was captured from, so neither a
-// checkpoint nor a clone may carry them: the sandbox controller stamps the
-// target's own identity when it creates the Pod. A nil template is a no-op.
-func stripPodIdentityLabels(tmpl *corev1.PodTemplateSpec) {
-	if tmpl == nil {
-		return
-	}
-	for k := range tmpl.Labels {
-		if v1alpha1.IsPodIdentityLabel(k) {
-			delete(tmpl.Labels, k)
-		}
-	}
-}
-
-// cloneTemplateMetadata derives the initial metadata and the logical template
-// name. The annotation keeps the concrete Version name for Build deliveries.
-func cloneTemplateMetadata(opts infra.CloneSandboxOptions, tmpl *v1alpha1.SandboxTemplate) (metav1.ObjectMeta, string) {
+// Build deliveries keep the manager scope but never inherit the worker ID.
+func templateMetadata(tmpl *v1alpha1.SandboxTemplate, build *buildRef) metav1.ObjectMeta {
 	meta := metav1.ObjectMeta{
 		Namespace:   tmpl.Namespace,
-		Labels:      map[string]string{},
-		Annotations: map[string]string{},
+		Annotations: map[string]string{v1alpha1.AnnotationSandboxTemplate: tmpl.Name},
 	}
-	templateName, prefix := tmpl.Name, opts.CheckPointID
-	if build := opts.TemplateBuild; build != nil {
-		templateName = build.Name
-		prefix = "sbx-" + strings.TrimPrefix(build.BuildID, templatebuild.IDPrefix)
-		maps.Copy(meta.Labels, tmpl.Labels)
-		delete(meta.Labels, v1alpha1.LabelTemplateName)
-		delete(meta.Labels, sandboxid.LabelKey)
+	if build == nil {
+		meta.Labels = map[string]string{v1alpha1.LabelSandboxTemplate: tmpl.Name}
+		return meta
 	}
-	switch {
-	case opts.OpenKruise.Name != "":
-		meta.Name = opts.OpenKruise.Name
-	case opts.OpenKruise.GenerateName != "":
-		meta.GenerateName = opts.OpenKruise.GenerateName
-	default:
-		// Derive the prefix from the source ID to bound repeated clone names.
-		meta.GenerateName = prefix + "-"
-	}
-	return meta, templateName
+	meta.Labels = maps.Clone(tmpl.Labels)
+	meta.Labels[v1alpha1.LabelSandboxTemplate] = build.Name
+	delete(meta.Labels, v1alpha1.LabelTemplateName)
+	delete(meta.Labels, sandboxid.LabelKey)
+	// Leave room for the namespace and port in native Sandbox hostnames.
+	meta.GenerateName = fmt.Sprintf("sbx-%.20s-", strings.ReplaceAll(build.BuildID, "-", ""))
+	return meta
 }
 
-// newSandboxFromTemplate returns a Sandbox object whose annotations and labels are not nil.
-func newSandboxFromTemplate(opts infra.CloneSandboxOptions, tmpl *v1alpha1.SandboxTemplate, cache infracache.Provider) (*Sandbox, error) {
-	tmplCopy := tmpl.DeepCopy()
-	// Drop controller-owned pod identity labels inherited from the checkpointed
-	// template: they describe the source sandbox, not this clone, and an older
-	// server could persist an unresolved (empty) sandbox name there. The
-	// sandbox controller stamps the clone's own identity when creating the Pod.
-	stripPodIdentityLabels(tmplCopy.Spec.Template)
-	meta, templateName := cloneTemplateMetadata(opts, tmplCopy)
-	sbx := AsSandbox(&v1alpha1.Sandbox{
-		ObjectMeta: meta,
-		Spec: v1alpha1.SandboxSpec{
-			PersistentContents: tmplCopy.Spec.PersistentContents,
-			Runtimes:           tmplCopy.Spec.Runtimes,
-			// Pause behavior travels with the template. A clone that dropped these
-			// would keep running forever while its source sandbox auto-pauses, so
-			// every field the template carries about pausing is copied here.
-			PauseStrategy:   tmplCopy.Spec.PauseStrategy,
-			Probes:          tmplCopy.Spec.Probes,
-			AutoPausePolicy: tmplCopy.Spec.AutoPausePolicy,
-			Lifecycle:       tmplCopy.Spec.Lifecycle,
-			EmbeddedSandboxTemplate: v1alpha1.EmbeddedSandboxTemplate{
-				Template:             tmplCopy.Spec.Template,
-				VolumeClaimTemplates: tmplCopy.Spec.VolumeClaimTemplates,
-			},
-		},
-	}, cache)
+func newSandboxFromTemplate(opts createOptions, tmpl *v1alpha1.SandboxTemplate, cache infracache.Provider) (*Sandbox, error) {
+	sbx := AsSandbox(pool.NewSandboxFromTemplate(tmpl, templateMetadata(tmpl, opts.build)), cache)
+	switch {
+	case opts.OpenKruise.Name != "":
+		sbx.Name, sbx.GenerateName = opts.OpenKruise.Name, ""
+	case opts.OpenKruise.GenerateName != "":
+		sbx.GenerateName = opts.OpenKruise.GenerateName
+	case opts.build == nil:
+		sbx.GenerateName = opts.Source + "-"
+	}
 	inputs := createInputs{
 		metadata:        opts.Metadata,
 		labels:          opts.OpenKruise.Labels,
-		returnSandboxIP: opts.ReturnSandboxIP,
+		returnSandboxIP: opts.OpenKruise.ReturnSandboxIP,
 		lifecycle:       opts.Lifecycle,
 		generateID:      opts.GenerateID,
 	}
@@ -603,23 +553,15 @@ func newSandboxFromTemplate(opts infra.CloneSandboxOptions, tmpl *v1alpha1.Sandb
 		return nil, claim.TerminalMutationError{Stage: "assign clone identity", Err: err}
 	}
 	setMemoryPersistence(sbx, opts.MemoryPersistence)
-	labels := sbx.GetLabels()
-	delete(labels, v1alpha1.LabelSandboxClaimMethod)
-	labels[v1alpha1.LabelSandboxTemplate] = templateName
-	labels[v1alpha1.LabelSandboxIsClaimed] = v1alpha1.True
+	delete(sbx.Labels, v1alpha1.LabelSandboxClaimMethod)
+	sbx.Labels[v1alpha1.LabelSandboxIsClaimed] = v1alpha1.True
 	// A clone is delivered straight to its caller, so the cloning control plane owns
 	// the new instance and exposes its operation metrics.
-	labels[v1alpha1.LabelSandboxSource] = ControlPlaneSourceOrDefault(opts.ControlPlaneSource)
-	sbx.SetLabels(labels)
+	sbx.Labels[v1alpha1.LabelSandboxSource] = v1alpha1.SandboxSourceE2B
 
-	annotations := sbx.GetAnnotations()
-	annotations[v1alpha1.AnnotationOwner] = opts.User
-	annotations[v1alpha1.AnnotationClaimTime] = time.Now().Format(time.RFC3339)
-	annotations[v1alpha1.AnnotationSandboxTemplate] = tmplCopy.Name
-	if opts.CheckPointID != "" {
-		annotations[v1alpha1.AnnotationRestoreFrom] = opts.CheckPointID
-	}
-	sbx.SetAnnotations(annotations)
+	sbx.Annotations[v1alpha1.AnnotationOwner] = opts.User
+	sbx.Annotations[v1alpha1.AnnotationClaimTime] = time.Now().Format(time.RFC3339)
+	sbx.Annotations[v1alpha1.AnnotationRestoreFrom] = opts.Source
 
 	return sbx, nil
 }
@@ -726,7 +668,7 @@ func CreateCheckpoint(ctx context.Context, sbx *v1alpha1.Sandbox, cache infracac
 	// sbx usually comes from an informer cache that may be read without deep
 	// copying.
 	podTemplate := sbx.Spec.Template.DeepCopy()
-	stripPodIdentityLabels(podTemplate)
+	pool.StripPodIdentityLabels(podTemplate)
 	tmpl := &v1alpha1.SandboxTemplate{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      cp.Name,

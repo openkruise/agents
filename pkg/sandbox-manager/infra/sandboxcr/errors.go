@@ -44,6 +44,13 @@ func managerErrorFromClaim(err error) error {
 	return managererrors.WrapError(managererrors.ErrorCode(cErr.Code), err, "%s", cErr.Message)
 }
 
+func lifecycleTaskError(err error) error {
+	if errors.Is(err, cacheutils.ErrWaitTaskConflict) {
+		return managererrors.WrapError(managererrors.ErrorOperationInProgress, err, "%v", err)
+	}
+	return err
+}
+
 // sandboxWaitTimeoutError classifies a wait-task timeout with the sandbox action
 // that did not complete. Classifying and wording it here keeps the HTTP layer on
 // manager error codes alone instead of recognizing cache-level wait types. The

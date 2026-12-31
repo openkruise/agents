@@ -35,7 +35,6 @@ import (
 	sandboxmanager "github.com/openkruise/agents/pkg/sandbox-manager"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
-	"github.com/openkruise/agents/pkg/sandbox-manager/infra/sandboxcr"
 	"github.com/openkruise/agents/pkg/servers/e2b/models"
 )
 
@@ -520,18 +519,21 @@ type commonPolicyBackend struct {
 
 func (b *commonPolicyBackend) Build() infra.Infrastructure { return b }
 
-func (b *commonPolicyBackend) ClaimSandbox(ctx context.Context, opts infra.ClaimSandboxOptions) (infra.Sandbox, infra.ClaimMetrics, error) {
+func (b *commonPolicyBackend) CreateSandbox(ctx context.Context, opts infra.CreateSandboxOptions) (infra.Sandbox, error) {
 	if opts.OpenKruise.SecurityProfile != nil {
-		return nil, infra.ClaimMetrics{}, managererrors.NewError(managererrors.ErrorBadRequest, "OpenKruise network extensions are not supported by this backend")
+		return nil, managererrors.NewError(managererrors.ErrorBadRequest, "OpenKruise network extensions are not supported by this backend")
 	}
 	b.network = opts.Network
 	opts.Network = nil
-	sbx, metrics, err := b.Infrastructure.ClaimSandbox(ctx, opts)
+	sbx, err := b.Infrastructure.CreateSandbox(ctx, opts)
 	if err != nil {
-		return nil, metrics, err
+		return nil, err
 	}
 	b.sandbox.Sandbox = sbx
-	return b.sandbox, metrics, nil
+	if b.network != nil {
+		b.sandbox.policy = *b.network
+	}
+	return b.sandbox, nil
 }
 
 func (b *commonPolicyBackend) GetSandbox(_ context.Context, opts infra.GetSandboxOptions) (infra.Sandbox, error) {
@@ -552,10 +554,6 @@ func (s *commonPolicySandbox) SelectNetworkPolicy(context.Context) (*infra.Sandb
 	return &infra.SandboxNetworkConfig{AllowOut: s.policy.AllowOut, DenyOut: s.policy.DenyOut}, nil
 }
 
-func (s *commonPolicySandbox) CreateNetworkPolicy(ctx context.Context, policy infra.SandboxNetworkConfig) error {
-	return s.UpdateNetworkPolicy(ctx, policy)
-}
-
 func (s *commonPolicySandbox) UpdateNetworkPolicy(_ context.Context, policy infra.SandboxNetworkConfig) error {
 	if s.writeErr != nil {
 		return s.writeErr
@@ -571,7 +569,7 @@ func TestE2BNetworkWithCommonPolicyBackend(t *testing.T) {
 	defer CreateSandboxPool(t, fixture, template, 1)()
 	user := adminTestUser()
 	backend := &commonPolicyBackend{
-		Infrastructure: fixture.manager.GetInfra(),
+		Infrastructure: getTestBackend(fixture),
 		sandbox:        &commonPolicySandbox{},
 	}
 	manager, err := sandboxmanager.NewSandboxManagerBuilder(fixture.mgrOpts).
@@ -590,14 +588,14 @@ func TestE2BNetworkWithCommonPolicyBackend(t *testing.T) {
 	}, backend.sandbox.policy)
 	require.NotNil(t, backend.network)
 	require.Equal(t, backend.sandbox.policy, *backend.network)
-	resourceName := backend.sandbox.GetGroup() + "/" + backend.sandbox.GetName()
+	resourceName := backend.sandbox.GetNamespace() + "/" + backend.sandbox.GetName()
 	require.Equal(t, resourceName, created.Body.Metadata[models.MetadataKeySandboxResource])
 	params := map[string]string{"sandboxID": created.Body.SandboxID}
 
 	_, apiErr = ctrl.UpdateSandboxNetwork(NewRequest(t, nil, json.RawMessage(`{"rules":{"example.com":[{"transform":{"headers":{"X-Test":"value"}}}]}}`), params, user))
 	require.Nil(t, apiErr)
 	require.Equal(t, map[string]map[string]string{"example.com": {"x-test": "value"}}, backend.sandbox.policy.HeaderRules)
-	require.Equal(t, []infra.GetSandboxOptions{{SandboxID: created.Body.SandboxID}}, backend.lookups)
+	require.Equal(t, []infra.GetSandboxOptions{{SandboxID: created.Body.SandboxID, User: user.ID.String()}}, backend.lookups)
 	described, apiErr := ctrl.DescribeSandbox(NewRequest(t, nil, nil, params, user))
 	require.Nil(t, apiErr)
 	require.Nil(t, described.Body.Network)
@@ -629,7 +627,8 @@ func TestE2BNetworkWithCommonPolicyBackend(t *testing.T) {
 	_, apiErr = ctrl.UpdateSandboxNetwork(NewRequest(t, nil, json.RawMessage(`{}`), params, user))
 	require.NotNil(t, apiErr)
 	require.Equal(t, http.StatusNotFound, apiErr.Code)
-	require.Equal(t, "Cannot get sandbox "+created.Body.SandboxID+": sandbox not found", apiErr.Message)
+	require.Contains(t, apiErr.Message, "policy update: sandbox not found")
+	require.Contains(t, apiErr.Message, "sandboxResource="+resourceName)
 
 	_, apiErr = ctrl.CreateSandbox(NewRequest(t, nil, models.NewSandboxRequest{
 		TemplateID: template, Metadata: map[string]string{securityProfileMetadataKey: "{}"},
@@ -639,60 +638,20 @@ func TestE2BNetworkWithCommonPolicyBackend(t *testing.T) {
 	require.Contains(t, apiErr.Message, "OpenKruise network extensions are not supported")
 }
 
-type policyFailureBackend struct {
-	infra.Infrastructure
-	sandbox infra.Sandbox
-	err     error
-}
-
-func (b *policyFailureBackend) Build() infra.Infrastructure { return b }
-
-func (*policyFailureBackend) HasTemplate(context.Context, infra.HasTemplateOptions) (bool, error) {
-	return true, nil
-}
-
-func (b *policyFailureBackend) ClaimSandbox(context.Context, infra.ClaimSandboxOptions) (infra.Sandbox, infra.ClaimMetrics, error) {
-	return b.sandbox, infra.ClaimMetrics{}, b.err
-}
-
-func (b *policyFailureBackend) CloneSandbox(context.Context, infra.CloneSandboxOptions) (infra.Sandbox, infra.CloneMetrics, error) {
-	return b.sandbox, infra.CloneMetrics{}, b.err
-}
-
 func TestE2BCreateNetworkFailureResourceContext(t *testing.T) {
-	fixture, _, teardown := Setup(t)
-	defer teardown()
-	user := adminTestUser()
 	for _, tc := range []struct {
-		name, wantMessage                 string
-		clone, rejectDelete, earlyFailure bool
+		name        string
+		err         error
+		wantMessage string
 	}{
-		{name: "claim", wantMessage: "Internal: failed to create network policy: policy store unavailable; clean up sandbox: true; sandboxResource=" + Namespace + "/claim"},
-		{name: "clone", clone: true, rejectDelete: true, wantMessage: "Internal: failed to create network policy: policy store unavailable; clean up sandbox: false; sandboxResource=" + Namespace + "/clone"},
-		{name: "failure before delivery", earlyFailure: true, wantMessage: "Internal: failed to claim sandbox: allocation failed"},
+		{"network failure", &managererrors.SandboxNetworkInstallError{
+			Namespace: Namespace, Name: "bound",
+			Err: managererrors.NewError(managererrors.ErrorInternal, "policy store unavailable"),
+		}, "Internal: policy store unavailable; sandboxResource=" + Namespace + "/bound"},
+		{"failure before delivery", managererrors.NewError(managererrors.ErrorInternal, "allocation failed"), "Internal: allocation failed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			backend := &policyFailureBackend{Infrastructure: fixture.manager.GetInfra()}
-			if tc.earlyFailure {
-				backend.err = fmt.Errorf("allocation failed")
-			} else {
-				sbx := CreateClaimedSandboxCR(t, fixture, Namespace, tc.name, "template", user.ID.String(), nil).DeepCopy()
-				if tc.rejectDelete {
-					sbx.UID = "" // Kill refuses to delete without an instance UID.
-				}
-				backend.sandbox = &commonPolicySandbox{Sandbox: sandboxcr.AsSandbox(sbx, getTestCache(fixture)), writeErr: fmt.Errorf("policy store unavailable")}
-			}
-			manager, err := sandboxmanager.NewSandboxManagerBuilder(fixture.mgrOpts).
-				WithCustomInfra(func() (infra.Builder, error) { return backend, nil }).Build()
-			require.NoError(t, err)
-			ctrl := &Controller{manager: manager}
-			request := models.NewSandboxRequest{TemplateID: "template"}
-			create := ctrl.createSandboxWithClaim
-			if tc.clone {
-				create = ctrl.createSandboxWithClone
-			}
-			_, apiErr := create(t.Context(), request, user, fixture.domain, nil)
-			require.NotNil(t, apiErr)
+			apiErr := mapSandboxCreateError(tc.err)
 			require.Equal(t, http.StatusInternalServerError, apiErr.Code)
 			require.Equal(t, tc.wantMessage, apiErr.Message)
 		})

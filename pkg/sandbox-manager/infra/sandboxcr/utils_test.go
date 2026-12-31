@@ -24,109 +24,29 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/lifecycle/claim"
 	"github.com/openkruise/agents/pkg/servers/e2b/models"
 	"github.com/openkruise/agents/pkg/utils/runtime"
 )
 
-func TestSetSandboxCondition(t *testing.T) {
-	tests := []struct {
-		name          string
-		initialSbx    *v1alpha1.Sandbox
-		tp            string
-		status        metav1.ConditionStatus
-		reason        string
-		message       string
-		expectedCond  metav1.Condition
-		expectedCount int
-	}{
-		{
-			name:       "Add new condition",
-			initialSbx: &v1alpha1.Sandbox{},
-			tp:         "Ready",
-			status:     metav1.ConditionTrue,
-			reason:     "PodReady",
-			message:    "Pod is ready",
-			expectedCond: metav1.Condition{
-				Type:   "Ready",
-				Status: metav1.ConditionTrue,
-				Reason: "PodReady",
-			},
-			expectedCount: 1,
-		},
-		{
-			name: "Update existing condition",
-			initialSbx: &v1alpha1.Sandbox{
-				Status: v1alpha1.SandboxStatus{
-					Conditions: []metav1.Condition{
-						{
-							Type:   "Ready",
-							Status: metav1.ConditionFalse,
-							Reason: "PodNotReady",
-						},
-					},
-				},
-			},
-			tp:      "Ready",
-			status:  metav1.ConditionTrue,
-			reason:  "PodReady",
-			message: "Pod is ready",
-			expectedCond: metav1.Condition{
-				Type:   "Ready",
-				Status: metav1.ConditionTrue,
-				Reason: "PodReady",
-			},
-			expectedCount: 1,
-		},
-		{
-			name: "Add condition to existing list",
-			initialSbx: &v1alpha1.Sandbox{
-				Status: v1alpha1.SandboxStatus{
-					Conditions: []metav1.Condition{
-						{
-							Type:   "Initialized",
-							Status: metav1.ConditionTrue,
-						},
-					},
-				},
-			},
-			tp:      "Ready",
-			status:  metav1.ConditionTrue,
-			reason:  "PodReady",
-			message: "Pod is ready",
-			expectedCond: metav1.Condition{
-				Type:   "Ready",
-				Status: metav1.ConditionTrue,
-				Reason: "PodReady",
-			},
-			expectedCount: 2,
-		},
+func SetSandboxCondition(sbx *v1alpha1.Sandbox, tp string, status metav1.ConditionStatus, reason, message string) {
+	now := metav1.Now()
+	for i, condition := range sbx.Status.Conditions {
+		if condition.Type == tp {
+			sbx.Status.Conditions[i].Status = status
+			sbx.Status.Conditions[i].Reason = reason
+			sbx.Status.Conditions[i].Message = message
+			sbx.Status.Conditions[i].LastTransitionTime = now
+			return
+		}
 	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			// Execute test
-			SetSandboxCondition(tt.initialSbx, tt.tp, tt.status, tt.reason, tt.message)
-
-			// Verify results
-			assert.Equal(t, tt.expectedCount, len(tt.initialSbx.Status.Conditions))
-
-			// Find the condition we set
-			var foundCond *metav1.Condition
-			for _, cond := range tt.initialSbx.Status.Conditions {
-				if cond.Type == tt.tp {
-					foundCond = &cond
-					break
-				}
-			}
-
-			assert.NotNil(t, foundCond)
-			assert.Equal(t, tt.expectedCond.Type, foundCond.Type)
-			assert.Equal(t, tt.expectedCond.Status, foundCond.Status)
-			assert.Equal(t, tt.expectedCond.Reason, foundCond.Reason)
-			assert.Equal(t, tt.message, foundCond.Message)
-			assert.False(t, foundCond.LastTransitionTime.IsZero())
-		})
-	}
+	sbx.Status.Conditions = append(sbx.Status.Conditions, metav1.Condition{
+		Type:               tp,
+		Status:             status,
+		Reason:             reason,
+		Message:            message,
+		LastTransitionTime: now,
+	})
 }
 
 func TestGetSandboxCondition(t *testing.T) {
@@ -182,7 +102,7 @@ func TestGetSandboxCondition(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			// Execute test
-			cond := GetSandboxCondition(tt.sbx, tt.tp)
+			cond := claim.GetSandboxCondition(tt.sbx, tt.tp)
 
 			// Verify results
 			assert.Equal(t, tt.expectedCond, cond)
@@ -509,7 +429,7 @@ func TestBuildUserMetadataKeys(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := BuildUserMetadataKeys(tt.labels, tt.annotations)
+			result := claim.BuildUserMetadataKeys(tt.labels, tt.annotations)
 			if tt.expectNil {
 				assert.Nil(t, result)
 				return

@@ -19,24 +19,12 @@ package infra
 import (
 	"context"
 	"errors"
+	"slices"
 	"time"
 
-	storagev1 "k8s.io/api/storage/v1"
-	"k8s.io/apimachinery/pkg/api/resource"
-
-	"github.com/openkruise/agents/pkg/cache"
-	claim "github.com/openkruise/agents/pkg/lifecycle/claim"
+	"github.com/openkruise/agents/pkg/sandboxresource"
 	"github.com/openkruise/agents/pkg/sandboxroute"
 	"github.com/openkruise/agents/pkg/utils/timeout"
-)
-
-// ResourceList and SandboxResource are neutral, backend-independent resource
-// summaries defined once in pkg/lifecycle/claim so the claim engine and the
-// independent Sandbox controller can share them. The infra aliases keep the
-// established infra.* names for sandbox-manager callers.
-type (
-	ResourceList    = claim.ResourceList
-	SandboxResource = claim.SandboxResource
 )
 
 type QuotaSandboxSourceProvider interface {
@@ -50,11 +38,18 @@ type QuotaSandboxSource interface {
 }
 
 type QuotaSandboxSnapshot struct {
-	Owner      string
-	LockString string
-	Resource   SandboxResource
-	Live       bool
-	Running    bool
+	Owner        string
+	AllocationID string
+	Resources    []sandboxresource.ResourceUnit
+	Live         bool
+	Running      bool
+}
+
+// Equal reports whether the snapshots have identical quota-relevant state.
+func (s QuotaSandboxSnapshot) Equal(other QuotaSandboxSnapshot) bool {
+	return s.Owner == other.Owner && s.AllocationID == other.AllocationID &&
+		s.Live == other.Live && s.Running == other.Running &&
+		slices.Equal(s.Resources, other.Resources)
 }
 
 type QuotaSandboxEvent struct {
@@ -83,7 +78,14 @@ type PauseOptions struct {
 // timeout. Pass nil to skip the atomic write (the caller accepts that
 // PauseTime may remain stale until the next write).
 type ResumeOptions struct {
-	Timeout *timeout.Options
+	Timeout    *timeout.Options
+	OpenKruise OpenKruiseResumeOptions
+}
+
+type OpenKruiseResumeOptions struct {
+	// RequireObservedVersion binds the write to the Sandbox observation used
+	// to compute the options. The caller must re-evaluate them on conflict.
+	RequireObservedVersion bool
 }
 
 type HasTemplateOptions struct {
@@ -101,14 +103,15 @@ type HasCheckpointOptions struct {
 type GetSandboxOptions struct {
 	Namespace string
 	SandboxID string
+	User      string // Restrict the final observation to this owner when set.
 }
 
 // IssueTrafficAccessTokenOptions provides the original lookup scope and the
 // Manager's read-only policy check. The backend verifies the bound instance
 // and calls Validate before and after issuance.
 type IssueTrafficAccessTokenOptions struct {
-	// Group is the tenant scope used for the original instance lookup.
-	Group             string
+	// Namespace is the tenant scope used for the original instance lookup.
+	Namespace         string
 	RequestedValidity time.Duration
 	Validate          func(Sandbox) error
 }
@@ -139,10 +142,15 @@ type DeleteCheckpointOptions struct {
 }
 
 type CreateVolumeOptions struct {
-	Namespace        string
-	Name             string
-	UserID           string
-	StorageSize      resource.Quantity
+	Namespace  string
+	Name       string
+	UserID     string
+	ByteSize   int64 // Zero requests the backend default.
+	OpenKruise OpenKruiseCreateVolumeOptions
+}
+
+// OpenKruiseCreateVolumeOptions carries the storage settings read by sandboxcr.
+type OpenKruiseCreateVolumeOptions struct {
 	StorageClass     string
 	AccessMode       string
 	WaitBoundTimeout time.Duration
@@ -224,29 +232,35 @@ type TemplateBuildProvider interface {
 	CreateTemplateBuild(ctx context.Context, opts CreateTemplateBuildOptions) error
 	GetTemplateBuild(ctx context.Context, opts GetTemplateBuildOptions) (TemplateBuild, error)
 	SubmitTemplateBuild(ctx context.Context, opts SubmitTemplateBuildOptions) error
-	// FindReadyTemplateBuild looks up one Build by ID. It returns nil for an
-	// absent Build and a not-found error for an existing, undeliverable Build.
-	FindReadyTemplateBuild(ctx context.Context, namespace, buildID string) (*TemplateBuild, error)
-	// ListTemplateBuildCandidates returns lightweight observations for all Builds
-	// of the named template, including Builds that cannot be delivered.
-	ListTemplateBuildCandidates(ctx context.Context, namespace, name string) ([]TemplateBuildCandidate, error)
+	// ResolveTemplateBuild selects the same Ready Build as creation. A name includes
+	// its visible history. Tags and exact IDs return only the selected Build.
+	// A missing group returns nil. An unavailable selection returns an error.
+	ResolveTemplateBuild(ctx context.Context, namespace, name, tag string) (*TemplateBuildGroup, error)
+	// ListTemplateCatalog summarizes visible groups. A named lookup includes its Build history.
+	ListTemplateCatalog(ctx context.Context, namespace, name string) ([]TemplateBuildGroup, error)
+	// AssignTemplateBuildTags refreshes assignments on the selected Ready Build and returns its ID.
+	AssignTemplateBuildTags(ctx context.Context, namespace, name, targetTag string, tags []string) (string, error)
+	// RemoveTemplateBuildTags deletes the named tags from every non-deleting
+	// Build of the template name.
+	RemoveTemplateBuildTags(ctx context.Context, namespace, name string, tags []string) error
 	// PrepareBuildSandboxForUpload returns the active Draft's verified route,
 	// including the runtime token that authorizes uploads.
-	PrepareBuildSandboxForUpload(ctx context.Context, namespace, name, token string) (*sandboxroute.Route, error)
-	// ListTemplateBuilds enumerates Build Versions, optionally restricted to a logical template name.
+	PrepareBuildSandboxForUpload(ctx context.Context, namespace, name string) (*sandboxroute.Route, error)
+	// ListTemplateBuilds lists Builds, optionally restricted to a template name.
 	ListTemplateBuilds(ctx context.Context, namespace, name string) ([]TemplateBuild, error)
-	// DeleteTemplateBuild requests deletion of the selected Build UID.
+	// DeleteTemplateBuild requests deletion only if the selected Build still has the same UID.
 	DeleteTemplateBuild(ctx context.Context, build TemplateBuild) error
 }
 
 type Infrastructure interface {
 	Run(ctx context.Context) error // Starts the infrastructure
 	Stop(ctx context.Context)      // Stops the infrastructure
+	// NamespaceExists returns (false, nil) only for a definitive miss.
+	NamespaceExists(ctx context.Context, namespace string) (bool, error)
 	// HasTemplate may wait for backend visibility unless NoWait is set and must honor ctx cancellation.
 	HasTemplate(ctx context.Context, opts HasTemplateOptions) (bool, error)
 	// HasCheckpoint may wait for backend visibility unless NoWait is set and must honor ctx cancellation.
 	HasCheckpoint(ctx context.Context, opts HasCheckpointOptions) (bool, error)
-	GetCache() cache.Provider // Get the CacheProvider for the infra
 	GetSandboxRouteSource() sandboxroute.Source
 	// SelectSandboxes returns sandboxes in the requested scope. If distinct
 	// instances in that scope share a public ID, return ErrSandboxIDAmbiguous
@@ -255,18 +269,19 @@ type Infrastructure interface {
 	SelectSandboxes(ctx context.Context, opts SelectSandboxesOptions) ([]Sandbox, error)
 	// GetSandbox looks up a claimed sandbox. Implementations may poll or fall
 	// back while ctx is live; callers must pass a context with a deadline.
-	// A definitive miss must be reported as ErrSandboxNotFound; any other
-	// failure keeps its own error so callers can tell "absent" from "unknown".
+	// A missing sandbox or one outside the requested scope returns
+	// ErrSandboxNotFound. Preserve other failures, including ID conflicts.
 	GetSandbox(ctx context.Context, opts GetSandboxOptions) (Sandbox, error)
 	ListTemplates(ctx context.Context, namespace string) ([]TemplateInfo, error)
 	// GetTemplate reports ErrorNotFound only when the backend determines the template is absent.
 	GetTemplate(ctx context.Context, namespace, name string) (TemplateInfo, error)
 	SelectSucceededCheckpoints(ctx context.Context, opts SelectSucceededCheckpointsOptions) ([]CheckpointInfo, error)
-	ClaimSandbox(ctx context.Context, opts ClaimSandboxOptions) (Sandbox, ClaimMetrics, error)
-	CloneSandbox(ctx context.Context, opts CloneSandboxOptions) (Sandbox, CloneMetrics, error)
+	// CreateSandbox installs the requested network policy before returning a
+	// sandbox. The backend handles failed attempts and returns nil on error.
+	CreateSandbox(ctx context.Context, opts CreateSandboxOptions) (Sandbox, error)
 	DeleteCheckpoint(ctx context.Context, opts DeleteCheckpointOptions) error
 	CreateVolume(ctx context.Context, opts CreateVolumeOptions) (*VolumeInfo, error)
-	ListVolumes(ctx context.Context, opts ListVolumesOptions) ([]*VolumeInfo, error)
+	ListVolumes(ctx context.Context, opts ListVolumesOptions) ([]VolumeInfo, error)
 	// GetVolume resolves a volume by its ID in the given namespace. UserID is
 	// the caller: a volume owned by someone else yields a nil result with no
 	// error and the denial is logged; an unowned volume is accessible to any
@@ -274,10 +289,6 @@ type Infrastructure interface {
 	// namespace) is reported as an ErrorNotFound domain error.
 	GetVolume(ctx context.Context, opts GetVolumeOptions) (*VolumeInfo, error)
 	DeleteVolume(ctx context.Context, opts DeleteVolumeOptions) error
-	// GetStorageClass reads a cluster StorageClass by name through the cache.
-	GetStorageClass(ctx context.Context, name string) (*storagev1.StorageClass, error)
-	// ListStorageClasses lists cluster StorageClasses through the cache.
-	ListStorageClasses(ctx context.Context) (*storagev1.StorageClassList, error)
 }
 
 // Sandbox exposes reads and operations of a bound instance to Manager.
@@ -298,9 +309,9 @@ type Sandbox interface {
 	MatchesMetadata(map[string]string) bool
 	// GetOwner returns the owning user ID.
 	GetOwner() string
-	// GetGroup returns the backend's tenant scope, such as the OpenKruise namespace.
-	GetGroup() string
-	// GetName returns the backend instance name within the group.
+	// GetNamespace returns the backend's tenant scope, such as the OpenKruise namespace.
+	GetNamespace() string
+	// GetName returns the backend instance name within the namespace.
 	GetName() string
 	// GetSandboxID returns the public ID of the bound instance.
 	GetSandboxID() string
@@ -314,7 +325,7 @@ type Sandbox interface {
 	RequiresTrafficAccessToken() bool
 	// IssueTrafficAccessToken issues a token for the bound instance. OpenKruise
 	// requires a handle returned by Infrastructure.GetSandbox with the original
-	// lookup scope passed in opts.Group, including when that scope is empty.
+	// lookup scope passed in opts.Namespace, including when that scope is empty.
 	IssueTrafficAccessToken(ctx context.Context, opts IssueTrafficAccessTokenOptions) (TrafficAccessToken, error)
 	// Pause pauses the bound instance.
 	Pause(ctx context.Context, opts PauseOptions) error
@@ -330,8 +341,6 @@ type Sandbox interface {
 	Kill(ctx context.Context) (*sandboxroute.Route, error)
 	// CreateCheckpoint creates a checkpoint of the bound instance and returns its ID.
 	CreateCheckpoint(ctx context.Context, opts CreateCheckpointOptions) (string, error)
-	// CreateNetworkPolicy completes network policy installation for a new sandbox.
-	CreateNetworkPolicy(ctx context.Context, network SandboxNetworkConfig) error
 	// UpdateNetworkPolicy replaces destination lists and updates header rules when supplied.
 	UpdateNetworkPolicy(ctx context.Context, network SandboxNetworkConfig) error
 	// SelectNetworkPolicy returns the sandbox's current outbound destinations.

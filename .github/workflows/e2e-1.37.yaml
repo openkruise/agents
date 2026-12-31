@@ -9,12 +9,14 @@ on:
       - 'docs/**'
       - '**/*.md'
       - 'examples/**'
+      - '.agents/**'
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     paths-ignore:
       - 'docs/**'
       - '**/*.md'
       - 'examples/**'
+      - '.agents/**'
   workflow_dispatch: {}
 
 # Declare default permissions as read only.
@@ -38,6 +40,10 @@ env:
 jobs:
   sandbox:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [lifecycle, inplace]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -74,13 +80,12 @@ jobs:
       - name: Install Kruise Agents
         run: |
           CONTROLLER_IMG=agent-sandbox-controller:latest make deploy-agent-sandbox-controller
-          # Enable SandboxPauseCheckpoint feature gate only for this E2E workflow
-          # so the pause/resume tests exercise the Checkpoint CR code path.
+          # Enable the Commit controller for this E2E workflow.
           # Enable the CSI reset-signal write path so the reuse E2E can verify
           # the controller writes the signal through the agent-runtime files API.
           kubectl -n sandbox-system patch deployment sandbox-controller-manager \
             --type=json \
-            -p='[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--feature-gates=SandboxPauseCheckpoint=true,Commit=true"},{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--csi-reset-signal-dir=/tmp"},{"op":"add","path":"/spec/template/spec/containers/0/env/-","value":{"name":"AGENT_JOB_IMAGE","value":"commit-job:latest"}}]'
+            -p='[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--feature-gates=Commit=true"},{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--csi-reset-signal-dir=/tmp"},{"op":"add","path":"/spec/template/spec/containers/0/env/-","value":{"name":"AGENT_JOB_IMAGE","value":"commit-job:latest"}}]'
           # Wait for the rolling update triggered by the patch to complete before
           # running wait-agent-sandbox-controller.sh, which only checks pod readiness
           # and can falsely pass by seeing the OLD (pre-patch) pod.
@@ -90,6 +95,14 @@ jobs:
         run: |
           KIND_CLUSTER=${{ env.KIND_CLUSTER_NAME }} bash hack/setup-local-registry.sh
       - name: Run E2E Tests
+        env:
+          SUITE: ${{ matrix.suite }}
         run: |
           export KUBECONFIG=/home/runner/.kube/config
-          hack/run-agents-e2e-test.sh --print-info --skip 'Sandbox Upgrade Lifecycle|SandboxUpdateOps E2E|okactl CLI'
+          # Keep the same exclusions in both shards of the feature-enabled cluster.
+          skip='Sandbox Upgrade Lifecycle|SandboxUpdateOps E2E|okactl CLI'
+          if [[ "$SUITE" == inplace ]]; then
+            hack/run-agents-e2e-test.sh --print-info --skip "$skip" --focus InplaceUpdate
+          else
+            hack/run-agents-e2e-test.sh --print-info --skip "$skip" --skip InplaceUpdate
+          fi
