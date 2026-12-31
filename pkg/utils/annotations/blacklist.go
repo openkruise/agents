@@ -27,7 +27,11 @@ import (
 // sandbox-manager themselves, so user-supplied metadata must never carry
 // them and they must never be propagated onto user-facing resources such
 // as the pod template.
-var BlackListPrefix = []string{agentsv1alpha1.E2BPrefix, agentsv1alpha1.InternalPrefix}
+var BlackListPrefix = []string{
+	agentsv1alpha1.E2BPrefix,
+	agentsv1alpha1.SandboxPrefix,
+	agentsv1alpha1.InternalPrefix,
+}
 
 // IsBlackListed checks user input and propagation to Pod templates.
 // Public metadata projections omit only prefix-reserved keys; the two exact
