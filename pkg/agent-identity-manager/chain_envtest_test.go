@@ -507,7 +507,9 @@ func checkControlPlaneIssuance(t *testing.T, ctx context.Context, c *chain, name
 				return false, nil
 			}
 			testrequire.Equal(t, http.StatusOK, resp.StatusCode)
-			testrequire.NoError(t, json.NewDecoder(resp.Body).Decode(&issued))
+			decoder := json.NewDecoder(resp.Body)
+			decoder.DisallowUnknownFields()
+			testrequire.NoError(t, decoder.Decode(&issued))
 			testrequire.NotEmpty(t, issued.RequestID)
 			testrequire.Equal(t, resp.Header.Get("X-Request-ID"), issued.RequestID)
 			return true, nil
@@ -521,9 +523,6 @@ func checkControlPlaneIssuance(t *testing.T, ctx context.Context, c *chain, name
 	testrequire.Equal(t, agent, claims.AgentIdentityName)
 	testrequire.Empty(t, claims.SandboxUID)
 	testrequire.Equal(t, "spiffe://agentidentity.openkruise.io/ns/"+namespace+"/agent/"+agent+"/sandbox/"+owner.Name, claims.Subject)
-	testrequire.Empty(t, issued.RefreshToken)
-	testrequire.True(t, issued.RefreshTokenExpiration.IsZero())
-	testrequire.Empty(t, issued.SandboxClientID)
 	keys, err := c.issuer.PublicKeySet()
 	testrequire.NoError(t, err)
 	parsed, err := jwt.ParseSigned(string(issued.AccessToken), []jose.SignatureAlgorithm{jose.RS256})
@@ -649,17 +648,16 @@ func TestControlPlaneMTLSOnlyAgainstARealAPIServer(t *testing.T) {
 			testrequire.NoError(t, os.WriteFile(cfg.KeyFile, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}), 0o600))
 			caller, err := issuerclient.New(cfg)
 			testrequire.NoError(t, err)
-			issued, err := caller.Issue(ctx, request, string(pod.UID), false)
+			issued, err := caller.Issue(ctx, request)
 			if tc.wantErr != "" {
 				testrequire.ErrorContains(t, err, tc.wantErr)
 				return
 			}
 			testrequire.NoError(t, err)
-			renewed, err := caller.Issue(ctx, request, string(pod.UID), true)
+			renewed, err := caller.Issue(ctx, request)
 			testrequire.NoError(t, err)
 			testrequire.True(t, issued.AccessToken != renewed.AccessToken, "renewal must issue a fresh access token")
 			testrequire.False(t, renewed.AccessTokenExpiration.Before(issued.AccessTokenExpiration))
-			testrequire.Empty(t, renewed.RefreshToken)
 		})
 	}
 }

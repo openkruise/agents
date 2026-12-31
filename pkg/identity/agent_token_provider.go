@@ -58,12 +58,12 @@ func (p *agentTokenProvider) IssueToken(ctx context.Context, sbx *agentsv1alpha1
 			PodNamespace: sbx.Namespace, PodName: agentsv1alpha1.PodNameFor(sbx),
 			SandboxID: sandboxid.Resolve(sbx), SandboxName: sbx.Name, SandboxUID: string(sbx.UID),
 		},
-	}, string(sbx.Status.PodInfo.PodUID), opts.renewAgentToken)
+	})
 	if err != nil {
 		return nil, err
 	}
 	return &TokenResponse{
-		RequestID: resp.RequestID, AccessToken: string(resp.AccessToken), SandboxClientID: resp.SandboxClientID,
+		RequestID: resp.RequestID, AccessToken: string(resp.AccessToken),
 		AccessTokenExpiration: resp.AccessTokenExpiration.UTC().Format(time.RFC3339),
 	}, nil
 }

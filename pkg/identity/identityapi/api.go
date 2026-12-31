@@ -65,19 +65,10 @@ type SandboxReference struct {
 	SandboxUID   string `json:"sandboxUid"`
 }
 
-type RefreshAgentTokenRequest struct {
-	AccessToken  Sensitive `json:"accessToken"`
-	RefreshToken Sensitive `json:"refreshToken"`
-}
-
 type IssueAgentTokenResponse struct {
 	RequestID             string    `json:"requestId"`
 	AccessToken           Sensitive `json:"accessToken"`
 	AccessTokenExpiration time.Time `json:"accessTokenExpiration"`
-	// Only managed issuers return a refresh credential and sandbox client ID.
-	RefreshToken           Sensitive `json:"refreshToken,omitempty"`
-	RefreshTokenExpiration time.Time `json:"refreshTokenExpiration,omitzero"`
-	SandboxClientID        string    `json:"sandboxClientId,omitempty"`
 }
 
 type AgentTokenErrorResponse struct {

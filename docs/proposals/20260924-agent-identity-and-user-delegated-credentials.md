@@ -417,7 +417,7 @@ Go wire models wrap token and authorization URL fields in `identityapi.Sensitive
 
 The community listener routes by URL path and does not use an action header. It requires a certificate from the dedicated control-plane client CA with exactly one URI SAN: `spiffe://agents.kruise.io/control-plane/agent-sandbox-controller`. The sandbox-manager certificate is not authorized.
 
-For the community listener, set `--agent-token-issuer-url` to the HTTPS origin and omit `--agent-token-issuer-bearer-token-file`. The managed Provider continues to use `POST /`, `X-Api-Action-Name: GetIdentityToken` or `RefreshToken`, and the configured Bearer credential. Its token-pair protocol is unchanged.
+Set `--agent-token-issuer-url` to the control-plane listener's HTTPS origin. Configure the server CA bundle and the dedicated client certificate and key with `--agent-token-issuer-ca-file`, `--agent-token-issuer-client-cert-file`, and `--agent-token-issuer-client-key-file`. The client uses mTLS without a Bearer credential.
 
 The community `POST /agent-tokens` request carries `tokenType: "Agent"`, `agent` (`namespace`, `agentName`), and `sandbox` (`podNamespace`, `podName`, `sandboxId`, `sandboxName`, `sandboxUid`). The server checks AgentIdentity readiness and verifies the Pod controller owner's Sandbox name and UID. It neither reads the Sandbox CR nor requires the Pod to be Ready. The control plane calls the same endpoint for initial issuance and replacement before expiration; no old token or separate refresh endpoint is needed.
 
