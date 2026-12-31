@@ -328,12 +328,15 @@ func TestTLSMode_EveryCapabilityGroupRidesTheResolvedTransport(t *testing.T) {
 	require.NoError(t, err)
 
 	newTLSRuntime := func() Runtime {
+		sbx := sandboxWithPodIP(host)
+		sbx.Annotations = map[string]string{agentsv1alpha1.AnnotationRuntimeTLSPort: portStr}
 		return NewRuntime(
-			sandboxWithPodIP(host), // Pod IP == loopback the TLS server listens on
+			sbx, // Pod IP == loopback the TLS server listens on
 			WithRetry(wait.Backoff{Steps: 1}),
 			WithTLS(TLSBundle{CABundle: caPEM}),
 			WithAuthority(authority),
 			WithTLSPort(port),
+			WithRefresh(func(context.Context) (*agentsv1alpha1.Sandbox, error) { return sbx, nil }),
 		)
 	}
 
@@ -429,10 +432,16 @@ func TestTLSMode_EveryCapabilityGroupRidesTheResolvedTransport(t *testing.T) {
 // of silently falling back to the plaintext runtime URL. Without this, a broken
 // certificate mount would downgrade credential delivery to clear text.
 func TestTLSMode_CapabilityGroupsRejectInvalidBundle(t *testing.T) {
+	sbx := sandboxWithPodIP("10.0.0.1")
+	refreshes := 0
 	rt := NewRuntime(
-		sandboxWithPodIP("10.0.0.1"),
+		sbx,
 		WithRetry(wait.Backoff{Steps: 1}),
 		WithTLS(TLSBundle{CABundle: []byte("not a pem")}),
+		WithRefresh(func(context.Context) (*agentsv1alpha1.Sandbox, error) {
+			refreshes++
+			return sbx, nil
+		}),
 	)
 
 	tests := []struct {
@@ -487,4 +496,5 @@ func TestTLSMode_CapabilityGroupsRejectInvalidBundle(t *testing.T) {
 			assert.Contains(t, err.Error(), "invalid runtime TLS configuration")
 		})
 	}
+	assert.Zero(t, refreshes, "invalid TLS configuration must fail before refresh or retry")
 }

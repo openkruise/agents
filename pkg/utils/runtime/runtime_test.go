@@ -27,6 +27,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -35,6 +36,7 @@ import (
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/utils/ptr"
 
 	"github.com/openkruise/agents/pkg/utils"
@@ -419,10 +421,10 @@ func TestRunCommandWithRuntime_NoRuntimeURL(t *testing.T) {
 	args := RunCmdFuncArgs{
 		Sbx:           sbx,
 		ProcessConfig: &process.ProcessConfig{Cmd: "echo"},
-		Timeout:       5 * time.Second,
+		Timeout:       200 * time.Millisecond,
 	}
 
-	result, err := RunCommandWithRuntime(context.Background(), args)
+	result, err := RunCommandWithRuntime(context.Background(), args, WithRetry(wait.Backoff{Steps: 2, Duration: time.Hour}))
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "runtime url not found on sandbox")
 	assert.Equal(t, RunCommandResult{}, result)
@@ -509,7 +511,7 @@ func TestRunCommandWithRuntime_ServerError(t *testing.T) {
 
 	_, err := RunCommandWithRuntime(context.Background(), RunCmdFuncArgs{
 		Sbx: sbx, ProcessConfig: &process.ProcessConfig{Cmd: "test"}, Timeout: 5 * time.Second,
-	})
+	}, WithRetry(wait.Backoff{Steps: 1}))
 	assert.Error(t, err)
 }
 
@@ -542,7 +544,146 @@ func TestRunCommandWithRuntime_ContextTimeout(t *testing.T) {
 	_, err := RunCommandWithRuntime(context.Background(), RunCmdFuncArgs{
 		Sbx: sbx, ProcessConfig: &process.ProcessConfig{Cmd: "sleep"}, Timeout: 100 * time.Millisecond,
 	})
-	assert.Error(t, err)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+}
+
+func TestRunCommandWithRuntime_ContextCanceled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err := RunCommandWithRuntime(ctx, RunCmdFuncArgs{
+		Sbx:           &agentsv1alpha1.Sandbox{},
+		ProcessConfig: &process.ProcessConfig{Cmd: "true"},
+		Timeout:       time.Second,
+	})
+	require.Error(t, err)
+	assert.ErrorIs(t, err, context.Canceled)
+}
+
+func TestRunCommandWithRuntime_ContextTimeoutWhileRetryingResolution(t *testing.T) {
+	_, err := RunCommandWithRuntime(context.Background(), RunCmdFuncArgs{
+		Sbx:           &agentsv1alpha1.Sandbox{},
+		ProcessConfig: &process.ProcessConfig{Cmd: "true"},
+		Timeout:       50 * time.Millisecond,
+	}, WithRetry(wait.Backoff{Steps: 2, Duration: time.Second}), WithRefresh(func(context.Context) (*agentsv1alpha1.Sandbox, error) {
+		return nil, nil
+	}))
+	require.Error(t, err)
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+}
+
+func TestRunCommandWithRuntime_InterruptedRefreshAfterFailure(t *testing.T) {
+	var calls int
+	_, err := RunCommandWithRuntime(context.Background(), RunCmdFuncArgs{
+		Sbx: &agentsv1alpha1.Sandbox{}, ProcessConfig: &process.ProcessConfig{Cmd: "true"}, Timeout: 200 * time.Millisecond,
+	}, WithRetry(fastBackoff), WithRefresh(func(ctx context.Context) (*agentsv1alpha1.Sandbox, error) {
+		calls++
+		if calls == 1 {
+			return nil, fmt.Errorf("temporary refresh failure")
+		}
+		<-ctx.Done()
+		return nil, wait.ErrorInterrupted(ctx.Err())
+	}))
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Equal(t, 2, calls)
+}
+
+func TestRunCommandWithRuntime_RefreshResolvesRuntimeURL(t *testing.T) {
+	var calls, refreshes int32
+	_, ready := newMockRuntimeServer(t, &mockProcessHandler{
+		startFn: func(_ context.Context, _ *connect.Request[process.StartRequest], stream *connect.ServerStream[process.StartResponse]) error {
+			atomic.AddInt32(&calls, 1)
+			if err := stream.Send(&process.StartResponse{Event: &process.ProcessEvent{
+				Event: &process.ProcessEvent_Start{Start: &process.ProcessEvent_StartEvent{Pid: 7}},
+			}}); err != nil {
+				return err
+			}
+			return stream.Send(&process.StartResponse{Event: &process.ProcessEvent{
+				Event: &process.ProcessEvent_End{End: &process.ProcessEvent_EndEvent{ExitCode: 0, Exited: true}},
+			}})
+		},
+	})
+	notReady := &agentsv1alpha1.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-sandbox", Namespace: "default"},
+	}
+
+	result, err := RunCommandWithRuntime(context.Background(), RunCmdFuncArgs{
+		Sbx:           notReady,
+		ProcessConfig: &process.ProcessConfig{Cmd: "true"},
+		Timeout:       5 * time.Second,
+	}, WithRetry(fastBackoff), WithRefresh(func(context.Context) (*agentsv1alpha1.Sandbox, error) {
+		if atomic.AddInt32(&refreshes, 1) == 1 {
+			return notReady, nil
+		}
+		return ready, nil
+	}))
+	require.NoError(t, err)
+	assert.Equal(t, uint32(7), result.PID)
+	assert.True(t, result.Exited)
+	assert.Equal(t, int32(2), atomic.LoadInt32(&refreshes),
+		"the runtime URL should be re-resolved after the first not-ready attempt")
+	assert.Equal(t, int32(1), atomic.LoadInt32(&calls),
+		"the process start RPC should only run after refresh resolves the runtime URL")
+}
+
+func TestRunCommandWithRuntime_RetriesRefreshFailure(t *testing.T) {
+	var calls, refreshes int32
+	var processTimeout string
+	_, sbx := newMockRuntimeServer(t, &mockProcessHandler{
+		startFn: func(_ context.Context, req *connect.Request[process.StartRequest], stream *connect.ServerStream[process.StartResponse]) error {
+			atomic.AddInt32(&calls, 1)
+			processTimeout = req.Header().Get("Connect-Timeout-Ms")
+			if err := stream.Send(&process.StartResponse{Event: &process.ProcessEvent{
+				Event: &process.ProcessEvent_Start{Start: &process.ProcessEvent_StartEvent{Pid: 8}},
+			}}); err != nil {
+				return err
+			}
+			return stream.Send(&process.StartResponse{Event: &process.ProcessEvent{
+				Event: &process.ProcessEvent_End{End: &process.ProcessEvent_EndEvent{ExitCode: 0, Exited: true}},
+			}})
+		},
+	})
+
+	result, err := RunCommandWithRuntime(context.Background(), RunCmdFuncArgs{
+		Sbx:            sbx,
+		ProcessConfig:  &process.ProcessConfig{Cmd: "true"},
+		Timeout:        5 * time.Second,
+		ProcessTimeout: time.Second,
+	}, WithRetry(fastBackoff), WithRefresh(func(context.Context) (*agentsv1alpha1.Sandbox, error) {
+		if atomic.AddInt32(&refreshes, 1) == 1 {
+			return nil, fmt.Errorf("sandbox observation temporarily unavailable")
+		}
+		time.Sleep(10 * time.Millisecond)
+		return sbx, nil
+	}))
+	require.NoError(t, err)
+	assert.Equal(t, uint32(8), result.PID)
+	assert.True(t, result.Exited)
+	assert.Equal(t, int32(2), atomic.LoadInt32(&refreshes))
+	assert.Equal(t, "1000", processTimeout)
+	assert.Equal(t, int32(1), atomic.LoadInt32(&calls),
+		"process start should run only after refresh succeeds")
+}
+
+func TestRunCommandWithRuntime_DoesNotRetryAfterStartError(t *testing.T) {
+	var calls int32
+	_, sbx := newMockRuntimeServer(t, &mockProcessHandler{
+		startFn: func(_ context.Context, _ *connect.Request[process.StartRequest], _ *connect.ServerStream[process.StartResponse]) error {
+			atomic.AddInt32(&calls, 1)
+			return connect.NewError(connect.CodeUnavailable, fmt.Errorf("response lost after dispatch"))
+		},
+	})
+
+	_, err := RunCommandWithRuntime(context.Background(), RunCmdFuncArgs{
+		Sbx:           sbx,
+		ProcessConfig: &process.ProcessConfig{Cmd: "true"},
+		Timeout:       5 * time.Second,
+	}, WithRetry(fastBackoff))
+	require.Error(t, err)
+	assert.Equal(t, connect.CodeUnavailable, connect.CodeOf(err))
+	assert.Equal(t, int32(1), atomic.LoadInt32(&calls),
+		"Start may have dispatched the process, so it must not be replayed")
 }
 
 // ------------------ WriteFileWithRuntime ------------------

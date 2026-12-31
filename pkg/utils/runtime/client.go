@@ -120,6 +120,9 @@ func WithRequestTimeout(d time.Duration) Option {
 // retries (Steps: 0 would never send the request at all). Only transient
 // failures are retried: transport errors, an unresolved runtime URL, refresh
 // errors and HTTP 5xx. A 4xx *APIError is permanent and is never retried.
+// Process Start calls are an exception: they have no idempotency key, so the
+// process capability retries only refresh and endpoint preparation before Start
+// dispatches the request.
 func WithRetry(backoff wait.Backoff) Option {
 	return func(rc *runtimeClient) {
 		rc.backoff = backoff
