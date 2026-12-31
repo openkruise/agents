@@ -34,6 +34,7 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/klog/v2"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
@@ -78,7 +79,7 @@ type WriteFileRequest struct {
 	// AuthUser is the user identity sent as an HTTP Basic Authorization header
 	// (empty password). Empty means no Authorization header is sent.
 	AuthUser string
-	// Timeout bounds the duration of a single HTTP write request. Defaults to
+	// Timeout bounds refresh, endpoint resolution and the HTTP write together. Defaults to
 	// defaultRuntimeWriteTimeout when zero or negative.
 	Timeout time.Duration
 	// Permissions is the intended UNIX file mode of the written file. It is
@@ -145,7 +146,7 @@ type WriteFileArgs struct {
 	// that need the runtime to resolve a user identity (e.g. "root") must set
 	// it explicitly.
 	AuthUser string
-	// Timeout bounds the duration of a single HTTP write request. Defaults to
+	// Timeout bounds refresh, endpoint resolution and the HTTP write together. Defaults to
 	// defaultRuntimeWriteTimeout when zero or negative.
 	Timeout time.Duration
 	// Permissions is the intended UNIX file mode of the written file (e.g. 0600
@@ -230,12 +231,8 @@ func (f *filesystemAPI) Write(ctx context.Context, req WriteFileRequest) (WriteF
 	sbx := f.r.sbx
 	log := klog.FromContext(ctx).WithValues("sandbox", klog.KObj(sbx)).V(logs.DebugLogLevel)
 
-	// The multipart write shares the transport decision with every other
-	// capability group; runtimeFilesHTTPClient stays the plaintext client so the
-	// existing test seam keeps working.
-	base, httpClient, err := f.r.resolveTransport(sbx, runtimeFilesHTTPClient)
-	if err != nil {
-		return WriteFileResult{}, err
+	if f.r.tlsEnabled && f.r.tlsConfigErr != nil {
+		return WriteFileResult{}, fmt.Errorf("invalid runtime TLS configuration: %w", f.r.tlsConfigErr)
 	}
 
 	username := req.Username
@@ -252,9 +249,50 @@ func (f *filesystemAPI) Write(ctx context.Context, req WriteFileRequest) (WriteF
 		return WriteFileResult{}, err
 	}
 
-	endpoint := buildRuntimeFilesEndpoint(base, req.FilePath, username)
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	var base string
+	var httpClient *http.Client
+	var lastErr error
+	shouldRetry := retriableRuntimeError(reqCtx)
+	err = wait.ExponentialBackoffWithContext(reqCtx, f.r.backoff, func(attemptCtx context.Context) (bool, error) {
+		if f.r.refreshFn != nil {
+			updated, err := f.r.refreshFn(attemptCtx)
+			if ctxErr := attemptCtx.Err(); ctxErr != nil {
+				return false, fmt.Errorf("failed to refresh sandbox before runtime files write: %w", errors.Join(ctxErr, err))
+			}
+			if err != nil {
+				err = fmt.Errorf("failed to refresh sandbox before runtime files write: %w", err)
+				if shouldRetry(err) {
+					lastErr = err
+					return false, nil
+				}
+				return false, err
+			}
+			if updated != nil {
+				sbx = updated
+			}
+		}
+		var err error
+		base, httpClient, err = f.r.resolveTransport(sbx, runtimeFilesHTTPClient)
+		if err != nil {
+			if f.r.refreshFn != nil && shouldRetry(err) {
+				lastErr = err
+				return false, nil
+			}
+			return false, err
+		}
+		return true, nil
+	})
+	if errors.Is(err, wait.ErrWaitTimeout) && lastErr != nil {
+		err = lastErr
+	}
+	if err != nil {
+		return WriteFileResult{}, err
+	}
+	// The POST is not retried after dispatch. A failure can mean the write succeeded.
+	// Preserve the HTTP client's redirect behavior: 307 and 308 can resend the POST.
+	endpoint := buildRuntimeFilesEndpoint(base, req.FilePath, username)
 	httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, body)
 	if err != nil {
 		return WriteFileResult{}, fmt.Errorf("failed to build runtime files write request: %w", err)
@@ -278,18 +316,19 @@ func (f *filesystemAPI) Write(ctx context.Context, req WriteFileRequest) (WriteF
 	if err != nil {
 		return WriteFileResult{}, fmt.Errorf("failed to call runtime files API: %w", err)
 	}
-	defer func() {
-		// Drain and close to enable connection reuse.
-		_, _ = io.Copy(io.Discard, resp.Body)
-		_ = resp.Body.Close()
-	}()
-
+	defer func() { _ = resp.Body.Close() }()
 	result := WriteFileResult{StatusCode: resp.StatusCode}
+	if err := reqCtx.Err(); err != nil {
+		return result, fmt.Errorf("failed to call runtime files API: %w", err)
+	}
 	if resp.StatusCode >= http.StatusBadRequest {
 		// Read up to 1 KiB of the response body to surface the runtime-side error reason
 		// without unbounded memory usage. The status code alone already classifies the
 		// failure, so a mid-body read error only degrades the diagnostic message.
 		bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<10))
+		if err := reqCtx.Err(); err != nil {
+			return result, fmt.Errorf("failed to read runtime files API error response: %w", err)
+		}
 		reason := strings.TrimSpace(string(bodyBytes))
 		if reason == "" && readErr != nil {
 			reason = fmt.Sprintf("failed to read error response body: %v", readErr)
@@ -298,6 +337,10 @@ func (f *filesystemAPI) Write(ctx context.Context, req WriteFileRequest) (WriteF
 			resp.StatusCode, reason)
 	}
 
+	_, _ = io.Copy(io.Discard, resp.Body)
+	if err := reqCtx.Err(); err != nil {
+		return result, fmt.Errorf("failed to read runtime files API response: %w", err)
+	}
 	log.Info("file written to runtime successfully (overwrite)",
 		"filePath", req.FilePath,
 		"statusCode", resp.StatusCode,

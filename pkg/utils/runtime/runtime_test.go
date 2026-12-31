@@ -27,6 +27,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -35,6 +36,7 @@ import (
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/utils/ptr"
 
 	"github.com/openkruise/agents/pkg/utils"
@@ -645,7 +647,7 @@ func TestWriteFileWithRuntime_InputValidation(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			res, err := WriteFileWithRuntime(context.Background(), tt.args)
+			res, err := WriteFileWithRuntime(context.Background(), tt.args, WithRetry(wait.Backoff{Steps: 1}))
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), tt.expectError)
 			assert.Equal(t, 0, res.StatusCode, "no HTTP call should be made on input validation failure")
@@ -752,7 +754,7 @@ func TestWriteFileWithRuntime_HTTPInteractions(t *testing.T) {
 				AuthUser: tt.authUser,
 			}
 
-			res, err := WriteFileWithRuntime(context.Background(), args)
+			res, err := WriteFileWithRuntime(context.Background(), args, WithRetry(wait.Backoff{Steps: 1}))
 
 			if tt.expectError == "" {
 				require.NoError(t, err)
@@ -794,7 +796,7 @@ func TestWriteFileWithRuntime_TransportError(t *testing.T) {
 	sbx := newWriteFileSandbox(server.URL, "runtime-token")
 	args := WriteFileArgs{Sbx: sbx, FilePath: "/tmp/x", Content: []byte("x")}
 
-	res, err := WriteFileWithRuntime(context.Background(), args)
+	res, err := WriteFileWithRuntime(context.Background(), args, WithRetry(wait.Backoff{Steps: 1}))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "failed to call runtime files API")
 	assert.Equal(t, 0, res.StatusCode)
@@ -822,11 +824,249 @@ func TestWriteFileWithRuntime_ContextTimeout(t *testing.T) {
 	}
 
 	start := time.Now()
-	res, err := WriteFileWithRuntime(context.Background(), args)
+	res, err := WriteFileWithRuntime(context.Background(), args, WithRetry(wait.Backoff{Steps: 1}))
 	assert.Less(t, time.Since(start), 1500*time.Millisecond, "timeout should fire well before the server replies")
 	require.Error(t, err)
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
 	assert.Contains(t, err.Error(), "failed to call runtime files API")
 	assert.Equal(t, 0, res.StatusCode)
+}
+
+func TestWriteFileWithRuntime_ContextCanceled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	res, err := WriteFileWithRuntime(ctx, WriteFileArgs{
+		Sbx:      newWriteFileSandbox("", "runtime-token"),
+		FilePath: "/tmp/canceled",
+		Content:  []byte("payload"),
+	}, WithRetry(fastBackoff))
+	require.Error(t, err)
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.Zero(t, res.StatusCode)
+}
+
+func TestWriteFileWithRuntime_TimeoutReadingResponse(t *testing.T) {
+	for _, status := range []int{http.StatusOK, http.StatusBadRequest, http.StatusInternalServerError} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(status)
+				w.(http.Flusher).Flush()
+				<-r.Context().Done()
+			}))
+			defer server.Close()
+			result, err := WriteFileWithRuntime(context.Background(), WriteFileArgs{
+				Sbx:      newWriteFileSandbox(server.URL, "runtime-token"),
+				FilePath: "/tmp/timeout",
+				Content:  []byte("payload"),
+				Timeout:  500 * time.Millisecond,
+			}, WithRetry(fastBackoff))
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			assert.Equal(t, status, result.StatusCode)
+		})
+	}
+}
+
+func TestWriteFileWithRuntime_NoRuntimeURLWithoutRefresh(t *testing.T) {
+	result, err := WriteFileWithRuntime(context.Background(), WriteFileArgs{
+		Sbx: newWriteFileSandbox("", ""), FilePath: "/tmp/test", Timeout: 100 * time.Millisecond,
+	}, WithRetry(wait.Backoff{Steps: 2, Duration: time.Second}))
+	require.ErrorContains(t, err, "runtime url not found on sandbox")
+	assert.Zero(t, result.StatusCode)
+}
+
+func TestWriteFileWithRuntime_ContextTimeoutWhileRetryingResolution(t *testing.T) {
+	res, err := WriteFileWithRuntime(context.Background(), WriteFileArgs{
+		Sbx:      newWriteFileSandbox("", "runtime-token"),
+		FilePath: "/tmp/retrying-timeout",
+		Content:  []byte("payload"),
+		Timeout:  100 * time.Millisecond,
+	}, WithRetry(wait.Backoff{Steps: 2, Duration: time.Second}), WithRefresh(func(context.Context) (*agentsv1alpha1.Sandbox, error) {
+		return nil, nil
+	}))
+	require.Error(t, err)
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Zero(t, res.StatusCode)
+}
+
+func TestWriteFileWithRuntime_InterruptedRefreshAfterFailure(t *testing.T) {
+	var calls int
+	_, err := WriteFileWithRuntime(context.Background(), WriteFileArgs{
+		Sbx: newWriteFileSandbox("", ""), FilePath: "/tmp/test", Timeout: 200 * time.Millisecond,
+	}, WithRetry(fastBackoff), WithRefresh(func(ctx context.Context) (*agentsv1alpha1.Sandbox, error) {
+		calls++
+		if calls == 1 {
+			return nil, fmt.Errorf("temporary refresh failure")
+		}
+		<-ctx.Done()
+		return nil, wait.ErrorInterrupted(ctx.Err())
+	}))
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Equal(t, 2, calls)
+}
+
+func TestWriteFileWithRuntime_CanceledDuringRefresh(t *testing.T) {
+	for _, refreshErr := range []error{nil, fmt.Errorf("refresh failed")} {
+		t.Run(fmt.Sprint(refreshErr), func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			_, err := WriteFileWithRuntime(ctx, WriteFileArgs{
+				Sbx: newWriteFileSandbox("", ""), FilePath: "/tmp/test",
+			}, WithRefresh(func(context.Context) (*agentsv1alpha1.Sandbox, error) {
+				cancel()
+				return nil, refreshErr
+			}))
+			require.ErrorIs(t, err, context.Canceled)
+			if refreshErr != nil {
+				assert.ErrorIs(t, err, refreshErr)
+			}
+		})
+	}
+}
+
+func TestWriteFileWithRuntime_RefreshResolvesRuntimeURL(t *testing.T) {
+	var calls, refreshes int32
+	captured := &capturedFilesRequest{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&calls, 1)
+		captured.method = r.Method
+		captured.path = r.URL.Path
+		captured.query = r.URL.Query()
+		captured.accessToken = r.Header.Get(accessTokenHeader)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	notReady := newWriteFileSandbox("", "stale-runtime-token")
+	ready := newWriteFileSandbox(server.URL, "refreshed-runtime-token")
+
+	res, err := WriteFileWithRuntime(context.Background(), WriteFileArgs{
+		Sbx:      notReady,
+		FilePath: "/tmp/token",
+		Content:  []byte("payload"),
+		AuthUser: "root",
+	}, WithRetry(fastBackoff), WithRefresh(func(context.Context) (*agentsv1alpha1.Sandbox, error) {
+		if atomic.AddInt32(&refreshes, 1) == 1 {
+			return notReady, nil
+		}
+		return ready, nil
+	}))
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusOK, res.StatusCode)
+	assert.Equal(t, int32(2), atomic.LoadInt32(&refreshes),
+		"the runtime URL should be re-resolved after the first not-ready attempt")
+	assert.Equal(t, int32(1), atomic.LoadInt32(&calls),
+		"the files API should only be called after refresh resolves the runtime URL")
+	assert.Equal(t, http.MethodPost, captured.method)
+	assert.Equal(t, "/files", captured.path)
+	assert.Equal(t, "/tmp/token", captured.query.Get("path"))
+	assert.Equal(t, "refreshed-runtime-token", captured.accessToken)
+}
+
+func TestWriteFileWithRuntime_RetriesRefreshFailure(t *testing.T) {
+	var calls, refreshes int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&calls, 1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	sbx := newWriteFileSandbox(server.URL, "runtime-token")
+	res, err := WriteFileWithRuntime(context.Background(), WriteFileArgs{
+		Sbx:      sbx,
+		FilePath: "/tmp/refresh",
+		Content:  []byte("payload"),
+	}, WithRetry(fastBackoff), WithRefresh(func(context.Context) (*agentsv1alpha1.Sandbox, error) {
+		if atomic.AddInt32(&refreshes, 1) == 1 {
+			return nil, fmt.Errorf("sandbox observation temporarily unavailable")
+		}
+		return sbx, nil
+	}))
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusOK, res.StatusCode)
+	assert.Equal(t, int32(2), atomic.LoadInt32(&refreshes))
+	assert.Equal(t, int32(1), atomic.LoadInt32(&calls),
+		"files API should run only after refresh succeeds")
+}
+
+func TestWriteFileWithRuntime_RefreshAPIError(t *testing.T) {
+	refreshErr := &APIError{Path: "/refresh", StatusCode: http.StatusNotFound, Message: "sandbox missing"}
+	result, err := WriteFileWithRuntime(context.Background(), WriteFileArgs{
+		Sbx: newWriteFileSandbox("", ""), FilePath: "/tmp/test",
+	}, WithRefresh(func(context.Context) (*agentsv1alpha1.Sandbox, error) {
+		return nil, refreshErr
+	}))
+	require.ErrorIs(t, err, refreshErr)
+	assert.ErrorContains(t, err, "failed to refresh sandbox")
+	assert.Zero(t, result.StatusCode)
+}
+
+func TestWriteFileWithRuntime_DoesNotRetryAfterDispatch(t *testing.T) {
+	for _, status := range []int{http.StatusBadRequest, http.StatusInternalServerError} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				http.Error(w, "write failed", status)
+			}))
+			defer server.Close()
+			result, err := WriteFileWithRuntime(context.Background(), WriteFileArgs{
+				Sbx: newWriteFileSandbox(server.URL, ""), FilePath: "/tmp/test", Content: []byte("payload"),
+			}, WithRetry(fastBackoff))
+			require.ErrorContains(t, err, "write failed")
+			assert.Equal(t, status, result.StatusCode)
+			assert.EqualValues(t, 1, calls.Load())
+		})
+	}
+}
+
+func TestWriteFileWithRuntime_DoesNotRetryLostResponse(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		_ = conn.Close()
+	}))
+	defer server.Close()
+	_, err := WriteFileWithRuntime(context.Background(), WriteFileArgs{
+		Sbx: newWriteFileSandbox(server.URL, ""), FilePath: "/tmp/test", Content: []byte("payload"),
+	}, WithRetry(fastBackoff))
+	require.Error(t, err)
+	assert.EqualValues(t, 1, calls.Load())
+}
+
+func TestWriteFileWithRuntime_RedirectCompatibility(t *testing.T) {
+	for _, status := range []int{http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+		for _, retry := range []bool{false, true} {
+			t.Run(fmt.Sprintf("status_%d_retry_%t", status, retry), func(t *testing.T) {
+				var redirected atomic.Int32
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path == "/files" {
+						http.Redirect(w, r, "/target", status)
+						return
+					}
+					redirected.Add(1)
+					assert.Equal(t, http.MethodPost, r.Method)
+					w.WriteHeader(http.StatusOK)
+				}))
+				defer server.Close()
+				var opts []Option
+				if retry {
+					opts = append(opts, WithRetry(fastBackoff))
+				}
+				result, err := WriteFileWithRuntime(context.Background(), WriteFileArgs{
+					Sbx: newWriteFileSandbox(server.URL, ""), FilePath: "/tmp/test", Content: []byte("payload"),
+				}, opts...)
+				require.NoError(t, err)
+				assert.Equal(t, http.StatusOK, result.StatusCode)
+				assert.EqualValues(t, 1, redirected.Load())
+			})
+		}
+	}
 }
 
 // TestWriteFileWithRuntime_HonorsLargeArgsTimeout regression-tests the contract that
