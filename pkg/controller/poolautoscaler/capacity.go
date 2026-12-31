@@ -316,6 +316,7 @@ func (r *Reconciler) computeDesiredReplicas(ctx context.Context, pa *agentsv1alp
 func (r *Reconciler) computeCronDesiredReplicas(ctx context.Context, pa *agentsv1alpha1.PoolAutoscaler, specReplicas int32, now time.Time) (int32, string, []agentsv1alpha1.CronScalingPolicyStatus, error) {
 	targetReplicas, reason, appliedStatuses, err := evaluateCronPolicies(
 		ctx, pa.Spec.CronPolicies, now, pa.Status.AppliedCronPolicies,
+		pa.Generation != pa.Status.ObservedGeneration,
 	)
 	if err != nil {
 		return specReplicas, "", nil, err

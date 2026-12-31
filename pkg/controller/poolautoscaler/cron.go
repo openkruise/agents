@@ -51,14 +51,18 @@ type cronPolicyResult struct {
 // fired AFTER the last recorded execution time. This matches CronJob semantics:
 // creating or editing a PoolAutoscaler does not retroactively change replicas.
 //
-// The baseline for each policy is its lastScheduleTime in status. For a newly created
-// policy (no status yet), the PoolAutoscaler's creationTimestamp is used as baseline,
-// so past schedules before creation are ignored.
+// The baseline for each policy is its lastScheduleTime in status. A policy with no
+// recorded time uses one minute before now, so older runs are ignored.
+//
+// specChanged reports that the spec was edited since existingStatus was written. A
+// policy that then has a run more than one minute overdue loses its recorded time
+// and is treated as a policy with no record.
 func evaluateCronPolicies(
 	ctx context.Context,
 	policies []agentsv1alpha1.CronScalingPolicy,
 	now time.Time,
 	existingStatus []agentsv1alpha1.CronScalingPolicyStatus,
+	specChanged bool,
 ) (int32, string, []agentsv1alpha1.CronScalingPolicyStatus, error) {
 	if len(policies) == 0 {
 		return 0, "", nil, fmt.Errorf("no cron policies configured")
@@ -85,7 +89,8 @@ func evaluateCronPolicies(
 		}
 
 		// Determine the baseline: only triggers AFTER this time are considered new.
-		// For existing policies, use lastScheduleTime as baseline.
+		// For existing policies, use lastScheduleTime as baseline, except after a
+		// spec edit that leaves a run overdue (see below).
 		// For newly added policies (no status record), use 'now - 1 minute' as baseline.
 		// Cron has minute-level granularity, so subtracting 1 minute ensures the
 		// current minute's trigger is captured on the first reconcile, while still
@@ -97,7 +102,18 @@ func evaluateCronPolicies(
 		lastScheduleTime := findExistingScheduleTime(policy.Name, existingStatus)
 		baseline := now.Add(-time.Minute)
 		if lastScheduleTime != nil {
-			baseline = lastScheduleTime.Time
+			// After an edit, an overdue run may come from the new schedule or time
+			// zone. Status does not record which schedule lastScheduleTime belongs
+			// to, so any spec edit also discards a run that was really missed. That
+			// is better than scaling the pool for a run that was never scheduled.
+			// Drop the record instead of only skipping the run: later reconciles no
+			// longer see the edit and would apply it.
+			next := schedule.Next(lastScheduleTime.In(loc))
+			if specChanged && !next.IsZero() && !next.After(baseline) {
+				lastScheduleTime = nil
+			} else {
+				baseline = lastScheduleTime.Time
+			}
 		}
 
 		nowInTZ := now.In(loc)

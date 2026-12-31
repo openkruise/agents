@@ -36,6 +36,7 @@ func TestEvaluateCronPolicies(t *testing.T) {
 		policies        []agentsv1alpha1.CronScalingPolicy
 		now             time.Time
 		existingStatus  []agentsv1alpha1.CronScalingPolicyStatus
+		specChanged     bool
 		expectedTarget  int32
 		expectedReason  string
 		expectNoTrigger bool
@@ -111,6 +112,43 @@ func TestEvaluateCronPolicies(t *testing.T) {
 			expectedReason: "cron policy \"morning\" triggered",
 		},
 		{
+			name: "spec changed — overdue run is not applied, even if it was really missed",
+			policies: []agentsv1alpha1.CronScalingPolicy{
+				{Name: "scale-up", Schedule: "0 8 * * *", TargetReplicas: 100, TimeZone: &utc},
+			},
+			now: time.Date(2026, 7, 3, 11, 0, 0, 0, time.UTC),
+			existingStatus: []agentsv1alpha1.CronScalingPolicyStatus{
+				{Name: "scale-up", LastScheduleTime: timePtr(2026, 7, 3, 6, 0, 0)},
+			},
+			specChanged:     true,
+			expectNoTrigger: true,
+		},
+		{
+			name: "spec changed — run in the current minute still fires",
+			policies: []agentsv1alpha1.CronScalingPolicy{
+				{Name: "scale-up", Schedule: "0 8 * * *", TargetReplicas: 100, TimeZone: &utc},
+			},
+			now: time.Date(2026, 7, 3, 8, 0, 5, 0, time.UTC),
+			existingStatus: []agentsv1alpha1.CronScalingPolicyStatus{
+				{Name: "scale-up", LastScheduleTime: timePtr(2026, 7, 2, 8, 0, 0)},
+			},
+			specChanged:    true,
+			expectedTarget: 100,
+			expectedReason: "cron policy \"scale-up\" triggered",
+		},
+		{
+			name: "spec changed — run already applied in the current minute does not fire again",
+			policies: []agentsv1alpha1.CronScalingPolicy{
+				{Name: "scale-up", Schedule: "0 8 * * *", TargetReplicas: 100, TimeZone: &utc},
+			},
+			now: time.Date(2026, 7, 3, 8, 0, 30, 0, time.UTC),
+			existingStatus: []agentsv1alpha1.CronScalingPolicyStatus{
+				{Name: "scale-up", LastScheduleTime: timePtr(2026, 7, 3, 8, 0, 0)},
+			},
+			specChanged:     true,
+			expectNoTrigger: true,
+		},
+		{
 			name: "invalid cron expression",
 			policies: []agentsv1alpha1.CronScalingPolicy{
 				{Name: "bad", Schedule: "NOT VALID", TargetReplicas: 10, TimeZone: &utc},
@@ -131,7 +169,7 @@ func TestEvaluateCronPolicies(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			target, reason, statuses, err := evaluateCronPolicies(
-				context.Background(), tt.policies, tt.now, tt.existingStatus,
+				context.Background(), tt.policies, tt.now, tt.existingStatus, tt.specChanged,
 			)
 
 			if tt.expectError != "" {
