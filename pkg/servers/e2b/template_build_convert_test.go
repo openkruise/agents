@@ -203,11 +203,11 @@ func TestConvertBuildRecipeFolding(t *testing.T) {
 			},
 			expected: &convertedBuild{
 				Image: "example/runtime@sha256:abc",
-				Steps: expectedBuildSteps(templatebuild.Command{Command: "prepare"}),
+				Steps: expectedBuildSteps(templatebuild.Command{Command: "prepare"}, workdirCommand("/srv", "root")),
 			},
 		},
 		{
-			name: "SDK Dockerfile defaults add no step",
+			name: "SDK Dockerfile defaults create the final WORKDIR",
 			request: models.TemplateBuildStartV2{
 				FromImage: strPtr("example/runtime@sha256:abc"),
 				Steps: []models.TemplateStep{
@@ -220,7 +220,10 @@ func TestConvertBuildRecipeFolding(t *testing.T) {
 			},
 			expected: &convertedBuild{
 				Image: "example/runtime@sha256:abc",
-				Steps: expectedBuildSteps(templatebuild.Command{Command: "prepare", User: "root", Cwd: "/"}),
+				Steps: expectedBuildSteps(
+					templatebuild.Command{Command: "prepare", User: "root", Cwd: "/"},
+					workdirCommand("/home/user", "user"),
+				),
 			},
 		},
 		{
@@ -239,12 +242,15 @@ func TestConvertBuildRecipeFolding(t *testing.T) {
 			},
 		},
 		{
-			name: "WORKDIR without any RUN or COPY adds no step",
+			name: "WORKDIR is created without any RUN or COPY",
 			request: models.TemplateBuildStartV2{
 				FromImage: strPtr("example/runtime@sha256:abc"),
 				Steps:     []models.TemplateStep{{Type: "WORKDIR", Args: []string{"/srv"}}},
 			},
-			expected: &convertedBuild{Image: "example/runtime@sha256:abc", Steps: []templatebuild.Step{}},
+			expected: &convertedBuild{
+				Image: "example/runtime@sha256:abc",
+				Steps: expectedBuildSteps(workdirCommand("/srv", "root")),
+			},
 		},
 		{
 			name: "root WORKDIR adds no step and other paths are cleaned",
@@ -310,6 +316,7 @@ func TestCreateWorkdirCommand(t *testing.T) {
 		{name: "numeric user with empty group", dir: "app", owner: "1000:", wantOwner: "1000:1000", wantTop: "app"},
 		{name: "explicit group", dir: "app", owner: "agent:staff", wantOwner: "agent:staff", wantTop: "app"},
 		{name: "quoted path", dir: "it's $HOME", owner: "agent", wantOwner: "agent:", wantTop: "it's $HOME"},
+		{name: "newline at the end of a parent", dir: "new\n/app", owner: "agent", wantOwner: "agent:", wantTop: "new\n"},
 		{name: "existing directory keeps its owner", dir: "existing", owner: "agent"},
 		{name: "path is a file", dir: "file", owner: "agent", wantErr: true},
 	} {
