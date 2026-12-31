@@ -19,6 +19,7 @@ package cache_test
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -98,6 +99,51 @@ func TestNewSandboxResumeTask_BoundAction(t *testing.T) {
 	assert.NoError(t, task.Wait(100*time.Millisecond))
 	_, ok = c.GetWaitHooks().Load(key)
 	assert.False(t, ok)
+}
+
+func TestNewSandboxResumeTask_Installer(t *testing.T) {
+	for _, tc := range []struct {
+		resume, upgrade, wantErr string
+	}{
+		{agentsv1alpha1.SandboxResumeReasonReclaimAdopt, agentsv1alpha1.SandboxUpgradingReasonInstalling, ""},
+		{agentsv1alpha1.SandboxResumeReasonReclaimDrift, agentsv1alpha1.SandboxUpgradingReasonPostUpgrade, ""},
+		{agentsv1alpha1.SandboxResumeReasonReclaimAdopt, agentsv1alpha1.SandboxUpgradingReasonInstallingFailed, "InstallingFailed"},
+		{agentsv1alpha1.SandboxResumeReasonResumePod, agentsv1alpha1.SandboxUpgradingReasonInstalling, "not resumable"},
+	} {
+		t.Run(tc.resume+"/"+tc.upgrade, func(t *testing.T) {
+			c, cli, err := cachetest.NewTestCacheWithSandboxStatusNotifications(t)
+			require.NoError(t, err)
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				sbx := makePausedSandbox("installer", corev1.ConditionTrue)
+				sbx.Spec.UpgradePolicy = &agentsv1alpha1.SandboxUpgradePolicy{Type: agentsv1alpha1.SandboxUpgradePolicyInstallerUpdate, PatchVersion: "v2"}
+				require.NoError(t, cli.Create(ctx, sbx))
+				task, err := c.NewSandboxResumeTask(ctx, sbx.DeepCopy())
+				require.NoError(t, err)
+				done := make(chan error, 1)
+				go func() { done <- task.Wait(time.Second) }()
+				synctest.Wait()
+
+				sbx.Status.Phase = agentsv1alpha1.SandboxUpgrading
+				sbx.Status.Conditions = []metav1.Condition{
+					{Type: string(agentsv1alpha1.SandboxConditionResumed), Status: metav1.ConditionTrue, Reason: tc.resume},
+					{Type: string(agentsv1alpha1.SandboxConditionUpgrading), Status: metav1.ConditionFalse, Reason: tc.upgrade},
+				}
+				require.NoError(t, cli.Status().Update(ctx, sbx))
+				synctest.Wait()
+				if tc.wantErr != "" {
+					require.ErrorContains(t, <-done, tc.wantErr)
+					return
+				}
+				require.Empty(t, done, "resume must wait for the installer")
+				sbx.Status.Phase = agentsv1alpha1.SandboxRunning
+				sbx.Status.InstalledPatchVersion = "v2"
+				sbx.Status.Conditions = []metav1.Condition{{Type: string(agentsv1alpha1.SandboxConditionReady), Status: metav1.ConditionTrue}}
+				require.NoError(t, cli.Status().Update(ctx, sbx))
+				require.NoError(t, <-done)
+			})
+		})
+	}
 }
 
 func TestNewSandboxWaitReadyTask_BoundAction(t *testing.T) {

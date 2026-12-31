@@ -137,6 +137,7 @@ func TestSetMemoryPersistence(t *testing.T) {
 func TestSandbox_SaveTimeoutWithPolicy(t *testing.T) {
 	base := time.Now().Truncate(time.Second)
 	short := timeout.Options{ShutdownTime: base.Add(10 * time.Minute)}
+	next := timeout.Options{ShutdownTime: short.ShutdownTime.Add(time.Second)}
 	long := timeout.Options{ShutdownTime: base.Add(20 * time.Minute)}
 	shortAutoPause := timeout.Options{PauseTime: short.ShutdownTime, ShutdownTime: base.Add(time.Hour)}
 	longAutoPause := timeout.Options{PauseTime: long.ShutdownTime, ShutdownTime: base.Add(2 * time.Hour)}
@@ -175,6 +176,22 @@ func TestSandbox_SaveTimeoutWithPolicy(t *testing.T) {
 			name:    "extend only rejects a shorter auto-pause deadline without backfilling retention",
 			current: longAutoPause, requested: shortAutoPause, policy: timeout.UpdatePolicyExtendOnly,
 			requestedRetention: ptr.To("30m"), expectTimeout: longAutoPause,
+		},
+		{
+			name:    "extend only skips a later shutdown in the same stored second",
+			current: short, requested: timeout.Options{ShutdownTime: next.ShutdownTime.Add(-time.Nanosecond)},
+			policy: timeout.UpdatePolicyExtendOnly, expectTimeout: short,
+		},
+		{
+			name:    "extend only skips a same-second pause without changing retention",
+			current: shortAutoPause, requested: timeout.Options{PauseTime: shortAutoPause.PauseTime.Add(time.Millisecond), ShutdownTime: longAutoPause.ShutdownTime},
+			policy: timeout.UpdatePolicyExtendOnly, expectTimeout: shortAutoPause,
+			initialRetention: "10m", requestedRetention: ptr.To("30m"), wantRetention: "10m",
+		},
+		{
+			name:    "extend only writes the next second",
+			current: short, requested: next, policy: timeout.UpdatePolicyExtendOnly,
+			expectUpdated: true, expectTimeout: next,
 		},
 		{
 			name: "extend only updates when requested timeout extends current timeout",

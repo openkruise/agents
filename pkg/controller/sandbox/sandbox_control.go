@@ -71,6 +71,8 @@ func (r *SandboxReconciler) resolveSandboxPod(ctx context.Context, args *core.En
 	case owner == nil && box.Status.PodInfo.Name == "" && (!creating || !box.DeletionTimestamp.IsZero()):
 		// Legacy unbound Sandboxes can have an ownerless, same-name Pod.
 		args.Pod = pod
+	case acceptsExternalPod(box, pod):
+		args.Pod = pod
 	case !box.DeletionTimestamp.IsZero() || (box.Spec.Paused && !creating):
 		return pod, nil, nil // Leave another owner's Pod alone during cleanup.
 	case !creating:
@@ -87,6 +89,25 @@ func (r *SandboxReconciler) resolveSandboxPod(ctx context.Context, args *core.En
 		return pod, &ctrl.Result{RequeueAfter: time.Second}, nil
 	}
 	return pod, nil, nil
+}
+
+// Extensions may register policies at startup for Pods managed outside a Sandbox.
+// With neither policy set, normal ownership and completion rules apply.
+var (
+	acceptExternalSandboxPod   func(*agentsv1alpha1.Sandbox, *corev1.Pod) bool
+	ignoreSandboxPodCompletion func(*corev1.Pod) bool
+)
+
+func acceptsExternalPod(box *agentsv1alpha1.Sandbox, pod *corev1.Pod) bool {
+	return acceptExternalSandboxPod != nil && box.DeletionTimestamp.IsZero() &&
+		utils.GetSandboxOwnerReference(pod) == nil && acceptExternalSandboxPod(box, pod)
+}
+
+func updateStatusIfPodCompleted(pod *corev1.Pod, status *agentsv1alpha1.SandboxStatus) bool {
+	if ignoreSandboxPodCompletion != nil && pod != nil && utils.GetSandboxOwnerReference(pod) == nil && ignoreSandboxPodCompletion(pod) {
+		return false
+	}
+	return core.UpdateStatusIfPodCompleted(pod, status)
 }
 
 func (r *SandboxReconciler) lookupPod(ctx context.Context, namespace, name string) (*corev1.Pod, error) {

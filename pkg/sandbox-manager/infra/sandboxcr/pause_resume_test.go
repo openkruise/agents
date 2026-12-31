@@ -1471,11 +1471,15 @@ func TestSandbox_ResumeRefreshesBeforePreconditionChecksAndUpdatesLatest(t *test
 
 func TestSandbox_ResumeAllowsAlreadyResumedLatestForStalePausedWrapper(t *testing.T) {
 	tests := []struct {
-		name string
+		name     string
+		reclaim  bool
+		replaced bool
 	}{
 		{
 			name: "local paused wrapper treats latest running sandbox as already resumed",
 		},
+		{name: "stale Reclaim pause conflicts with a completed resume", reclaim: true},
+		{name: "stale Reclaim pause cannot resume a replacement", reclaim: true, replaced: true},
 	}
 
 	for _, tt := range tests {
@@ -1516,6 +1520,15 @@ func TestSandbox_ResumeAllowsAlreadyResumedLatestForStalePausedWrapper(t *testin
 				},
 			}
 
+			if tt.reclaim {
+				local.Spec.PauseStrategy = &v1alpha1.PauseStrategy{Type: v1alpha1.PauseStrategyReclaim}
+				local.Status.Conditions[0].Reason = v1alpha1.SandboxPausedReasonReclaimPauseSucceed
+				local.ResourceVersion = "1"
+				if tt.replaced {
+					latest.UID = "replacement-uid"
+				}
+			}
+
 			cache, fc, err := cachetest.NewTestCache(t)
 			require.NoError(t, err)
 			require.NoError(t, cache.Run(t.Context()))
@@ -1524,13 +1537,27 @@ func TestSandbox_ResumeAllowsAlreadyResumedLatestForStalePausedWrapper(t *testin
 			time.Sleep(10 * time.Millisecond)
 
 			s := AsSandbox(local, cache)
+			if tt.reclaim {
+				// Keep the resume waiter on the old pause even after the API reports Ready.
+				informer, _, err := cachetest.NewTestCache(t, local.DeepCopy())
+				require.NoError(t, err)
+				s.Cache = &apiReaderOverrideCache{Provider: informer, apiReader: fc, client: fc}
+			}
 			resumeCtx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
-			require.NoError(t, s.Resume(resumeCtx, infra.ResumeOptions{}))
+			err = s.Resume(resumeCtx, infra.ResumeOptions{})
+			if tt.replaced {
+				require.ErrorIs(t, err, claim.ErrSandboxIdentityChanged)
+				assert.Equal(t, local.UID, s.UID)
+				return
+			}
+			require.NoError(t, err)
 
 			var updatedSbx v1alpha1.Sandbox
 			require.NoError(t, fc.Get(t.Context(), types.NamespacedName{Namespace: latest.Namespace, Name: latest.Name}, &updatedSbx))
 			assert.False(t, updatedSbx.Spec.Paused)
+			assert.Equal(t, latest.ResourceVersion, updatedSbx.ResourceVersion)
+			assert.Equal(t, latest.ResourceVersion, s.ResourceVersion)
 			state, reason := utils.GetSandboxState(&updatedSbx)
 			assert.Equal(t, sandboxstate.Running, state, reason)
 
@@ -1730,6 +1757,7 @@ func TestSandbox_ResumeMutatorAtomicity(t *testing.T) {
 	cases := []struct {
 		name           string
 		initialPaused  bool
+		reclaim        bool
 		initialPauseAt *metav1.Time
 		initialShutAt  *metav1.Time
 		optsTimeout    *timeout.Options
@@ -1745,6 +1773,13 @@ func TestSandbox_ResumeMutatorAtomicity(t *testing.T) {
 				ShutdownTime: realShutdownAt.Time,
 			},
 			want: expected{paused: false, pauseTime: &realPauseAt, shutdownTime: &realShutdownAt},
+		},
+		{
+			name:          "confirmed Reclaim pause uses the observed version",
+			initialPaused: true, reclaim: true,
+			initialPauseAt: &stalePauseAt, initialShutAt: &realShutdownAt,
+			optsTimeout: &timeout.Options{PauseTime: realPauseAt.Time, ShutdownTime: realShutdownAt.Time},
+			want:        expected{pauseTime: &realPauseAt, shutdownTime: &realShutdownAt},
 		},
 		{
 			name:           "winner-no-placeholder",
@@ -1821,6 +1856,12 @@ func TestSandbox_ResumeMutatorAtomicity(t *testing.T) {
 				},
 			}
 
+			if tc.reclaim {
+				sandbox.UID = "reclaim-uid"
+				sandbox.Spec.PauseStrategy = &v1alpha1.PauseStrategy{Type: v1alpha1.PauseStrategyReclaim}
+				sandbox.Status.Conditions[0].Reason = v1alpha1.SandboxPausedReasonReclaimPauseSucceed
+			}
+
 			cache, fc, err := cachetest.NewTestCache(t)
 			require.NoError(t, err)
 			require.NoError(t, cache.Run(t.Context()))
@@ -1854,15 +1895,23 @@ func TestSandbox_ResumeMutatorAtomicity(t *testing.T) {
 				},
 			})
 
+			liveReads := 0
+			reader := interceptor.NewClient(fc.(ctrl.WithWatch), interceptor.Funcs{
+				Get: func(ctx context.Context, c ctrl.WithWatch, key ctrl.ObjectKey, obj ctrl.Object, opts ...ctrl.GetOption) error {
+					liveReads++
+					return c.Get(ctx, key, obj, opts...)
+				},
+			})
 			s := AsSandbox(sandbox.DeepCopy(), &apiReaderOverrideCache{
-				Provider: cache,
-				client:   interceptedClient,
+				Provider: cache, client: interceptedClient, apiReader: reader,
 			})
 
 			err = s.Resume(t.Context(), infra.ResumeOptions{
 				Timeout: tc.optsTimeout,
 			})
 			require.NoError(t, err)
+
+			assert.Equal(t, tc.reclaim, liveReads == 0, "only a confirmed Reclaim resume skips live reads")
 
 			// Loser case: Resume early-returns; no Patch should have happened.
 			if !tc.initialPaused {

@@ -23,6 +23,7 @@ import (
 	"strings"
 	"time"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -220,6 +221,13 @@ func PropagateSandboxToken(ctx context.Context, sbx *agentsv1alpha1.Sandbox, tok
 // cost covers issue, propagate and record, up to the failing phase on error.
 func ProcessSandboxToken(ctx context.Context, c client.Client, sbx *agentsv1alpha1.Sandbox,
 	rtOpts ...agentsruntime.Option) (time.Duration, error) {
+	return ProcessSandboxTokenWithVersionCheck(ctx, c, sbx, false, rtOpts...)
+}
+
+// ProcessSandboxTokenWithVersionCheck optionally checks the observed version
+// when recording expiration and returns the new version on sbx for the next write.
+func ProcessSandboxTokenWithVersionCheck(ctx context.Context, c client.Client, sbx *agentsv1alpha1.Sandbox,
+	requireVersion bool, rtOpts ...agentsruntime.Option) (time.Duration, error) {
 	// Measure the whole issue -> propagate -> record lifecycle so callers record
 	// the total cost of the security-token step, not just token issuance.
 	start := time.Now()
@@ -235,39 +243,34 @@ func ProcessSandboxToken(ctx context.Context, c client.Client, sbx *agentsv1alph
 		return time.Since(start), fmt.Errorf("failed to propagate security token: %w", err)
 	}
 
-	if err := recordTokenRefreshStatus(ctx, c, sbx, tokenResp); err != nil {
+	if err := recordTokenRefreshStatus(ctx, c, sbx, tokenResp, requireVersion); err != nil {
 		return time.Since(start), fmt.Errorf("failed to record security token refresh status: %w", err)
 	}
 	return time.Since(start), nil
 }
 
-// recordTokenRefreshStatus persists the freshly issued token's expiration into
-// the sandbox annotation AgentKeyTokenRefreshStatus via a MergeFrom patch, so
-// the security-token-refresh controller re-arms its schedule from the new
-// expiry without stomping concurrent updates to unrelated fields.
-//
-// MergeFrom is lazy: it only reads the base object to compute the diff at Patch
-// time, so cloning `updated` alone keeps the caller's object untouched until the
-// patch succeeds. On success the annotation is mirrored back onto the caller's
-// sandbox in place, so callers holding the same pointer observe the new value
-// without an extra apiserver read; on failure the caller's object is left
-// unchanged so the caller can decide how to recover.
-func recordTokenRefreshStatus(ctx context.Context, c client.Client, sbx *agentsv1alpha1.Sandbox, tokenResp *TokenResponse) error {
+// recordTokenRefreshStatus re-arms the refresh controller without overwriting
+// unrelated changes. MergeFrom reads the base lazily, so patch a copy and
+// mirror the annotation only after success. A version-checked caller can
+// also reuse the returned version without another read.
+func recordTokenRefreshStatus(ctx context.Context, c client.Client, sbx *agentsv1alpha1.Sandbox,
+	tokenResp *TokenResponse, requireVersion bool) error {
 	raw, err := EncodeTokenRefreshStatus(BuildTokenRefreshStatus(tokenResp))
 	if err != nil {
 		return fmt.Errorf("failed to marshal token refresh status: %w", err)
 	}
 	updated := sbx.DeepCopy()
-	if updated.Annotations == nil {
-		updated.Annotations = make(map[string]string, 1)
+	metav1.SetMetaDataAnnotation(&updated.ObjectMeta, AgentKeyTokenRefreshStatus, raw)
+	patch := client.MergeFrom(sbx)
+	if requireVersion {
+		patch = client.MergeFromWithOptions(sbx, client.MergeFromWithOptimisticLock{})
 	}
-	updated.Annotations[AgentKeyTokenRefreshStatus] = raw
-	if err := c.Patch(ctx, updated, client.MergeFrom(sbx)); err != nil {
+	if err := c.Patch(ctx, updated, patch); err != nil {
 		return fmt.Errorf("failed to patch token refresh status annotation: %w", err)
 	}
-	if sbx.Annotations == nil {
-		sbx.Annotations = make(map[string]string, 1)
+	if requireVersion {
+		sbx.ResourceVersion = updated.ResourceVersion
 	}
-	sbx.Annotations[AgentKeyTokenRefreshStatus] = raw
+	metav1.SetMetaDataAnnotation(&sbx.ObjectMeta, AgentKeyTokenRefreshStatus, raw)
 	return nil
 }

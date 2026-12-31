@@ -392,15 +392,40 @@ func validateResume(sbx *agentsv1alpha1.Sandbox) error {
 	return nil
 }
 
+// Only use an observation that will issue a version-checked write. A cached
+// no-op or rejection is insufficient to decide the outcome of a resume.
+func canPatchReclaimResume(sbx *agentsv1alpha1.Sandbox) bool {
+	if sbx.UID == "" || sbx.ResourceVersion == "" {
+		return false
+	}
+	if !sbx.Spec.Paused || sbx.Status.Phase != agentsv1alpha1.SandboxPaused ||
+		agentsv1alpha1.PauseStrategyTypeFor(sbx) != agentsv1alpha1.PauseStrategyReclaim {
+		return false
+	}
+	paused := GetSandboxCondition(sbx, agentsv1alpha1.SandboxConditionPaused)
+	resumable, _ := utils.IsSandboxResumable(sbx)
+	return paused.Reason == agentsv1alpha1.SandboxPausedReasonReclaimPauseSucceed && !sandboxobservation.Ready(sbx) && resumable
+}
+
 func (s *Sandbox) Resume(ctx context.Context, opts infra.ResumeOptions) (err error) {
 	ctx, span := tracing.StartManagerSpan(ctx, tracing.SpanInfraResume)
 	// Keep the closure: a direct defer tracing.EndSpan(ctx, span, err) would
 	// evaluate err while still nil and record every failure as success.
 	defer func() { tracing.EndSpan(ctx, span, err) }()
-	log := klog.FromContext(ctx).WithValues("sandbox", klog.KObj(s.Sandbox))
+	// Only an optimistic Reclaim write may refresh on conflict.
+	strict := opts.OpenKruise.RequireObservedVersion
+	if strict || canPatchReclaimResume(s.Sandbox) {
+		if err := s.resume(ctx, opts, true); strict || !apierrors.IsConflict(err) {
+			return err
+		}
+	}
+	return s.resume(ctx, opts, false)
+}
 
+func (s *Sandbox) resume(ctx context.Context, opts infra.ResumeOptions, useObservedVersion bool) error {
+	log := klog.FromContext(ctx).WithValues("sandbox", klog.KObj(s.Sandbox))
 	patch := claim.RetryPatch
-	if opts.OpenKruise.RequireObservedVersion {
+	if useObservedVersion {
 		patch = claim.PatchObserved
 	} else if err := s.refreshFromAPIReader(ctx); err != nil {
 		return err

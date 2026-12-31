@@ -91,6 +91,23 @@ func (c *Cache) NewSandboxPauseTask(ctx context.Context, sbx *agentsv1alpha1.San
 	)
 }
 
+// A direct Reclaim can finish runtime initialization before an outstanding
+// installer patch. Only an existing resume wait may follow that upgrade.
+func reclaimInstallerRunning(s *agentsv1alpha1.Sandbox) bool {
+	policy := s.Spec.UpgradePolicy
+	if s.Status.Phase != agentsv1alpha1.SandboxUpgrading || s.Spec.Paused ||
+		policy == nil || policy.Type != agentsv1alpha1.SandboxUpgradePolicyInstallerUpdate {
+		return false
+	}
+	resumed := sandboxobservation.Condition(&s.Status, string(agentsv1alpha1.SandboxConditionResumed))
+	if resumed == nil || resumed.Status != metav1.ConditionTrue ||
+		(resumed.Reason != agentsv1alpha1.SandboxResumeReasonReclaimAdopt && resumed.Reason != agentsv1alpha1.SandboxResumeReasonReclaimDrift) {
+		return false
+	}
+	state, _ := utils.GetSandboxState(s)
+	return state != sandboxstate.Dead && state != sandboxstate.Expired
+}
+
 // NewSandboxResumeTask builds a pre-acquired WaitTask that succeeds when the
 // sandbox Ready condition is True.
 //
@@ -99,14 +116,22 @@ func (c *Cache) NewSandboxPauseTask(ctx context.Context, sbx *agentsv1alpha1.San
 // stay lazy because they do not protect caller-side target-state mutation.
 func (c *Cache) NewSandboxResumeTask(ctx context.Context, sbx *agentsv1alpha1.Sandbox) (*cacheutils.WaitTask[*agentsv1alpha1.Sandbox], error) {
 	check := func(s *agentsv1alpha1.Sandbox) (bool, error) {
+		if reclaimInstallerRunning(s) {
+			upgrade := sandboxobservation.Condition(&s.Status, string(agentsv1alpha1.SandboxConditionUpgrading))
+			if upgrade != nil {
+				switch upgrade.Reason {
+				case agentsv1alpha1.SandboxUpgradingReasonPreUpgradeFailed,
+					agentsv1alpha1.SandboxUpgradingReasonInstallingFailed,
+					agentsv1alpha1.SandboxUpgradingReasonPostUpgradeFailed:
+					return false, fmt.Errorf("sandbox %s/%s installer upgrade failed: %s", s.Namespace, s.Name, upgrade.Reason)
+				}
+			}
+			return false, nil
+		}
 		if resumable, reason := utils.IsSandboxResumable(s); !resumable {
 			return false, fmt.Errorf("sandbox %s/%s is not resumable, reason: %s", s.Namespace, s.Name, reason)
 		}
-		cond := sandboxobservation.Condition(&s.Status, string(agentsv1alpha1.SandboxConditionReady))
-		if cond == nil {
-			return false, nil
-		}
-		return cond.Status == metav1.ConditionTrue, nil
+		return sandboxobservation.Ready(s), nil
 	}
 	return cacheutils.NewAcquiredWaitTask[*agentsv1alpha1.Sandbox](
 		ctx, c.waitHooks, cacheutils.WaitActionResume, sbx, c.SandboxUpdateFunc, check,

@@ -159,6 +159,17 @@ func RequiresInplaceUpgrade(box *agentsv1alpha1.Sandbox) bool {
 		box.Spec.UpgradePolicy.Type == agentsv1alpha1.SandboxUpgradePolicyInplaceUpdate
 }
 
+// MarkUpgradePending holds delivery until the upgrade, including PostUpgrade, succeeds.
+func MarkUpgradePending(status *agentsv1alpha1.SandboxStatus) {
+	utils.SetSandboxCondition(status, metav1.Condition{
+		Type:               string(agentsv1alpha1.SandboxConditionReady),
+		Status:             metav1.ConditionFalse,
+		Reason:             agentsv1alpha1.SandboxReadyReasonUpgrading,
+		Message:            "sandbox is upgrading",
+		LastTransitionTime: metav1.Now(),
+	})
+}
+
 // EnsureSandboxUpgraded drives the sandbox upgrade state machine and keeps
 // installer failures terminal while replacement stages can fall through and retry.
 //
@@ -177,14 +188,7 @@ func (r *UpgradeControl) EnsureSandboxUpgraded(ctx context.Context, args EnsureF
 		box.Spec.UpgradePolicy.Type == agentsv1alpha1.SandboxUpgradePolicyCheckpointRestore
 	isInstallerUpdate := RequiresInstallerUpgrade(box)
 
-	// Set Ready=False during upgrade
-	utils.SetSandboxCondition(newStatus, metav1.Condition{
-		Type:               string(agentsv1alpha1.SandboxConditionReady),
-		Status:             metav1.ConditionFalse,
-		Reason:             agentsv1alpha1.SandboxReadyReasonUpgrading,
-		Message:            "sandbox is upgrading",
-		LastTransitionTime: metav1.Now(),
-	})
+	MarkUpgradePending(newStatus)
 	upgradeCond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionUpgrading))
 	// First entry — if the sandbox was paused, start with Resuming to ensure it is
 	// woken up before proceeding with the upgrade lifecycle. Otherwise start at
