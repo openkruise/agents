@@ -18,6 +18,7 @@ package models
 
 import (
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -618,6 +619,8 @@ func TestParseExtensionCSIMount(t *testing.T) {
 		expectError  bool
 		expectVolume string
 		expectMount  string
+		expectCount  int    // when set, the expected number of mount configs
+		expectErrMsg string // when set, a substring of the expected error
 	}{
 		{
 			name: "valid csi mount extension",
@@ -675,6 +678,44 @@ func TestParseExtensionCSIMount(t *testing.T) {
 			expectVolume: "",
 			expectMount:  "",
 		},
+		{
+			name: "multi mount config alone",
+			metadata: map[string]string{
+				ExtensionKeyClaimWithCSIMount_MountConfig: `[{"pvName":"vol1","mountPath":"/data"},{"pvName":"vol2","mountPath":"/logs"}]`,
+			},
+			expectError:  false,
+			expectVolume: "vol1",
+			expectMount:  "/data",
+			expectCount:  2,
+		},
+		{
+			name: "multi mount config with single volume name and mount point",
+			metadata: map[string]string{
+				ExtensionKeyClaimWithCSIMount_MountConfig: `[{"pvName":"vol1","mountPath":"/data"},{"pvName":"vol2","mountPath":"/logs"}]`,
+				ExtensionKeyClaimWithCSIMount_VolumeName:  "vol3",
+				ExtensionKeyClaimWithCSIMount_MountPoint:  "/other",
+			},
+			expectError:  true,
+			expectErrMsg: "mutually exclusive",
+		},
+		{
+			name: "multi mount config with single mount point only",
+			metadata: map[string]string{
+				ExtensionKeyClaimWithCSIMount_MountConfig: `[{"pvName":"vol1","mountPath":"/data"}]`,
+				ExtensionKeyClaimWithCSIMount_MountPoint:  "/other",
+			},
+			expectError:  true,
+			expectErrMsg: "mutually exclusive",
+		},
+		{
+			name: "multi mount config with single subpath only",
+			metadata: map[string]string{
+				ExtensionKeyClaimWithCSIMount_MountConfig: `[{"pvName":"vol1","mountPath":"/data"}]`,
+				ExtensionKeyClaimWithCSIMount_SubPath:     "sub",
+			},
+			expectError:  true,
+			expectErrMsg: "mutually exclusive",
+		},
 	}
 
 	for _, tt := range tests {
@@ -689,8 +730,14 @@ func TestParseExtensionCSIMount(t *testing.T) {
 				t.Errorf("parseExtensionCSIMount() error = %v, expectError %v", err, tt.expectError)
 				return
 			}
+			if tt.expectErrMsg != "" && !strings.Contains(err.Error(), tt.expectErrMsg) {
+				t.Errorf("parseExtensionCSIMount() error = %v, want it to contain %q", err, tt.expectErrMsg)
+			}
 
 			if !tt.expectError {
+				if tt.expectCount != 0 && len(req.Extensions.CSIMount.MountConfigs) != tt.expectCount {
+					t.Errorf("Expected %d mount configs, got %d", tt.expectCount, len(req.Extensions.CSIMount.MountConfigs))
+				}
 				if tt.expectVolume != "" && req.Extensions.CSIMount.MountConfigs[0].PvName != tt.expectVolume {
 					t.Errorf("Expected volume name '%s', got '%s'", tt.expectVolume, req.Extensions.CSIMount.MountConfigs[0].PvName)
 				}
