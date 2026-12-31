@@ -129,6 +129,10 @@ func runCreateSuoWithClient(client apiv1alpha1.ApiV1alpha1Interface, opts *creat
 		return fmt.Errorf("no sandboxes found matching selector %q in namespace %q", opts.selector, ns)
 	}
 
+	if err := validateSuoImageContainers(sandboxList.Items, images); err != nil {
+		return err
+	}
+
 	suo := &agentsv1alpha1.SandboxUpdateOps{
 		ObjectMeta: metav1.ObjectMeta{
 			GenerateName: "suo-",
@@ -148,6 +152,57 @@ func runCreateSuoWithClient(client apiv1alpha1.ApiV1alpha1Interface, opts *creat
 	fmt.Printf("sandboxupdateops.agents.kruise.io/%s created (selector: %s, images: %s)\n",
 		created.Name, opts.selector, strings.Join(formatSuoImagePairs(images), ", "))
 	return nil
+}
+
+// validateSuoImageContainers checks that every container named in images is a
+// container in the template of each matched sandbox that the SandboxUpdateOps
+// controller can update. The SUO patch merges spec.containers by name, so a
+// name a sandbox does not have (a typo, or an init container) would add a new
+// container running that image instead of updating an existing one. The
+// controller patches only an inline spec.template, so a sandbox without one is
+// rejected as well.
+func validateSuoImageContainers(sandboxes []agentsv1alpha1.Sandbox, images map[string]string) error {
+	names := make([]string, 0, len(images))
+	for name := range images {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	for i := range sandboxes {
+		sbx := &sandboxes[i]
+		if !isSuoUpdatableSandbox(sbx) {
+			continue
+		}
+		if sbx.Spec.Template == nil {
+			return fmt.Errorf("sandbox %q has no inline spec.template, so a SandboxUpdateOps cannot update its containers", sbx.Name)
+		}
+		containers := make(map[string]bool, len(sbx.Spec.Template.Spec.Containers))
+		for _, c := range sbx.Spec.Template.Spec.Containers {
+			containers[c.Name] = true
+		}
+		for _, name := range names {
+			if !containers[name] {
+				return fmt.Errorf("container %q not found in sandbox %q", name, sbx.Name)
+			}
+		}
+	}
+	return nil
+}
+
+// isSuoUpdatableSandbox reports whether the SandboxUpdateOps controller can
+// pick sbx as an update target. The controller skips sandboxes that are being
+// deleted, sandboxes in a terminal phase, and SandboxSet pool members.
+func isSuoUpdatableSandbox(sbx *agentsv1alpha1.Sandbox) bool {
+	if !sbx.DeletionTimestamp.IsZero() {
+		return false
+	}
+	if sbx.Status.Phase == agentsv1alpha1.SandboxSucceeded || sbx.Status.Phase == agentsv1alpha1.SandboxFailed {
+		return false
+	}
+	owner := metav1.GetControllerOfNoCopy(sbx)
+	return owner == nil ||
+		owner.Kind != agentsv1alpha1.SandboxSetControllerKind.Kind ||
+		owner.APIVersion != agentsv1alpha1.SandboxSetControllerKind.GroupVersion().String()
 }
 
 // buildSuoImagePatch generates a Strategic Merge Patch JSON for container image updates.
