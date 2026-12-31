@@ -25,7 +25,9 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
+	ctrlconfig "sigs.k8s.io/controller-runtime/pkg/config"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -104,6 +106,9 @@ func newTestManager(t *testing.T) ctrl.Manager {
 		Scheme:                 scheme,
 		Metrics:                metricsserver.Options{BindAddress: "0"},
 		HealthProbeBindAddress: "0",
+		// Each run registers the same controller name; skip the process-wide
+		// uniqueness check so the test can be repeated with -count.
+		Controller: ctrlconfig.Controller{SkipNameValidation: ptr.To(true)},
 	})
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
@@ -112,9 +117,7 @@ func newTestManager(t *testing.T) ctrl.Manager {
 }
 
 func TestSetupWithManager_RegistersWithoutError(t *testing.T) {
-	// Only one registration per process is possible due to the global controller
-	// name uniqueness check in controller-runtime. We exercise the full
-	// SetupWithManager call path once, which is sufficient for coverage.
+	// Exercise the full SetupWithManager registration path without starting the manager.
 	mgr := newTestManager(t)
 	r := NewReconciler(Options{})
 	if err := r.SetupWithManager(mgr); err != nil {
