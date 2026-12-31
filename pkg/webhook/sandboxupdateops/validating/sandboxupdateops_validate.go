@@ -20,19 +20,24 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"reflect"
+	"slices"
 	"strings"
 
 	admissionv1 "k8s.io/api/admission/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	intstrutil "k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/apimachinery/pkg/util/strategicpatch"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
+	kjson "sigs.k8s.io/json"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 )
@@ -107,11 +112,22 @@ func (h *SandboxUpdateOpsValidatingHandler) handleCreate(ctx context.Context, ob
 		}
 	}
 
-	// 4. Validate the update strategy: installer presence and the
+	// 4. Validate the patch itself. The controller applies it to every selected
+	// sandbox's PodTemplateSpec, so a patch that cannot be applied fails on every
+	// reconcile and keeps the ops in Updating, and an unknown or misplaced field
+	// is silently dropped and the ops completes without changing anything.
+	if len(obj.Spec.Patch.Raw) > 0 {
+		if err := validateTemplatePatch(obj.Spec.Patch.Raw); err != nil {
+			errList = append(errList, field.Invalid(specPath.Child("patch"), field.OmitValueType{},
+				"patch must be a strategic merge patch of the sandbox spec.template (a PodTemplateSpec), field paths are relative to spec.patch: "+err.Error()))
+		}
+	}
+
+	// 5. Validate the update strategy: installer presence and the
 	// no-image-change rule for strategies that preserve the writable layer.
 	errList = append(errList, h.validateUpdateStrategy(obj, specPath)...)
 
-	// 5. Check for active (non-terminal) SandboxUpdateOps in the same namespace
+	// 6. Check for active (non-terminal) SandboxUpdateOps in the same namespace
 	opsList := &agentsv1alpha1.SandboxUpdateOpsList{}
 	if err := h.Client.List(ctx, opsList, client.InNamespace(obj.Namespace)); err != nil {
 		return admission.Errored(http.StatusInternalServerError, err)
@@ -248,6 +264,219 @@ func validateInstallerSpec(installer *agentsv1alpha1.InstallerSpec, path *field.
 	}
 
 	return errList
+}
+
+// validateTemplatePatch checks that raw is a strategic merge patch of a
+// PodTemplateSpec, which is how the controller applies it to each sandbox's
+// spec.template.
+//
+// The patch fields, with the values of list directives added to their lists,
+// must decode into a PodTemplateSpec with no unknown fields and no type
+// mismatches. Field names are matched case sensitively, as the API server
+// does. The controller decodes the merged template without regard to case, so
+// a field such as "Image" is ignored when the template already has "image" and
+// is applied otherwise.
+//
+// The patch must then apply cleanly onto its own directive-free copy. Unlike
+// an empty template, that copy contains every list the patch touches, so the
+// strategic merge checks list elements, merge keys and directives here instead
+// of failing on every reconcile.
+func validateTemplatePatch(raw []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var patch interface{}
+	if err := dec.Decode(&patch); err != nil {
+		return err
+	}
+	if _, ok := patch.(map[string]interface{}); !ok {
+		return fmt.Errorf("patch must be a JSON object")
+	}
+	if err := checkPatchValues(patch, ""); err != nil {
+		return err
+	}
+
+	typed, err := json.Marshal(copyPatch(patch, appendDirectiveValues))
+	if err != nil {
+		return err
+	}
+	strictErrs, err := kjson.UnmarshalStrict(typed, &corev1.PodTemplateSpec{})
+	if err != nil {
+		return err
+	}
+	if len(strictErrs) > 0 {
+		msgs := make([]string, 0, len(strictErrs))
+		for _, e := range strictErrs {
+			msgs = append(msgs, e.Error())
+		}
+		return errors.New(strings.Join(msgs, "; "))
+	}
+
+	original, err := json.Marshal(copyPatch(patch, fillMissingLists))
+	if err != nil {
+		return err
+	}
+	return tryStrategicMerge(original, raw)
+}
+
+// tryStrategicMerge applies patch onto original as the controller does. The
+// strategic merge can panic on malformed directive values. The known cases
+// are rejected earlier by checkPatchValues; a panic from any other input is
+// reported as an invalid patch instead of failing the admission request.
+func tryStrategicMerge(original, patch []byte) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("cannot apply patch: %v", r)
+		}
+	}()
+	_, err = strategicpatch.StrategicMergePatch(original, patch, &corev1.PodTemplateSpec{})
+	return err
+}
+
+// checkPatchValues rejects values that the strategic merge cannot handle
+// safely, and reports the first one in key order:
+//   - No PodTemplateSpec list accepts a null element, and the strategic merge
+//     panics on a list that starts with null.
+//   - $retainKeys must list field names. The strategic merge panics on other
+//     values.
+//   - $deleteFromPrimitiveList removes scalar values. Given objects, the
+//     strategic merge merges them into the list instead, which would bypass
+//     the checks on list fields.
+func checkPatchValues(v interface{}, path string) error {
+	switch t := v.(type) {
+	case map[string]interface{}:
+		for _, k := range slices.Sorted(maps.Keys(t)) {
+			val := t[k]
+			p := strings.TrimPrefix(path+"."+k, ".")
+			switch {
+			case k == "$retainKeys":
+				if err := checkList(val, p, func(item interface{}) bool {
+					_, ok := item.(string)
+					return ok
+				}, "a string"); err != nil {
+					return err
+				}
+			case strings.HasPrefix(k, deleteFromPrimitiveListPrefix):
+				if err := checkList(val, p, func(item interface{}) bool {
+					switch item.(type) {
+					case string, json.Number, bool:
+						return true
+					}
+					return false
+				}, "a string, number or boolean"); err != nil {
+					return err
+				}
+			}
+			if err := checkPatchValues(val, p); err != nil {
+				return err
+			}
+		}
+	case []interface{}:
+		for i, val := range t {
+			p := fmt.Sprintf("%s[%d]", path, i)
+			if val == nil {
+				return fmt.Errorf("%s: list element must not be null", p)
+			}
+			if err := checkPatchValues(val, p); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func checkList(v interface{}, path string, valid func(interface{}) bool, want string) error {
+	list, ok := v.([]interface{})
+	if !ok {
+		return fmt.Errorf("%s: must be a list", path)
+	}
+	for i, item := range list {
+		if !valid(item) {
+			return fmt.Errorf("%s[%d]: must be %s", path, i, want)
+		}
+	}
+	return nil
+}
+
+const (
+	setElementOrderPrefix         = "$setElementOrder/"
+	deleteFromPrimitiveListPrefix = "$deleteFromPrimitiveList/"
+)
+
+// copyMode tells copyPatch what to do with the values of the list directives
+// $setElementOrder/<list> and $deleteFromPrimitiveList/<list>.
+type copyMode int
+
+const (
+	// fillMissingLists puts the values under the list's name when the patch
+	// does not carry that list, so the strategic merge checks the directives
+	// as it would against a sandbox template that has the list.
+	fillMissingLists copyMode = iota
+	// appendDirectiveValues adds the values to the list, so a type check of
+	// the copy also checks every directive value.
+	appendDirectiveValues
+)
+
+// copyPatch returns a copy of a decoded strategic merge patch without the
+// directive keys $patch, $retainKeys, $setElementOrder/<list> and
+// $deleteFromPrimitiveList/<list>. They are valid in a patch but are not
+// PodTemplateSpec fields. Any other key that starts with "$" is kept, so the
+// strict decode rejects it as an unknown field. mode controls where the
+// values of the list directives go.
+func copyPatch(v interface{}, mode copyMode) interface{} {
+	switch t := v.(type) {
+	case map[string]interface{}:
+		out := make(map[string]interface{}, len(t))
+		for k, val := range t {
+			if !isPatchDirective(k) {
+				out[k] = copyPatch(val, mode)
+			}
+		}
+		extra := map[string][]interface{}{}
+		for _, prefix := range []string{setElementOrderPrefix, deleteFromPrimitiveListPrefix} {
+			for _, k := range slices.Sorted(maps.Keys(t)) {
+				name, ok := strings.CutPrefix(k, prefix)
+				if !ok {
+					continue
+				}
+				if _, exists := out[name]; exists && mode == fillMissingLists {
+					continue
+				}
+				if list, ok := t[k].([]interface{}); ok {
+					extra[name] = append(extra[name], list...)
+				} else {
+					extra[name] = append(extra[name], t[k])
+				}
+			}
+		}
+		for name, values := range extra {
+			if len(values) == 0 {
+				continue
+			}
+			if existing, ok := out[name].([]interface{}); ok {
+				values = append(slices.Clone(existing), copyPatch(values, mode).([]interface{})...)
+				out[name] = values
+				continue
+			}
+			if _, exists := out[name]; !exists {
+				out[name] = copyPatch(values, mode)
+			}
+		}
+		return out
+	case []interface{}:
+		out := make([]interface{}, len(t))
+		for i, val := range t {
+			out[i] = copyPatch(val, mode)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
+func isPatchDirective(key string) bool {
+	return key == "$patch" || key == "$retainKeys" ||
+		strings.HasPrefix(key, setElementOrderPrefix) ||
+		strings.HasPrefix(key, deleteFromPrimitiveListPrefix)
 }
 
 // validateNoImageChange checks whether the given patch template modifies any container
