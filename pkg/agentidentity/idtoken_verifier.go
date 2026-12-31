@@ -18,6 +18,7 @@ package agentidentity
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"net/http"
@@ -113,7 +114,7 @@ func verifyIDToken(ctx context.Context, reader client.Reader, keys *jwksCache, n
 		return verifiedIDToken{}, err
 	}
 
-	key, err := keys.keyFor(ctx, config.Status.JWT.JWKSURI, token.Headers[0])
+	key, err := keys.keyFor(ctx, config.Status.JWT.JWKSURI, config.Spec.JWT.CertificateAuthority, token.Headers[0])
 	if err != nil {
 		return verifiedIDToken{}, err
 	}
@@ -258,8 +259,8 @@ func newJWKSCache() *jwksCache {
 // keyFor returns the key from the JWKS at jwksURI that header says signed a
 // token. A failure to obtain the set wraps errIdentityProviderUnavailable;
 // a set that has no suitable key wraps errIDTokenRejected.
-func (c *jwksCache) keyFor(ctx context.Context, jwksURI string, header jose.Header) (jose.JSONWebKey, error) {
-	entry, err := c.keySet(ctx, jwksURI, time.Time{})
+func (c *jwksCache) keyFor(ctx context.Context, jwksURI, authority string, header jose.Header) (jose.JSONWebKey, error) {
+	entry, err := c.keySet(ctx, jwksURI, authority, time.Time{})
 	if err != nil {
 		return jose.JSONWebKey{}, err
 	}
@@ -267,7 +268,7 @@ func (c *jwksCache) keyFor(ctx context.Context, jwksURI string, header jose.Head
 	if errors.Is(err, oidc.ErrUnknownKeyID) && time.Since(entry.fetchedAt) >= jwksRefetchInterval {
 		// The issuer may have rotated since this copy was fetched. It publishes
 		// a new key before signing with it, so a fresh copy may hold it.
-		if entry, err = c.keySet(ctx, jwksURI, entry.fetchedAt); err != nil {
+		if entry, err = c.keySet(ctx, jwksURI, authority, entry.fetchedAt); err != nil {
 			return jose.JSONWebKey{}, err
 		}
 		key, err = oidc.KeyFor(entry.keys, header)
@@ -278,27 +279,40 @@ func (c *jwksCache) keyFor(ctx context.Context, jwksURI string, header jose.Head
 	return key, nil
 }
 
-// keySet returns the cached set for jwksURI, fetching it when there is none,
-// when it has outlived jwksTTL, or when it is the copy fetched at stale, which
-// the caller has found wanting. Concurrent fetches of one URI share a request.
-func (c *jwksCache) keySet(ctx context.Context, jwksURI string, stale time.Time) (jwksEntry, error) {
+// keySet returns the cached set for this URI and trust configuration, fetching
+// it if missing, expired, or fetched at stale. A CA change must not reuse a
+// cached result or join an in-flight fetch under the previous trust policy.
+func (c *jwksCache) keySet(ctx context.Context, jwksURI, authority string, stale time.Time) (jwksEntry, error) {
+	cacheKey := jwksURI
+	if authority != "" {
+		cacheKey = fmt.Sprintf("%x %s", sha256.Sum256([]byte(authority)), jwksURI)
+	}
 	c.mu.Lock()
-	entry, ok := c.entries[jwksURI]
+	entry, ok := c.entries[cacheKey]
 	c.mu.Unlock()
 	if ok && time.Since(entry.fetchedAt) < jwksTTL && !entry.fetchedAt.Equal(stale) {
 		return entry, nil
 	}
 
-	results := c.flights.DoChan(jwksURI, func() (any, error) {
+	results := c.flights.DoChan(cacheKey, func() (any, error) {
+		httpClient := c.httpClient
+		if authority != "" {
+			roots, err := oidcCertificateRoots(authority)
+			if err != nil {
+				return nil, err
+			}
+			httpClient = oauthOutboundWithRoots(nil, roots)
+			defer httpClient.CloseIdleConnections()
+		}
 		// Detached from whichever caller started it, since its result serves
 		// every caller waiting on it. The client's timeout bounds it.
-		keys, err := oidc.LoadKeySet(context.WithoutCancel(ctx), c.httpClient, jwksURI, oidc.DefaultMaxResponseSize)
+		keys, err := oidc.LoadKeySet(context.WithoutCancel(ctx), httpClient, jwksURI, oidc.DefaultMaxResponseSize)
 		if err != nil {
 			return nil, err
 		}
 		fetched := jwksEntry{keys: keys, fetchedAt: time.Now()}
 		c.mu.Lock()
-		c.entries[jwksURI] = fetched
+		c.entries[cacheKey] = fetched
 		c.mu.Unlock()
 		return fetched, nil
 	})

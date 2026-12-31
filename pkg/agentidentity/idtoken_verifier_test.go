@@ -544,6 +544,7 @@ func (c *jwksCache) age(uri string, by time.Duration) {
 // than once per jwksRefetchInterval, a failure is never cached, and a
 // redirect is never followed.
 func TestJWKSCache(t *testing.T) {
+	_, _, caPEM := writeLocalServingCertificate(t, t.TempDir())
 	first := publicJWKFor("key-1", mustIDTokenKey(t).Public())
 	rotated := publicJWKFor("key-2", mustIDTokenKey(t).Public())
 	header := func(kid string) jose.Header {
@@ -561,6 +562,15 @@ func TestJWKSCache(t *testing.T) {
 			name: "a fresh set is reused",
 			steps: []cacheStep{
 				{kid: "key-1"},
+				{kid: "key-1"},
+			},
+			wantRequests: 1,
+		},
+		{
+			name: "a distinct CA cannot reuse a set fetched without that CA",
+			steps: []cacheStep{
+				{kid: "key-1"},
+				{kid: "key-1", authority: string(caPEM), wantClass: errIdentityProviderUnavailable, wantError: "must use HTTPS"},
 				{kid: "key-1"},
 			},
 			wantRequests: 1,
@@ -637,10 +647,13 @@ func TestJWKSCache(t *testing.T) {
 				if step.before != nil {
 					step.before(cache, endpoint, endpoint.server.URL)
 				}
-				key, err := cache.keyFor(context.Background(), endpoint.server.URL, header(step.kid))
+				key, err := cache.keyFor(context.Background(), endpoint.server.URL, step.authority, header(step.kid))
 				if step.wantClass != nil {
 					if !errors.Is(err, step.wantClass) {
 						t.Fatalf("step %d: error %v, want it classed as %v", i, err, step.wantClass)
+					}
+					if step.wantError != "" && !strings.Contains(err.Error(), step.wantError) {
+						t.Errorf("step %d: error %v, want it to contain %q", i, err, step.wantError)
 					}
 					continue
 				}
@@ -660,8 +673,10 @@ func TestJWKSCache(t *testing.T) {
 
 type cacheStep struct {
 	kid       string
+	authority string
 	before    func(c *jwksCache, e *jwksEndpoint, uri string)
 	wantClass error
+	wantError string
 }
 
 // TestJWKSCacheRefusesRedirects covers why the cache has its own client: an
@@ -674,7 +689,7 @@ func TestJWKSCacheRefusesRedirects(t *testing.T) {
 	}))
 	t.Cleanup(redirector.Close)
 
-	_, err := localJWKSCache().keyFor(context.Background(), redirector.URL,
+	_, err := localJWKSCache().keyFor(context.Background(), redirector.URL, "",
 		jose.Header{KeyID: "key-1", Algorithm: string(jose.ES256)})
 	if !errors.Is(err, errIdentityProviderUnavailable) {
 		t.Fatalf("error: got %v, want the redirect refused as unavailable", err)
@@ -697,7 +712,7 @@ func TestJWKSCacheSharesOneFetch(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, err := cache.keyFor(context.Background(), endpoint.server.URL,
+			_, err := cache.keyFor(context.Background(), endpoint.server.URL, "",
 				jose.Header{KeyID: "key-1", Algorithm: string(jose.ES256)})
 			errs <- err
 		}()
@@ -722,7 +737,7 @@ func TestJWKSCacheStopsWaitingWithItsCaller(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
-	_, err := localJWKSCache().keyFor(ctx, endpoint.server.URL, jose.Header{KeyID: "key-1", Algorithm: string(jose.ES256)})
+	_, err := localJWKSCache().keyFor(ctx, endpoint.server.URL, "", jose.Header{KeyID: "key-1", Algorithm: string(jose.ES256)})
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("error: got %v, want the caller's deadline", err)
 	}

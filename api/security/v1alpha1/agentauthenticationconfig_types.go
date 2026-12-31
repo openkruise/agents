@@ -32,6 +32,15 @@ type JWTAuthentication struct {
 	// +kubebuilder:validation:Pattern=`^https://`
 	DiscoveryURL string `json:"discoveryUrl"`
 
+	// CertificateAuthority contains PEM-encoded CA certificates used to verify
+	// HTTPS connections to this issuer's discovery and JWKS endpoints. If
+	// omitted, the system trust store is used. When set, only the supplied CA
+	// certificates are trusted for these connections.
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=32768
+	CertificateAuthority string `json:"certificateAuthority,omitempty"`
+
 	// AllowedAudience lists the audiences accepted in an ID token. An ID token
 	// naming none of these is rejected, which is what stops a token minted for
 	// another application being replayed here.

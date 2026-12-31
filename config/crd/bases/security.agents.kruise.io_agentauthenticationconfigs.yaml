@@ -70,6 +70,15 @@ spec:
                     minItems: 1
                     type: array
                     x-kubernetes-list-type: set
+                  certificateAuthority:
+                    description: |-
+                      CertificateAuthority contains PEM-encoded CA certificates used to verify
+                      HTTPS connections to this issuer's discovery and JWKS endpoints. If
+                      omitted, the system trust store is used. When set, only the supplied CA
+                      certificates are trusted for these connections.
+                    maxLength: 32768
+                    minLength: 1
+                    type: string
                   discoveryUrl:
                     description: |-
                       DiscoveryURL is the OIDC discovery document of the issuer. It must be an

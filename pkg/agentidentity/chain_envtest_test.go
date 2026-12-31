@@ -768,8 +768,7 @@ func startChain(t *testing.T, ctx context.Context) *chain {
 	trusting := trustingClient(certPEM)
 	if err := (&AuthConfigReconciler{
 		Client: mgr.GetClient(),
-		discover: func(ctx context.Context, discoveryURL string,
-			opts oidc.Options) (oidc.Discovered, error) {
+		discover: func(ctx context.Context, discoveryURL string, _ *x509.CertPool) (oidc.Discovered, error) {
 			discoveryRequests.Add(1)
 			return discoverOver(ctx, trusting, discoveryURL)
 		},

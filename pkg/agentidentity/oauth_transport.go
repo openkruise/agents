@@ -17,9 +17,13 @@ limitations under the License.
 package agentidentity
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
+	"encoding/pem"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/netip"
@@ -37,10 +41,47 @@ func parseOAuthURL(raw string) (*url.URL, error) {
 	return u, nil
 }
 
+func oidcCertificateRoots(authority string) (*x509.CertPool, error) {
+	if authority == "" {
+		return nil, nil
+	}
+	data := bytes.TrimSpace([]byte(authority))
+	if len(data) == 0 {
+		return nil, errors.New("expected at least one PEM-encoded CA certificate")
+	}
+	const beginCertificate = "-----BEGIN CERTIFICATE-----"
+	roots := x509.NewCertPool()
+	for len(data) != 0 {
+		if !bytes.HasPrefix(data, []byte(beginCertificate)) {
+			return nil, errors.New("expected only PEM-encoded CA certificates")
+		}
+		block, rest := pem.Decode(data)
+		// Decode can skip a malformed block to find a later valid one.
+		if block == nil || block.Type != "CERTIFICATE" || len(block.Headers) != 0 ||
+			bytes.Contains(data[len(beginCertificate):len(data)-len(rest)], []byte("-----BEGIN ")) {
+			return nil, errors.New("expected only PEM-encoded CA certificates")
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			return nil, fmt.Errorf("parse CA certificate: %w", err)
+		}
+		if !cert.IsCA || (cert.KeyUsage != 0 && cert.KeyUsage&x509.KeyUsageCertSign == 0) {
+			return nil, errors.New("certificate is not allowed to sign certificates")
+		}
+		roots.AddCert(cert)
+		data = bytes.TrimSpace(rest)
+	}
+	return roots, nil
+}
+
 func oauthOutbound(addresses []string) *http.Client {
+	return oauthOutboundWithRoots(addresses, nil)
+}
+
+func oauthOutboundWithRoots(addresses []string, roots *x509.CertPool) *http.Client {
 	dialer := &net.Dialer{Timeout: 5 * time.Second}
 	transport := &http.Transport{
-		TLSClientConfig:        &tls.Config{MinVersion: tls.VersionTLS12},
+		TLSClientConfig:        &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots},
 		TLSHandshakeTimeout:    5 * time.Second,
 		ResponseHeaderTimeout:  8 * time.Second,
 		MaxResponseHeaderBytes: 32 << 10,

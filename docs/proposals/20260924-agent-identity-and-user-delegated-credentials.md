@@ -163,6 +163,7 @@ Key fields:
 
 - `type` supports only `JWT` in the initial release.
 - `jwt.discoveryUrl` must be an absolute HTTPS URL for an OIDC Discovery document.
+- `jwt.certificateAuthority` optionally contains PEM-encoded CA certificates for this issuer's Discovery and JWKS HTTPS connections. If omitted, the system trust store is used; if set, only the supplied CAs are trusted for those connections. An edit takes effect through reconciliation without restarting the identity provider. This setting does not change the allowed network destinations or the trust store for other requests.
 - `jwt.allowedAudience` contains 1 to 32 unique values.
 - The controller obtains `issuer` and `jwks_uri` from Discovery. ID Token validation requires an exact `iss` match.
 

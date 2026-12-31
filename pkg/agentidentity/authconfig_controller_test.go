@@ -18,7 +18,10 @@ package agentidentity
 
 import (
 	"context"
+	"crypto/x509"
+	"encoding/pem"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -54,14 +57,14 @@ func unresolvedConfig(name, discoveryURL string) *securityv1alpha1.AgentAuthenti
 
 // staticDiscovery returns a discover func yielding fixed values, standing in
 // for a reachable issuer without making a network call.
-func staticDiscovery(issuer, jwksURI string) func(context.Context, string, oidc.Options) (oidc.Discovered, error) {
-	return func(context.Context, string, oidc.Options) (oidc.Discovered, error) {
+func staticDiscovery(issuer, jwksURI string) func(context.Context, string, *x509.CertPool) (oidc.Discovered, error) {
+	return func(context.Context, string, *x509.CertPool) (oidc.Discovered, error) {
 		return oidc.Discovered{Issuer: issuer, JWKSURI: jwksURI}, nil
 	}
 }
 
-func failingDiscovery(err error) func(context.Context, string, oidc.Options) (oidc.Discovered, error) {
-	return func(context.Context, string, oidc.Options) (oidc.Discovered, error) {
+func failingDiscovery(err error) func(context.Context, string, *x509.CertPool) (oidc.Discovered, error) {
+	return func(context.Context, string, *x509.CertPool) (oidc.Discovered, error) {
 		return oidc.Discovered{}, err
 	}
 }
@@ -81,6 +84,11 @@ func TestAuthConfigReconcile(t *testing.T) {
 	}))
 	t.Cleanup(local.Close)
 	publicDiscovery := authConfigDiscovery()
+	_, _, caPEM := writeLocalServingCertificate(t, t.TempDir())
+	customCALocal := unresolvedConfig("local", local.URL+oidc.WellKnownPath)
+	customCALocal.Spec.JWT.CertificateAuthority = string(caPEM)
+	malformedCA := unresolvedConfig("invalid-ca", discoveryURL)
+	malformedCA.Spec.JWT.CertificateAuthority = "-----BEGIN CERTIFICATE-----\ninvalid\n" + string(caPEM)
 
 	deleting := unresolvedConfig("deleting", discoveryURL)
 	now := metav1.Now()
@@ -90,7 +98,7 @@ func TestAuthConfigReconcile(t *testing.T) {
 	tests := []struct {
 		name     string
 		config   *securityv1alpha1.AgentAuthenticationConfig
-		discover func(context.Context, string, oidc.Options) (oidc.Discovered, error)
+		discover func(context.Context, string, *x509.CertPool) (oidc.Discovered, error)
 		// wantNoCondition expects nothing to be written at all.
 		wantNoCondition bool
 		wantStatus      metav1.ConditionStatus
@@ -124,6 +132,21 @@ func TestAuthConfigReconcile(t *testing.T) {
 			wantStatus:  metav1.ConditionFalse,
 			wantReason:  reasonDiscoveryFailed,
 			wantRequeue: discoveryRetryBackoff,
+		},
+		{
+			name:        "custom trust does not allow loopback",
+			config:      customCALocal,
+			discover:    publicDiscovery,
+			wantStatus:  metav1.ConditionFalse,
+			wantReason:  reasonDiscoveryFailed,
+			wantRequeue: discoveryRetryBackoff,
+		},
+		{
+			name:       "malformed CA is invalid even when followed by a valid CA",
+			config:     malformedCA,
+			discover:   staticDiscovery("https://issuer.example", "https://issuer.example/keys"),
+			wantStatus: metav1.ConditionFalse,
+			wantReason: reasonInvalidSpec,
 		},
 		{
 			// Retrying a spec that cannot be acted on would be pointless: only
@@ -191,6 +214,9 @@ func TestAuthConfigReconcile(t *testing.T) {
 			if condition.Message == "" {
 				t.Error("condition carries no message")
 			}
+			if tt.config == malformedCA && !strings.Contains(condition.Message, "spec.jwt.certificateAuthority") {
+				t.Errorf("condition does not identify the invalid field: %s", condition.Message)
+			}
 			if tt.config.Name == "local" && (!strings.Contains(condition.Message, "no allowed address") || localRequests.Load() != 0) {
 				t.Error("discovery did not reject the loopback destination before connecting")
 			}
@@ -212,6 +238,53 @@ func TestAuthConfigReconcile(t *testing.T) {
 			}
 			if got.Status.JWT.JWKSURI != tt.wantJWKSURI {
 				t.Errorf("status.jwt.jwksUri: got %q, want %q", got.Status.JWT.JWKSURI, tt.wantJWKSURI)
+			}
+		})
+	}
+}
+
+func TestOIDCOutboundCertificateAuthority(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(server.Close)
+	serverCA := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
+	_, _, otherCA := writeLocalServingCertificate(t, t.TempDir())
+
+	for _, tt := range []struct {
+		name      string
+		authority string
+		wantError bool
+	}{
+		{name: "system roots do not trust the test CA", wantError: true},
+		{name: "an unrelated CA does not trust the server", authority: string(otherCA), wantError: true},
+		{name: "the configured CA trusts the server", authority: string(serverCA)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			roots, err := oidcCertificateRoots(tt.authority)
+			if err != nil {
+				t.Fatalf("load CA: %v", err)
+			}
+			outbound := oauthOutboundWithRoots(nil, roots)
+			t.Cleanup(outbound.CloseIdleConnections)
+			// Only this test permits reaching the local TLS fixture.
+			outbound.Transport.(oauthTLSTransport).DialContext = (&net.Dialer{}).DialContext
+			response, err := outbound.Get(server.URL)
+			if tt.wantError {
+				var unknownAuthority x509.UnknownAuthorityError
+				if !errors.As(err, &unknownAuthority) {
+					if response != nil {
+						_ = response.Body.Close()
+					}
+					t.Fatalf("request error: got %v, want unknown authority", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("request with configured CA: %v", err)
+			}
+			if err := response.Body.Close(); err != nil {
+				t.Errorf("close response: %v", err)
 			}
 		})
 	}
@@ -342,7 +415,7 @@ func TestAddAuthConfigWithoutCRD(t *testing.T) {
 
 func TestAuthConfigSetupWithManager(t *testing.T) {
 	mgr := newTestManager(t)
-	r := &AuthConfigReconciler{Client: mgr.GetClient(), discover: oidc.Discover}
+	r := &AuthConfigReconciler{Client: mgr.GetClient(), discover: authConfigDiscovery()}
 	if err := r.SetupWithManager(mgr); err != nil {
 		t.Fatalf("SetupWithManager: %v", err)
 	}
@@ -359,10 +432,21 @@ func TestAuthConfigResolvesOncePerGeneration(t *testing.T) {
 	key := client.ObjectKeyFromObject(config)
 	ctx := context.Background()
 
+	_, _, caPEM := writeLocalServingCertificate(t, t.TempDir())
+	wantRoots := x509.NewCertPool()
+	if !wantRoots.AppendCertsFromPEM(caPEM) {
+		t.Fatal("failed to load test CA")
+	}
 	var fetches int
 	r := &AuthConfigReconciler{Client: fc,
-		discover: func(context.Context, string, oidc.Options) (oidc.Discovered, error) {
+		discover: func(_ context.Context, _ string, roots *x509.CertPool) (oidc.Discovered, error) {
 			fetches++
+			if fetches == 1 && roots != nil {
+				t.Error("omitting the CA must use system trust")
+			}
+			if fetches == 2 && (roots == nil || !roots.Equal(wantRoots)) {
+				t.Error("discovery did not receive only the new configured CA")
+			}
 			return oidc.Discovered{
 				Issuer:  "https://keycloak.example.com",
 				JWKSURI: "https://keycloak.example.com/keys",
@@ -384,7 +468,7 @@ func TestAuthConfigResolvesOncePerGeneration(t *testing.T) {
 		t.Fatalf("get: %v", err)
 	}
 	got.Generation = 2
-	got.Spec.JWT.AllowedAudience = []string{"another-agent"}
+	got.Spec.JWT.CertificateAuthority = string(caPEM)
 	if err := fc.Update(ctx, got); err != nil {
 		t.Fatalf("update: %v", err)
 	}

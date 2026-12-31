@@ -18,6 +18,7 @@ package agentidentity
 
 import (
 	"context"
+	"crypto/x509"
 	"flag"
 	"fmt"
 	"reflect"
@@ -74,7 +75,8 @@ const (
 //
 // The issuer identifier and key set location are deliberately not spec fields.
 // This controller reads them from the discovery document and records them in
-// status, so the only thing an operator chooses is the discovery URL. If issuer
+// status, so the operator chooses a discovery URL and its TLS trust, not the
+// issuer identifier or key set location. If issuer
 // were writable, someone with edit rights in a namespace could keep a trusted
 // issuer name while pointing the key set at keys they control, and tokens they
 // signed themselves would verify.
@@ -83,7 +85,7 @@ type AuthConfigReconciler struct {
 
 	// discover is overridden in tests. Reconcile makes a real outbound request
 	// through it, which is why it is the one seam in this controller.
-	discover func(ctx context.Context, discoveryURL string, opts oidc.Options) (oidc.Discovered, error)
+	discover func(ctx context.Context, discoveryURL string, roots *x509.CertPool) (oidc.Discovered, error)
 }
 
 // AddAuthConfig registers the AgentAuthenticationConfig controller.
@@ -101,10 +103,15 @@ func AddAuthConfig(mgr ctrl.Manager) error {
 	}).SetupWithManager(mgr)
 }
 
-func authConfigDiscovery() func(context.Context, string, oidc.Options) (oidc.Discovered, error) {
+func authConfigDiscovery() func(context.Context, string, *x509.CertPool) (oidc.Discovered, error) {
 	public := oauthOutbound(nil)
-	return func(ctx context.Context, discoveryURL string, opts oidc.Options) (oidc.Discovered, error) {
-		return oidc.DiscoverWithClient(ctx, public, discoveryURL, opts)
+	return func(ctx context.Context, discoveryURL string, roots *x509.CertPool) (oidc.Discovered, error) {
+		httpClient := public
+		if roots != nil {
+			httpClient = oauthOutboundWithRoots(nil, roots)
+			defer httpClient.CloseIdleConnections()
+		}
+		return oidc.DiscoverWithClient(ctx, httpClient, discoveryURL, oidc.Options{})
 	}
 }
 
@@ -202,7 +209,14 @@ func (r *AuthConfigReconciler) resolve(ctx context.Context,
 		return condition, oidc.Discovered{}
 	}
 
-	resolved, err := r.discover(ctx, config.Spec.JWT.DiscoveryURL, oidc.Options{})
+	roots, err := oidcCertificateRoots(config.Spec.JWT.CertificateAuthority)
+	if err != nil {
+		condition.Reason = reasonInvalidSpec
+		condition.Message = fmt.Sprintf("spec.jwt.certificateAuthority: %v", err)
+		return condition, oidc.Discovered{}
+	}
+
+	resolved, err := r.discover(ctx, config.Spec.JWT.DiscoveryURL, roots)
 	if err != nil {
 		condition.Reason = reasonDiscoveryFailed
 		// The error carries the operator's own URL and the transport failure,
