@@ -402,6 +402,7 @@ func buildContainerResourcesMap(containers []corev1.Container) map[string]corev1
 // and returns containers containing only the fields required by the resize patch:
 //   - containers[].name, containers[].resources
 //
+// Memory is never lowered, see resizeTargetResources.
 // Only regular containers are processed; init containers are not resized.
 // Returns nil if no resource changes are detected.
 func DefaultBuildResizeContainers(opts InPlaceUpdateOptions) []corev1.Container {
@@ -424,7 +425,7 @@ func DefaultBuildResizeContainers(opts InPlaceUpdateOptions) []corev1.Container 
 		}
 		resizeContainers = append(resizeContainers, corev1.Container{
 			Name:      container.Name,
-			Resources: origin.Resources,
+			Resources: resizeTargetResources(container, origin.Resources),
 		})
 		changed = true
 	}
@@ -452,6 +453,7 @@ func buildResourcePatch(resizeContainers []corev1.Container) string {
 // CheckResizeQoSChange checks if applying the sandbox template resources to the pod
 // would change the pod's QoS class. Returns the original and new QoS classes plus
 // a boolean indicating whether a change would occur.
+// Memory is never lowered, see resizeTargetResources.
 func CheckResizeQoSChange(box *agentsv1alpha1.Sandbox, pod *corev1.Pod) (orig, updated corev1.PodQOSClass, changed bool) {
 	if box.Spec.Template == nil {
 		return "", "", false
@@ -462,7 +464,7 @@ func CheckResizeQoSChange(box *agentsv1alpha1.Sandbox, pod *corev1.Pod) (orig, u
 	changes := buildContainerResourcesMap(box.Spec.Template.Spec.Containers)
 	for i := range afterPod.Spec.Containers {
 		if change, ok := changes[afterPod.Spec.Containers[i].Name]; ok {
-			afterPod.Spec.Containers[i].Resources = change.Resources
+			afterPod.Spec.Containers[i].Resources = resizeTargetResources(&afterPod.Spec.Containers[i], change.Resources)
 		}
 	}
 	updated = computeQoSClass(afterPod)
@@ -511,6 +513,32 @@ func CheckMemoryDownscale(box *agentsv1alpha1.Sandbox, pod *corev1.Pod) error {
 		}
 	}
 	return nil
+}
+
+// resizeTargetResources returns the resources that a resize to the template applies
+// to the container. In-place memory downscale is not supported, so a memory request
+// or limit in the template that is below the current value is replaced by the current
+// value.
+func resizeTargetResources(container *corev1.Container, template corev1.ResourceRequirements) corev1.ResourceRequirements {
+	target := *template.DeepCopy()
+	raiseMemory(target.Requests, container.Resources.Requests)
+	raiseMemory(target.Limits, container.Resources.Limits)
+	// If the container has no memory limit yet, the template limit can be below
+	// the request kept above. The API server rejects a limit below the request.
+	raiseMemory(target.Limits, target.Requests)
+	return target
+}
+
+// raiseMemory raises the memory in list to at least the memory in floor.
+// It does nothing if one of the lists has no memory.
+func raiseMemory(list, floor corev1.ResourceList) {
+	memory, ok := list[corev1.ResourceMemory]
+	if !ok {
+		return
+	}
+	if minimum, ok := floor[corev1.ResourceMemory]; ok && memory.Cmp(minimum) < 0 {
+		list[corev1.ResourceMemory] = minimum.DeepCopy()
+	}
 }
 
 var zeroQuantity = resource.MustParse("0")
