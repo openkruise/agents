@@ -207,9 +207,33 @@ type CheckpointStatus struct {
 	// +optional
 	SandboxTemplateUID types.UID `json:"sandboxTemplateUID,omitempty"`
 
+	// ContainerImages records the resolved image reference and config digest of
+	// each checkpointed container, so an operator can tell which images a
+	// checkpoint was taken from. It is a record, not a restore prerequisite:
+	// nothing here pulls an image or gates a restore.
+	// ImageRef is the pullable repo-digest reference (CRI ContainerStatus.ImageRef);
+	// ImageID is the platform-specific config digest.
+	// +optional
+	ContainerImages []ContainerImage `json:"containerImages,omitempty"`
+
 	// Conditions represent the latest available observations of the checkpoint.
 	// +optional
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
+}
+
+// ContainerImage identifies the image a checkpointed container was running.
+type ContainerImage struct {
+	// Name is the container name, matching CheckpointSpec.Containers.
+	Name string `json:"name"`
+
+	// ImageRef is the pullable repo-digest reference (name@sha256:...), from CRI
+	// ContainerStatus.ImageRef. Recorded for provenance; nothing pulls it.
+	// +optional
+	ImageRef string `json:"imageRef,omitempty"`
+
+	// ImageID is the platform-specific image config digest, from CRI ContainerStatus.ImageID.
+	// +optional
+	ImageID string `json:"imageID,omitempty"`
 }
 
 // CheckpointSource describes the storage backend containing checkpoint artifacts.
