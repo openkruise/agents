@@ -341,6 +341,17 @@ func defaultSyncStatusFromPod(
 }
 
 func (r *commonControl) EnsureSandboxPaused(ctx context.Context, args EnsureFuncArgs) error {
+	// Hibernate persists the sandbox state into a Checkpoint before the pod is
+	// deleted; every other strategy deletes the pod right away. The checkpoint
+	// is executed out of band by the node sandbox daemon, so a
+	// cluster without that daemon keeps the pause waiting on CheckpointCreating
+	// instead of silently degrading to Stop and losing the state the user asked
+	// to preserve.
+	if args.Box.Spec.PauseStrategy != nil && args.Box.Spec.PauseStrategy.Type == agentsv1alpha1.PauseStrategyHibernate {
+		return ensureCheckpointPaused(ctx, r.Client, r.checkpointControl, args)
+	}
+	// Stop and Reclaim both delete the pod right away; only the paused reason
+	// differs.
 	reason := agentsv1alpha1.SandboxPausedReasonStopPauseSucceed
 	if agentsv1alpha1.PauseStrategyTypeFor(args.Box) == agentsv1alpha1.PauseStrategyReclaim {
 		reason = agentsv1alpha1.SandboxPausedReasonReclaimPauseSucceed
@@ -363,6 +374,12 @@ func (r *commonControl) EnsureSandboxResumed(ctx context.Context, args EnsureFun
 
 // handleResume obtains a Pod and prepares ordinary runtime initialization.
 // The caller transitions to Running once Resumed becomes True.
+// A pod recreated after a Hibernate pause is rebuilt from the checkpoint
+// recorded at pause time: the pod template delta restores the spec drift, the
+// checkpoint ID tells the runtime what to restore from, and a node-local
+// checkpoint additionally pins the pod back to the node holding its
+// artifacts. Paused-condition and finalizer cleanup happen in the
+// controller's finalizeResumePhase once Resumed=True.
 func (r *commonControl) handleResume(ctx context.Context, args EnsureFuncArgs) error {
 	if args.isReclaimResume() {
 		return r.reclaimResume(ctx, args)
@@ -380,7 +397,14 @@ func (r *commonControl) resumePod(ctx context.Context, args EnsureFuncArgs) erro
 
 	// first create pod
 	if pod == nil {
-		_, err := r.podControl.CreatePod(ctx, CreatePodArgs{Box: box, NewStatus: newStatus, IsResume: true, GenerateName: args.GenerateName})
+		createArgs := CreatePodArgs{Box: box, NewStatus: newStatus, IsResume: true, GenerateName: args.GenerateName}
+		if box.Spec.PauseStrategy != nil && box.Spec.PauseStrategy.Type == agentsv1alpha1.PauseStrategyHibernate {
+			resume := r.checkpointControl.GetCheckpointResumeData(ctx, box)
+			createArgs.PodTemplateDelta = resume.PodTemplateDelta
+			createArgs.CheckpointID = resume.CheckpointID
+			createArgs.RestoreNodeName = resume.RestoreNodeName
+		}
+		_, err := r.podControl.CreatePod(ctx, createArgs)
 		return err
 	}
 
