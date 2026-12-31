@@ -133,6 +133,8 @@ type SelectSandboxesOptions struct {
 type SelectSucceededCheckpointsOptions struct {
 	Namespace string
 	User      string
+	// Alias filters checkpoints carrying this alias; empty returns all.
+	Alias string
 }
 
 type DeleteCheckpointOptions struct {
@@ -298,6 +300,8 @@ type Sandbox interface {
 	// ClaimTimeKey returns the raw persisted claim-time string used as a
 	// pagination sort key; unlike SandboxInfo.ClaimTime, it is not parsed.
 	ClaimTimeKey() string
+	// GetTemplate returns the template name for filtering before projection.
+	GetTemplate() string
 	// MatchesMetadata reports whether the instance matches a metadata filter.
 	// Each backend defines matching against its persisted metadata; the
 	// OpenKruise compatibility behavior is annotation-only and treats a
@@ -351,4 +355,6 @@ type CheckpointInfo struct {
 	SandboxID         string
 	CheckpointID      string
 	CreationTimestamp string
+	// Alias holds the checkpoint alias when it carries one; empty otherwise.
+	Alias string
 }
