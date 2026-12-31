@@ -128,10 +128,10 @@ type CapacityPolicy struct {
 
 // CapacityScalingRules configures the scaling behavior for one direction.
 type CapacityScalingRules struct {
-	// StabilizationWindowSeconds is the cooldown period after any scale action before
-	// a scale in this direction is allowed. This is a cooldown model: the first scale
-	// action is immediate, subsequent actions must wait for the window to elapse since
-	// the most recent scale action (in either direction).
+	// StabilizationWindowSeconds is the cooldown before scaling in this direction.
+	// Scale-up waits after any scale action. Scale-down waits only after the
+	// last scale-down recorded by the current controller. The first action
+	// without a prior applicable scale proceeds immediately.
 	// Must be >= 60 and <= 3600 (one hour) when set.
 	// Scale-up defaults to 60 seconds when omitted and is normalized at runtime to at
 	// least the process-wide Sandbox Pending timeout plus 10 seconds.
@@ -140,6 +140,59 @@ type CapacityScalingRules struct {
 	// +kubebuilder:validation:Minimum=60
 	// +kubebuilder:validation:Maximum=3600
 	StabilizationWindowSeconds *int32 `json:"stabilizationWindowSeconds,omitempty"`
+
+	// SelectPolicy controls how the controller combines the remaining allowances.
+	// Max (the default) allows the largest change and Min allows the smallest.
+	// Disabled blocks capacity scaling in this direction, even without policies.
+	// Cron schedules and corrections to minReplicas or maxReplicas take precedence.
+	// +optional
+	// +kubebuilder:validation:Enum=Max;Min;Disabled
+	SelectPolicy *ScalingPolicySelect `json:"selectPolicy,omitempty"`
+
+	// Policies limit the cumulative change in this direction over rolling windows.
+	// An empty list imposes no rate limit.
+	// +optional
+	// +listType=atomic
+	// +kubebuilder:validation:MaxItems=10
+	Policies []CapacityScalingPolicy `json:"policies,omitempty"`
+}
+
+// ScalingPolicySelect specifies how to choose among scaling policies.
+type ScalingPolicySelect string
+
+const (
+	MaxChangePolicySelect ScalingPolicySelect = "Max"
+	MinChangePolicySelect ScalingPolicySelect = "Min"
+	DisabledPolicySelect  ScalingPolicySelect = "Disabled"
+)
+
+// ScalingPolicyType specifies the unit of a capacity scaling limit.
+type ScalingPolicyType string
+
+const (
+	ReplicasScalingPolicy ScalingPolicyType = "Replicas"
+	PercentScalingPolicy  ScalingPolicyType = "Percent"
+)
+
+// CapacityScalingPolicy limits replica changes in one direction over a rolling window.
+type CapacityScalingPolicy struct {
+	// Type specifies an absolute replica count or a percentage of the replica
+	// count at the start of the window. Percentage limits round up and allow
+	// scaling up from zero by one replica.
+	// +required
+	// +kubebuilder:validation:Enum=Replicas;Percent
+	Type ScalingPolicyType `json:"type"`
+
+	// Value is the positive limit in the specified unit. Percentages may exceed 100.
+	// +required
+	// +kubebuilder:validation:Minimum=1
+	Value int32 `json:"value"`
+
+	// PeriodSeconds is the length of the rolling window in seconds.
+	// +required
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=1800
+	PeriodSeconds int32 `json:"periodSeconds"`
 }
 
 // PoolAutoscalerStatus describes the current status of a pool autoscaler.
@@ -203,7 +256,7 @@ const (
 	PoolAutoscalerConditionScalingActive PoolAutoscalerConditionType = "ScalingActive"
 	// PoolAutoscalerConditionAbleToScale indicates that the autoscaler is able to calculate and set scale.
 	PoolAutoscalerConditionAbleToScale PoolAutoscalerConditionType = "AbleToScale"
-	// PoolAutoscalerConditionScalingLimited indicates that the autoscaler is constrained by min/max bounds.
+	// PoolAutoscalerConditionScalingLimited indicates that replica bounds or capacity rules constrained scaling.
 	PoolAutoscalerConditionScalingLimited PoolAutoscalerConditionType = "ScalingLimited"
 )
 

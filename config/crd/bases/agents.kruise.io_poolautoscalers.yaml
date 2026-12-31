@@ -70,12 +70,61 @@ spec:
                   scaleDown:
                     description: ScaleDown is the scaling rule for scaling down.
                     properties:
+                      policies:
+                        description: |-
+                          Policies limit the cumulative change in this direction over rolling windows.
+                          An empty list imposes no rate limit.
+                        items:
+                          description: CapacityScalingPolicy limits replica changes
+                            in one direction over a rolling window.
+                          properties:
+                            periodSeconds:
+                              description: PeriodSeconds is the length of the rolling
+                                window in seconds.
+                              format: int32
+                              maximum: 1800
+                              minimum: 1
+                              type: integer
+                            type:
+                              description: |-
+                                Type specifies an absolute replica count or a percentage of the replica
+                                count at the start of the window. Percentage limits round up and allow
+                                scaling up from zero by one replica.
+                              enum:
+                              - Replicas
+                              - Percent
+                              type: string
+                            value:
+                              description: Value is the positive limit in the specified
+                                unit. Percentages may exceed 100.
+                              format: int32
+                              minimum: 1
+                              type: integer
+                          required:
+                          - periodSeconds
+                          - type
+                          - value
+                          type: object
+                        maxItems: 10
+                        type: array
+                        x-kubernetes-list-type: atomic
+                      selectPolicy:
+                        description: |-
+                          SelectPolicy controls how the controller combines the remaining allowances.
+                          Max (the default) allows the largest change and Min allows the smallest.
+                          Disabled blocks capacity scaling in this direction, even without policies.
+                          Cron schedules and corrections to minReplicas or maxReplicas take precedence.
+                        enum:
+                        - Max
+                        - Min
+                        - Disabled
+                        type: string
                       stabilizationWindowSeconds:
                         description: |-
-                          StabilizationWindowSeconds is the cooldown period after any scale action before
-                          a scale in this direction is allowed. This is a cooldown model: the first scale
-                          action is immediate, subsequent actions must wait for the window to elapse since
-                          the most recent scale action (in either direction).
+                          StabilizationWindowSeconds is the cooldown before scaling in this direction.
+                          Scale-up waits after any scale action. Scale-down waits only after the
+                          last scale-down recorded by the current controller. The first action
+                          without a prior applicable scale proceeds immediately.
                           Must be >= 60 and <= 3600 (one hour) when set.
                           Scale-up defaults to 60 seconds when omitted and is normalized at runtime to at
                           least the process-wide Sandbox Pending timeout plus 10 seconds.
@@ -88,12 +137,61 @@ spec:
                   scaleUp:
                     description: ScaleUp is the scaling rule for scaling up.
                     properties:
+                      policies:
+                        description: |-
+                          Policies limit the cumulative change in this direction over rolling windows.
+                          An empty list imposes no rate limit.
+                        items:
+                          description: CapacityScalingPolicy limits replica changes
+                            in one direction over a rolling window.
+                          properties:
+                            periodSeconds:
+                              description: PeriodSeconds is the length of the rolling
+                                window in seconds.
+                              format: int32
+                              maximum: 1800
+                              minimum: 1
+                              type: integer
+                            type:
+                              description: |-
+                                Type specifies an absolute replica count or a percentage of the replica
+                                count at the start of the window. Percentage limits round up and allow
+                                scaling up from zero by one replica.
+                              enum:
+                              - Replicas
+                              - Percent
+                              type: string
+                            value:
+                              description: Value is the positive limit in the specified
+                                unit. Percentages may exceed 100.
+                              format: int32
+                              minimum: 1
+                              type: integer
+                          required:
+                          - periodSeconds
+                          - type
+                          - value
+                          type: object
+                        maxItems: 10
+                        type: array
+                        x-kubernetes-list-type: atomic
+                      selectPolicy:
+                        description: |-
+                          SelectPolicy controls how the controller combines the remaining allowances.
+                          Max (the default) allows the largest change and Min allows the smallest.
+                          Disabled blocks capacity scaling in this direction, even without policies.
+                          Cron schedules and corrections to minReplicas or maxReplicas take precedence.
+                        enum:
+                        - Max
+                        - Min
+                        - Disabled
+                        type: string
                       stabilizationWindowSeconds:
                         description: |-
-                          StabilizationWindowSeconds is the cooldown period after any scale action before
-                          a scale in this direction is allowed. This is a cooldown model: the first scale
-                          action is immediate, subsequent actions must wait for the window to elapse since
-                          the most recent scale action (in either direction).
+                          StabilizationWindowSeconds is the cooldown before scaling in this direction.
+                          Scale-up waits after any scale action. Scale-down waits only after the
+                          last scale-down recorded by the current controller. The first action
+                          without a prior applicable scale proceeds immediately.
                           Must be >= 60 and <= 3600 (one hour) when set.
                           Scale-up defaults to 60 seconds when omitted and is normalized at runtime to at
                           least the process-wide Sandbox Pending timeout plus 10 seconds.
