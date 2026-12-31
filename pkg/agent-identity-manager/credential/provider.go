@@ -150,8 +150,8 @@ func LoadProvider(ctx context.Context, reader client.Reader, key client.ObjectKe
 			},
 		},
 	}
-	if spec.UserFederation != nil && spec.GrantType == "userFederation" {
-		p.scopes = spec.UserFederation.DefaultScopes
+	if spec.UserDelegation != nil && spec.GrantType == "userDelegation" {
+		p.scopes = spec.UserDelegation.AllowedScopes
 	}
 	return p, nil
 }

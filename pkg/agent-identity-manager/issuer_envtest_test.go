@@ -72,11 +72,11 @@ func TestProviderMaintenancePreservesRecordsAheadOfCache(t *testing.T) {
 	for _, namespace := range []string{testNamespace, storageNamespace} {
 		require(t, writer.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}))
 	}
-	old := credentialProvider("https://issuer.example")
+	old := credentialProvider()
 	require(t, writer.Create(ctx, old))
 	oldUID := string(old.UID)
 	require(t, writer.Delete(ctx, old))
-	current := credentialProvider("https://issuer.example")
+	current := credentialProvider()
 	require(t, writer.Create(ctx, current))
 	keys := userInfoKeyringForTest(t)
 	records, err := delegation.NewSecretDelegationStore(writer, keys, storageNamespace)
@@ -111,6 +111,7 @@ func TestProviderMaintenancePreservesRecordsAheadOfCache(t *testing.T) {
 	signing, _ := writeLocalSigningKey(t, dir)
 	cert, key, _ := writeLocalServingCertificate(t, dir)
 	mgr, err := ctrl.NewManager(cfg, ctrl.Options{Scheme: scheme, Metrics: ctrlmetrics.Options{BindAddress: "0"},
+		Controller: ctrlconfig.Controller{SkipNameValidation: ptr.To(true)},
 		NewClient: func(config *rest.Config, options client.Options) (client.Client, error) {
 			c, err := client.NewWithWatch(config, options)
 			if err != nil {
@@ -299,8 +300,9 @@ func TestExchangeAuthorizesThroughTheManagerCache(t *testing.T) {
 	issuerURL := fmt.Sprintf("https://127.0.0.1:%d", port)
 
 	mgr, err := ctrl.NewManager(restConfig, ctrl.Options{
-		Scheme:  scheme,
-		Metrics: ctrlmetrics.Options{BindAddress: "0"},
+		Scheme:     scheme,
+		Metrics:    ctrlmetrics.Options{BindAddress: "0"},
+		Controller: ctrlconfig.Controller{SkipNameValidation: ptr.To(true)},
 	})
 	if err != nil {
 		t.Fatalf("build manager: %v", err)

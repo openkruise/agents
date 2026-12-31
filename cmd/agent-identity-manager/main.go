@@ -138,14 +138,6 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Nothing else derives status.callbackUrl, which is the value an operator
-	// registers with the third party, so without this a CredentialProvider
-	// stays unusable no matter how it is configured.
-	if err := agentidentitymanager.AddCredentialProvider(mgr); err != nil {
-		setupLog.Error(err, "unable to add the CredentialProvider controller")
-		os.Exit(1)
-	}
-
 	// Load once at startup so a broken mount fails before serving requests.
 	issuerCfg.EncryptionKeyring, err = loadEncryptionKeys(encryptionKeyDir)
 	if err != nil {

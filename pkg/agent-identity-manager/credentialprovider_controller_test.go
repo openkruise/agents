@@ -36,15 +36,16 @@ import (
 )
 
 const (
-	providerNamespace = "team-a"
-	providerName      = "github"
-	clientSecretName  = "github-oauth"
-	clientSecretKey   = "clientSecret"
+	providerNamespace    = "team-a"
+	providerName         = "github"
+	clientSecretName     = "github-oauth"
+	clientSecretKey      = "clientSecret"
+	providerTestCallback = "https://agents.example.com/oauth2/callback"
 )
 
 // credentialProvider returns a provider that is valid apart from whatever a
 // case changes.
-func credentialProvider(callbackBaseURL string) *securityv1alpha1.CredentialProvider {
+func credentialProvider() *securityv1alpha1.CredentialProvider {
 	return &securityv1alpha1.CredentialProvider{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:       providerName,
@@ -54,7 +55,7 @@ func credentialProvider(callbackBaseURL string) *securityv1alpha1.CredentialProv
 		Spec: securityv1alpha1.CredentialProviderSpec{
 			Type: "oauth2",
 			OAuth2: &securityv1alpha1.OAuth2Provider{
-				GrantType: "userFederation",
+				GrantType: "userDelegation",
 				Discovery: securityv1alpha1.OAuth2Discovery{
 					Issuer:                "https://github.com",
 					AuthorizationEndpoint: "https://github.com/login/oauth/authorize",
@@ -69,9 +70,8 @@ func credentialProvider(callbackBaseURL string) *securityv1alpha1.CredentialProv
 						},
 					},
 				},
-				UserFederation: &securityv1alpha1.OAuth2UserFederation{
-					CallbackBaseURL: callbackBaseURL,
-					DefaultScopes:   []string{"repo:status"},
+				UserDelegation: &securityv1alpha1.OAuth2UserDelegation{
+					AllowedScopes: []string{"repo:status"},
 				},
 			},
 		},
@@ -87,23 +87,16 @@ func clientSecret(value string) *corev1.Secret {
 
 // reconcileProvider runs one reconcile over the given objects and returns the
 // provider as it stands afterwards.
-func reconcileProvider(t *testing.T, objects ...client.Object) *securityv1alpha1.CredentialProvider {
-	t.Helper()
-	return reconcileProviderWith(t, interceptor.Funcs{}, objects...)
-}
-
-func reconcileProviderWith(t *testing.T, funcs interceptor.Funcs,
-	objects ...client.Object) *securityv1alpha1.CredentialProvider {
+func reconcileProvider(t *testing.T, callbackURL string, objects ...client.Object) *securityv1alpha1.CredentialProvider {
 	t.Helper()
 
 	fake := fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithObjects(objects...).
 		WithStatusSubresource(&securityv1alpha1.CredentialProvider{}).
-		WithInterceptorFuncs(funcs).
 		Build()
 
-	reconciler := &CredentialProviderReconciler{Client: fake}
+	reconciler := &CredentialProviderReconciler{Client: fake, callbackURL: callbackURL}
 	key := types.NamespacedName{Namespace: providerNamespace, Name: providerName}
 	if _, err := reconciler.Reconcile(context.Background(), ctrl.Request{NamespacedName: key}); err != nil {
 		t.Fatalf("Reconcile: %v", err)
@@ -128,28 +121,8 @@ func TestCredentialProviderReadiness(t *testing.T) {
 		wantCallbackURL string
 	}{
 		{
-			name:            "a provider with its client secret is ready",
-			provider:        credentialProvider("https://agents.example.com"),
-			secret:          clientSecret("s3cr3t"),
-			wantStatus:      metav1.ConditionTrue,
-			wantReason:      reasonProviderReady,
-			wantCallbackURL: "https://agents.example.com/oauth2/callback",
-		},
-		{
-			// Admission permits a base with a path, and the registered redirect
-			// URI has to match whatever it produces.
-			name:            "a base URL with a path keeps the path",
-			provider:        credentialProvider("https://agents.example.com/agents/oauth"),
-			secret:          clientSecret("s3cr3t"),
-			wantStatus:      metav1.ConditionTrue,
-			wantReason:      reasonProviderReady,
-			wantCallbackURL: "https://agents.example.com/agents/oauth/oauth2/callback",
-		},
-		{
-			// The case that would otherwise produce a doubled slash and fail
-			// the third party's exact match on the redirect URI.
-			name:            "a trailing slash does not double up",
-			provider:        credentialProvider("https://agents.example.com/"),
+			name:            "a provider with its client secret publishes the manager callback",
+			provider:        credentialProvider(),
 			secret:          clientSecret("s3cr3t"),
 			wantStatus:      metav1.ConditionTrue,
 			wantReason:      reasonProviderReady,
@@ -157,13 +130,13 @@ func TestCredentialProviderReadiness(t *testing.T) {
 		},
 		{
 			name:       "a missing Secret is reported, not assumed",
-			provider:   credentialProvider("https://agents.example.com"),
+			provider:   credentialProvider(),
 			wantStatus: metav1.ConditionFalse,
 			wantReason: reasonClientSecretNotFound,
 		},
 		{
 			name:     "a Secret without the named key is not usable",
-			provider: credentialProvider("https://agents.example.com"),
+			provider: credentialProvider(),
 			secret: &corev1.Secret{
 				ObjectMeta: metav1.ObjectMeta{Name: clientSecretName, Namespace: providerNamespace},
 				Data:       map[string][]byte{"somethingElse": []byte("s3cr3t")},
@@ -175,7 +148,7 @@ func TestCredentialProviderReadiness(t *testing.T) {
 			// An empty value is as unusable as an absent one, and an operator
 			// who created the key but left it blank needs telling.
 			name:       "an empty client secret is not usable",
-			provider:   credentialProvider("https://agents.example.com"),
+			provider:   credentialProvider(),
 			secret:     clientSecret(""),
 			wantStatus: metav1.ConditionFalse,
 			wantReason: reasonClientSecretKeyNotFound,
@@ -188,7 +161,7 @@ func TestCredentialProviderReadiness(t *testing.T) {
 			if tt.secret != nil {
 				objects = append(objects, tt.secret)
 			}
-			observed := reconcileProvider(t, objects...)
+			observed := reconcileProvider(t, providerTestCallback, objects...)
 
 			ready := apiMeta.FindStatusCondition(observed.Status.Conditions, securityv1alpha1.ConditionReady)
 			if ready == nil {
@@ -230,25 +203,19 @@ func TestCredentialProviderFailsClosedOnSpecsThatPredateAdmission(t *testing.T) 
 			},
 		},
 		{
-			name: "no userFederation block",
+			name: "no userDelegation block",
 			mutate: func(p *securityv1alpha1.CredentialProvider) {
-				p.Spec.OAuth2.UserFederation = nil
-			},
-		},
-		{
-			name: "no callback base URL",
-			mutate: func(p *securityv1alpha1.CredentialProvider) {
-				p.Spec.OAuth2.UserFederation.CallbackBaseURL = ""
+				p.Spec.OAuth2.UserDelegation = nil
 			},
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			provider := credentialProvider("https://agents.example.com")
+			provider := credentialProvider()
 			tt.mutate(provider)
 
-			observed := reconcileProvider(t, provider, clientSecret("s3cr3t"))
+			observed := reconcileProvider(t, providerTestCallback, provider, clientSecret("s3cr3t"))
 
 			ready := apiMeta.FindStatusCondition(observed.Status.Conditions, securityv1alpha1.ConditionReady)
 			if ready == nil {
@@ -275,7 +242,7 @@ func TestCredentialProviderFailsClosedOnSpecsThatPredateAdmission(t *testing.T) 
 // operator their Secret is missing when it may be sitting there untouched, and
 // would overwrite a correct Ready=True with a wrong verdict.
 func TestAReadFailureIsRetriedNotReportedAsAMissingSecret(t *testing.T) {
-	provider := credentialProvider("https://agents.example.com")
+	provider := credentialProvider()
 	fake := fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithObjects(provider, clientSecret("s3cr3t")).
@@ -319,11 +286,11 @@ func TestTheClientSecretNeverReachesStatus(t *testing.T) {
 	const value = "ghs_theActualClientSecretValue"
 
 	for _, secret := range []*corev1.Secret{clientSecret(value), nil} {
-		objects := []client.Object{credentialProvider("https://agents.example.com")}
+		objects := []client.Object{credentialProvider()}
 		if secret != nil {
 			objects = append(objects, secret)
 		}
-		observed := reconcileProvider(t, objects...)
+		observed := reconcileProvider(t, providerTestCallback, objects...)
 
 		for _, condition := range observed.Status.Conditions {
 			if strings.Contains(condition.Message, value) {
@@ -340,12 +307,12 @@ func TestTheClientSecretNeverReachesStatus(t *testing.T) {
 // way out must not be given a fresh Ready=True that outlives the decision to
 // delete it.
 func TestADeletedProviderIsLeftAlone(t *testing.T) {
-	provider := credentialProvider("https://agents.example.com")
+	provider := credentialProvider()
 	now := metav1.Now()
 	provider.DeletionTimestamp = &now
 	provider.Finalizers = []string{"example.com/hold"}
 
-	observed := reconcileProvider(t, provider, clientSecret("s3cr3t"))
+	observed := reconcileProvider(t, providerTestCallback, provider, clientSecret("s3cr3t"))
 
 	if ready := apiMeta.FindStatusCondition(observed.Status.Conditions,
 		securityv1alpha1.ConditionReady); ready != nil {
@@ -359,17 +326,17 @@ func TestADeletedProviderIsLeftAlone(t *testing.T) {
 // TestProvidersForSecret covers the fan-out that lets a provider recover when
 // its Secret is finally created.
 func TestProvidersForSecret(t *testing.T) {
-	matching := credentialProvider("https://agents.example.com")
+	matching := credentialProvider()
 
-	other := credentialProvider("https://agents.example.com")
+	other := credentialProvider()
 	other.Name = "gitlab"
 	other.Spec.OAuth2.Client.ClientSecret.SecretKeyRef.Name = "gitlab-oauth"
 
-	elsewhere := credentialProvider("https://agents.example.com")
+	elsewhere := credentialProvider()
 	elsewhere.Name = "github"
 	elsewhere.Namespace = "team-b"
 
-	legacy := credentialProvider("https://agents.example.com")
+	legacy := credentialProvider()
 	legacy.Name = "legacy"
 	legacy.Spec.OAuth2 = nil
 
@@ -387,35 +354,5 @@ func TestProvidersForSecret(t *testing.T) {
 	if requests[0].Name != providerName || requests[0].Namespace != providerNamespace {
 		t.Errorf("enqueued %s/%s, want %s/%s",
 			requests[0].Namespace, requests[0].Name, providerNamespace, providerName)
-	}
-}
-
-// TestCallbackURLFor pins the derivation on its own, since the exact string is
-// what has to match the third-party app registration.
-func TestCallbackURLFor(t *testing.T) {
-	tests := []struct {
-		base string
-		want string
-	}{
-		{"https://agents.example.com", "https://agents.example.com/oauth2/callback"},
-		{"https://agents.example.com/", "https://agents.example.com/oauth2/callback"},
-		{"https://agents.example.com/agents", "https://agents.example.com/agents/oauth2/callback"},
-		{"https://agents.example.com/agents/", "https://agents.example.com/agents/oauth2/callback"},
-		{"https://agents.example.com:8443", "https://agents.example.com:8443/oauth2/callback"},
-		// Case is left as the operator wrote it: the registered redirect URI is
-		// whatever they typed into the third party, not a canonical form.
-		{"https://Agents.Example.com", "https://Agents.Example.com/oauth2/callback"},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.base, func(t *testing.T) {
-			got := CallbackURLFor(tt.base)
-			if got != tt.want {
-				t.Errorf("CallbackURLFor(%q) = %q, want %q", tt.base, got, tt.want)
-			}
-			if strings.Contains(got, "//oauth2") {
-				t.Errorf("CallbackURLFor(%q) produced a doubled slash: %q", tt.base, got)
-			}
-		})
 	}
 }

@@ -51,7 +51,7 @@ type resourceService struct {
 	sessions    *delegation.SecretSessionStore
 	delegations *delegation.SecretDelegationStore
 	refresher   *credential.Refresher
-	publicURL   string
+	callbackURL string
 	github      *http.Client
 	probeMu     sync.Mutex
 	probes      map[[sha256.Size]byte]githubProbe
@@ -103,7 +103,7 @@ func (s *resourceService) access(ctx context.Context, binding jwtissuer.AgentBin
 		return access, err
 	}
 	uid, config, callback, err := provider.GitHubConfig()
-	if err != nil || callback != s.publicURL+securityv1alpha1.CallbackPath {
+	if err != nil || callback != s.callbackURL {
 		return access, credential.ErrProviderNotReady
 	}
 	requested, err := provider.RequestScopes(scopes)

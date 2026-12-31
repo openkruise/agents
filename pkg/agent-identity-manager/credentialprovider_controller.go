@@ -21,7 +21,6 @@ import (
 	"flag"
 	"fmt"
 	"reflect"
-	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -37,10 +36,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	securityv1alpha1 "github.com/openkruise/agents/api/security/v1alpha1"
-	"github.com/openkruise/agents/pkg/discovery"
 )
-
-var credentialProviderKind = securityv1alpha1.GroupVersion.WithKind("CredentialProvider")
 
 // credentialProviderWorkers is how many CredentialProviders reconcile at once.
 //
@@ -73,27 +69,11 @@ const (
 	reasonClientSecretKeyNotFound = "ClientSecretKeyNotFound"
 )
 
-// CredentialProviderReconciler derives a provider's callback URL and reports
-// whether its client secret is present.
-//
-// The callback URL is status rather than spec because it has to agree with what
-// was registered with the third party, and a value an operator could write
-// independently of callbackBaseUrl would be a second source of truth for the
-// same thing.
+// CredentialProviderReconciler reports whether a provider's client secret is
+// present and publishes the manager's shared callback URL for ready providers.
 type CredentialProviderReconciler struct {
 	client.Client
-}
-
-// AddCredentialProvider registers the CredentialProvider controller.
-//
-// Like the other controllers here this is a no-op when the CRD is not
-// installed, so a cluster that has not opted into the credential path does not
-// run it.
-func AddCredentialProvider(mgr ctrl.Manager) error {
-	if !discovery.DiscoverGVK(credentialProviderKind) {
-		return nil
-	}
-	return (&CredentialProviderReconciler{Client: mgr.GetClient()}).SetupWithManager(mgr)
+	callbackURL string
 }
 
 func (r *CredentialProviderReconciler) Reconcile(ctx context.Context,
@@ -151,7 +131,7 @@ func (r *CredentialProviderReconciler) evaluate(ctx context.Context,
 	}
 
 	// Admission requires the oauth2 block for type oauth2 and the
-	// userFederation block for that grant type, but a provider created before
+	// userDelegation block for that grant type, but a provider created before
 	// those rules existed can still be missing either, and the consumer fails
 	// closed for what came before.
 	oauth2 := provider.Spec.OAuth2
@@ -160,15 +140,10 @@ func (r *CredentialProviderReconciler) evaluate(ctx context.Context,
 		condition.Message = "spec.oauth2 is not set, so there is no client to authorize against"
 		return condition, "", nil
 	}
-	if oauth2.UserFederation == nil {
+	if oauth2.UserDelegation == nil {
 		condition.Reason = reasonProviderInvalidSpec
 		condition.Message = fmt.Sprintf(
-			"spec.oauth2.userFederation is not set, which grant type %q requires", oauth2.GrantType)
-		return condition, "", nil
-	}
-	if oauth2.UserFederation.CallbackBaseURL == "" {
-		condition.Reason = reasonProviderInvalidSpec
-		condition.Message = "spec.oauth2.userFederation.callbackBaseUrl is not set, so no callback URL can be derived"
+			"spec.oauth2.userDelegation is not set, which grant type %q requires", oauth2.GrantType)
 		return condition, "", nil
 	}
 
@@ -198,27 +173,10 @@ func (r *CredentialProviderReconciler) evaluate(ctx context.Context,
 		return condition, "", nil
 	}
 
-	callbackURL := CallbackURLFor(oauth2.UserFederation.CallbackBaseURL)
 	condition.Status = metav1.ConditionTrue
 	condition.Reason = reasonProviderReady
-	condition.Message = fmt.Sprintf("client secret present; callback URL is %s", callbackURL)
-	return condition, callbackURL, nil
-}
-
-// CallbackURLFor appends the fixed callback path to an operator's base URL.
-//
-// The trailing slash is removed first. A base written as "https://host/" would
-// otherwise produce "https://host//oauth2/callback", and a redirect URI has to
-// match the third-party app registration byte for byte, so the doubled slash
-// would fail the exchange rather than merely look untidy. Admission permits
-// both spellings, which is why normalising is the controller's job.
-//
-// Nothing else is normalised. Case, percent-encoding and default ports are left
-// as the operator wrote them, because the registered redirect URI is whatever
-// they typed into the third party and this value has to match that, not a
-// canonical form of it.
-func CallbackURLFor(callbackBaseURL string) string {
-	return strings.TrimSuffix(callbackBaseURL, "/") + securityv1alpha1.CallbackPath
+	condition.Message = fmt.Sprintf("client secret present; callback URL is %s", r.callbackURL)
+	return condition, r.callbackURL, nil
 }
 
 func (r *CredentialProviderReconciler) SetupWithManager(mgr ctrl.Manager) error {

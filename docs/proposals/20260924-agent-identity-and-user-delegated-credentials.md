@@ -153,7 +153,7 @@ All resources are namespaced CRDs in `security.agents.kruise.io/v1alpha1`. Refer
 | `AgentIdentity` | Declares a logical Agent and its allowed user authentication sources |
 | `AgentRole` | Declares permitted identity and credential actions |
 | `AgentRoleBinding` | Binds an AgentRole to an AgentIdentity |
-| `CredentialProvider` | Declares a third-party OAuth client and user federation policy |
+| `CredentialProvider` | Declares a third-party OAuth client and user delegation policy |
 
 All CRDs enable the status subresource. Common status fields include at least `observedGeneration` and `conditions`. `Ready=True` means the current generation passed validation and its dependencies are available. Status, events, and logs must not contain tokens, Authorization Codes, Client Secrets, complete `state` values, or Proof Key for Code Exchange (PKCE) verifiers.
 
@@ -266,13 +266,13 @@ spec:
 
 Key fields:
 
-- `type` supports only `OAuth2` in the initial release.
-- `grantType` supports only `UserFederation` in the initial release.
+- `type` supports only `oauth2` in the initial release.
+- `grantType` supports only `userDelegation` in the initial release.
 - `discovery.issuer`, `discovery.authorizationEndpoint`, and `discovery.tokenEndpoint` are configured by the user. All three fields must be absolute HTTPS URLs.
 - `clientSecret.secretKeyRef.name` and `key` reference a Kubernetes Secret in the same namespace.
-- `callbackBaseUrl` must be an absolute HTTPS URL without a query, fragment, or user information.
-- The controller generates the read-only `status.callbackUrl={callbackBaseUrl}/oauth2/callback` field.
-- `defaultScopes` must contain 1 to 32 unique values. Requested scopes must be a subset.
+- The identity manager uses the public HTTPS origin from `--issuer-url` with `/oauth2/callback` appended. All providers served by that deployment use the same callback URL.
+- For a ready provider, the controller reports that URL in the read-only `status.callbackUrl` field. Register that exact URL with the third-party OAuth app.
+- `allowedScopes` must contain 1 to 32 unique values. Explicitly requested scopes must be a subset.
 
 ```yaml
 apiVersion: security.agents.kruise.io/v1alpha1
@@ -281,9 +281,9 @@ metadata:
   name: github-3lo
   namespace: team-a
 spec:
-  type: OAuth2
+  type: oauth2
   oauth2:
-    grantType: UserFederation
+    grantType: userDelegation
     discovery:
       issuer: "https://github.com"
       authorizationEndpoint: "https://github.com/login/oauth/authorize"
@@ -294,9 +294,8 @@ spec:
         secretKeyRef:
           name: github-oauth-secret
           key: client-secret
-    userFederation:
-      callbackBaseUrl: "https://identity.example.com"
-      defaultScopes:
+    userDelegation:
+      allowedScopes:
         - repo
         - "read:user"
 ```
@@ -444,7 +443,7 @@ A successful response contains `request_id` and exactly one of:
 - `ready`: `access_token`, `token_type`, `expires_at` (or `null` if GitHub supplied no expiry), and `granted_scopes`.
 - `authorization_required`: `authorization_url` at `https://github.com/login/oauth/authorize` with state and S256 PKCE, and `expires_at`.
 
-If `requested_scopes` is omitted, the Provider's `defaultScopes` apply. Explicit scopes must be a subset, and the service will not return a token whose grants exceed the request.
+If `requested_scopes` is omitted or empty, all of the Provider's `allowedScopes` are requested. Explicit scopes must be a subset of `allowedScopes`, and the service will not return a token whose grants exceed the request.
 
 ### 7.5 OAuth callback
 

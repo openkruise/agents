@@ -61,7 +61,7 @@ func readyProvider(tokenURL string) *securityv1alpha1.CredentialProvider {
 		Spec: securityv1alpha1.CredentialProviderSpec{
 			Type: "oauth2",
 			OAuth2: &securityv1alpha1.OAuth2Provider{
-				GrantType: "userFederation",
+				GrantType: "userDelegation",
 				Discovery: securityv1alpha1.OAuth2Discovery{
 					Issuer:                "https://github.com",
 					AuthorizationEndpoint: "https://github.com/login/oauth/authorize",
@@ -73,9 +73,8 @@ func readyProvider(tokenURL string) *securityv1alpha1.CredentialProvider {
 						SecretKeyRef: securityv1alpha1.SecretKeySelector{Name: testSecretName, Key: testSecretKey},
 					},
 				},
-				UserFederation: &securityv1alpha1.OAuth2UserFederation{
-					CallbackBaseURL: "https://identity.example.com",
-					DefaultScopes:   []string{"repo"},
+				UserDelegation: &securityv1alpha1.OAuth2UserDelegation{
+					AllowedScopes: []string{"repo"},
 				},
 			},
 		},

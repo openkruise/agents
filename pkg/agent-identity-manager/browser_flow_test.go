@@ -49,7 +49,7 @@ func TestGitHubCallbackCompletesDelegationForResourcePolling(t *testing.T) {
 	const githubRefresh = "fixture-github-refresh"
 	const githubCode = "fixture-github-code"
 	const rejectedCode = "fixture-rejected-code"
-	provider := reconcileProvider(t, credentialProvider(origin), clientSecret("fixture-secret"))
+	provider := reconcileProvider(t, callback, credentialProvider(), clientSecret("fixture-secret"))
 	provider.UID = "provider-uid"
 	subject := readyIdentity(exchangeTestIdentity, "idp")
 	subject.UID = "identity-uid"
@@ -144,7 +144,7 @@ func TestGitHubCallbackCompletesDelegationForResourcePolling(t *testing.T) {
 	newReplica := func() http.Handler {
 		svc := &resourceService{
 			reader: kube, issuer: fixture.issuer, authorizer: authorization.New(kube), sessions: sessions, delegations: records,
-			refresher: credential.NewGitHubRefresher(kube, records, outbound), publicURL: origin, github: outbound,
+			refresher: credential.NewGitHubRefresher(kube, records, outbound), callbackURL: callback, github: outbound,
 			probes: make(map[[32]byte]githubProbe),
 		}
 		mux, err := issuerMux(fixture.issuer, fixture.handler, svc)

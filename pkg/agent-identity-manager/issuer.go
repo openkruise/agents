@@ -150,6 +150,10 @@ func addIssuer(mgr ctrl.Manager, cfg IssuerConfig, publicKeys *jwksCache) (*jwti
 		if err != nil {
 			return nil, fmt.Errorf("configure resource delegation: %w", err)
 		}
+		providerController := &CredentialProviderReconciler{Client: mgr.GetClient(), callbackURL: resource.callbackURL}
+		if err := providerController.SetupWithManager(mgr); err != nil {
+			return nil, fmt.Errorf("register CredentialProvider controller: %w", err)
+		}
 	}
 	handler, err := issuerMux(issuer, exchange, resource)
 	if err != nil {
@@ -304,7 +308,7 @@ func addResourceService(mgr ctrl.Manager, cfg IssuerConfig, issuer *jwtissuer.Is
 	if err != nil || (u.EscapedPath() != "" && u.EscapedPath() != "/") {
 		return nil, errors.New("GitHub delegation requires an HTTPS origin as the public issuer URL")
 	}
-	origin := u.Scheme + "://" + u.Host
+	callbackURL := u.Scheme + "://" + u.Host + securityv1alpha1.CallbackPath
 	storageNamespace := cfg.PodNamespace
 	if storageNamespace == "" {
 		storageNamespace = utils.DefaultSandboxDeployNamespace
@@ -321,7 +325,7 @@ func addResourceService(mgr ctrl.Manager, cfg IssuerConfig, issuer *jwtissuer.Is
 	github := oauthOutbound([]string{"github.com:443", "api.github.com:443"})
 	service := &resourceService{
 		reader: c, issuer: issuer, authorizer: authorization.New(c), sessions: sessions, delegations: records,
-		publicURL: origin, github: github, probes: make(map[[32]byte]githubProbe),
+		callbackURL: callbackURL, github: github, probes: make(map[[32]byte]githubProbe),
 		refresher: credential.NewGitHubRefresher(c, records, github),
 	}
 	providerChanged := make(chan struct{}, 1)

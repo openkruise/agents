@@ -32,7 +32,7 @@ Alice does not create an OAuth client or need to understand issuers, callbacks, 
 2. Register the Agent application as a Keycloak client. Configure its `clientId`, `clientSecret`, allowed Redirect URI, and Authorization Code Flow. The Agent uses this client for user login and obtains an ID Token.
 3. Enable delegation storage on the identity service and configure the credential and Principal userinfo keyrings. The identity service does not need a separate Keycloak client. It must be able to reach the configured OIDC discovery and JWKS endpoints over public HTTPS.
 4. Create a platform-level GitHub OAuth App with the public identity service's `/oauth2/callback`, not an ephemeral Sandbox endpoint.
-5. Create `CredentialProvider/github-3lo` with the fixed GitHub endpoints, OAuth App Client ID, a same-namespace Secret reference, the public callback origin, and the allowed default scopes.
+5. Create `CredentialProvider/github-3lo` with the fixed GitHub endpoints, OAuth App Client ID, a same-namespace Secret reference, and `allowedScopes`. Once it is ready, check that its `status.callbackUrl` matches the URL registered in the GitHub OAuth App.
 6. Use `AgentRole` and `AgentRoleBinding` to grant the target Agent permission to exchange Principal Tokens and use `CredentialProvider/github-3lo`. Configure sandbox-manager and the controller with dedicated client certificates and the control-plane issuance endpoint. Give the Agent only the public HTTPS endpoint and its own login configuration; never send Client Secrets to the browser.
 
 The platform has two independent OAuth clients: the Agent's Keycloak client for login, and the GitHub OAuth App for delegated GitHub access. Keep their credentials, callbacks, and `state` values separate.

@@ -476,9 +476,7 @@ func TestAgentRoleBindingAdmission(t *testing.T) {
 
 // TestCredentialProviderAdmission covers §5.7 "structure", "URLs", "actions
 // and resources" (indirectly, via AgentRole) and "OAuth2 field combinations"
-// for CredentialProvider (§5.6). The callbackBaseUrl cases in particular are
-// the kind of one-sided CEL/pattern hole the real API server, and not the
-// fake client, is needed to catch.
+// for CredentialProvider (§5.6) against the real API server.
 func TestCredentialProviderAdmission(t *testing.T) {
 	ctx := context.Background()
 	c := admissionClient(t)
@@ -486,7 +484,7 @@ func TestCredentialProviderAdmission(t *testing.T) {
 
 	validOAuth2 := func() securityv1alpha1.OAuth2Provider {
 		return securityv1alpha1.OAuth2Provider{
-			GrantType: "userFederation",
+			GrantType: "userDelegation",
 			Discovery: securityv1alpha1.OAuth2Discovery{
 				Issuer:                "https://github.com",
 				AuthorizationEndpoint: "https://github.com/login/oauth/authorize",
@@ -498,9 +496,8 @@ func TestCredentialProviderAdmission(t *testing.T) {
 					SecretKeyRef: securityv1alpha1.SecretKeySelector{Name: "github-oauth-secret", Key: "client-secret"},
 				},
 			},
-			UserFederation: &securityv1alpha1.OAuth2UserFederation{
-				CallbackBaseURL: "https://identity.example.com",
-				DefaultScopes:   []string{"repo", "read:user"},
+			UserDelegation: &securityv1alpha1.OAuth2UserDelegation{
+				AllowedScopes: []string{"repo", "read:user"},
 			},
 		}
 	}
@@ -515,12 +512,6 @@ func TestCredentialProviderAdmission(t *testing.T) {
 			mutate: func(s *securityv1alpha1.CredentialProviderSpec) {},
 		},
 		{
-			name: "valid provider with a callback path and no trailing slash",
-			mutate: func(s *securityv1alpha1.CredentialProviderSpec) {
-				s.OAuth2.UserFederation.CallbackBaseURL = "https://identity.example.com/agents"
-			},
-		},
-		{
 			name: "type oauth2 without an oauth2 block is rejected",
 			mutate: func(s *securityv1alpha1.CredentialProviderSpec) {
 				s.OAuth2 = nil
@@ -528,11 +519,11 @@ func TestCredentialProviderAdmission(t *testing.T) {
 			wantErr: "oauth2 is required when type is oauth2",
 		},
 		{
-			name: "grantType userFederation without a userFederation block is rejected",
+			name: "grantType userDelegation without a userDelegation block is rejected",
 			mutate: func(s *securityv1alpha1.CredentialProviderSpec) {
-				s.OAuth2.UserFederation = nil
+				s.OAuth2.UserDelegation = nil
 			},
-			wantErr: "userFederation is required when grantType is userFederation",
+			wantErr: "userDelegation is required when grantType is userDelegation",
 		},
 		{
 			name: "unsupported type is rejected",
@@ -563,39 +554,11 @@ func TestCredentialProviderAdmission(t *testing.T) {
 			wantErr: "tokenEndpoint",
 		},
 		{
-			name: "a callback URL with a query string is rejected",
+			name: "empty allowedScopes is rejected",
 			mutate: func(s *securityv1alpha1.CredentialProviderSpec) {
-				s.OAuth2.UserFederation.CallbackBaseURL = "https://identity.example.com/oauth2/callback?x=1"
+				s.OAuth2.UserDelegation.AllowedScopes = []string{}
 			},
-			wantErr: "callbackBaseUrl",
-		},
-		{
-			name: "a callback URL with a fragment is rejected",
-			mutate: func(s *securityv1alpha1.CredentialProviderSpec) {
-				s.OAuth2.UserFederation.CallbackBaseURL = "https://identity.example.com/callback#frag"
-			},
-			wantErr: "callbackBaseUrl",
-		},
-		{
-			name: "a callback URL carrying user information is rejected",
-			mutate: func(s *securityv1alpha1.CredentialProviderSpec) {
-				s.OAuth2.UserFederation.CallbackBaseURL = "https://attacker:secret@identity.example.com"
-			},
-			wantErr: "callbackBaseUrl",
-		},
-		{
-			name: "a non-https callback URL is rejected",
-			mutate: func(s *securityv1alpha1.CredentialProviderSpec) {
-				s.OAuth2.UserFederation.CallbackBaseURL = "http://identity.example.com"
-			},
-			wantErr: "callbackBaseUrl",
-		},
-		{
-			name: "empty defaultScopes is rejected",
-			mutate: func(s *securityv1alpha1.CredentialProviderSpec) {
-				s.OAuth2.UserFederation.DefaultScopes = []string{}
-			},
-			wantErr: "defaultScopes",
+			wantErr: "allowedScopes",
 		},
 		{
 			name: "unsupported grantType is rejected",
