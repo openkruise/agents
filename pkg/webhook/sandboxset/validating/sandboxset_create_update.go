@@ -74,6 +74,34 @@ func (h *SandboxSetValidatingHandler) Handle(ctx context.Context, req admission.
 	if len(errList) > 0 {
 		return admission.Errored(http.StatusUnprocessableEntity, errList.ToAggregate())
 	}
+	// Only guard binding changes: an already-bound pool must stay manageable
+	// (scaling, relabeling) while its referenced Version is terminating or
+	// temporarily not Ready. The /scale subresource bypasses this webhook, so
+	// the controller-side validateTemplateRef is the steady-state backstop.
+	templateRefChanged := true
+	requireTemplate := req.Operation == admissionv1.Create
+	reclaimNewlyEnabled := false
+	reclaim := obj.Spec.PauseStrategy != nil && obj.Spec.PauseStrategy.Type == agentsv1alpha1.PauseStrategyReclaim
+	if req.Operation == admissionv1.Update {
+		old := &agentsv1alpha1.SandboxSet{}
+		if err := h.Decoder.DecodeRaw(req.OldObject, old); err != nil {
+			return admission.Errored(http.StatusBadRequest, err)
+		}
+		templateRefChanged = !equality.Semantic.DeepEqual(old.Spec.TemplateRef, obj.Spec.TemplateRef)
+		// Keep older pools editable if they already lack both template fields.
+		requireTemplate = hasTemplate(&old.Spec)
+		// Enabling Reclaim also changes volume compatibility for an existing reference.
+		reclaimNewlyEnabled = reclaim && (old.Spec.PauseStrategy == nil ||
+			old.Spec.PauseStrategy.Type != agentsv1alpha1.PauseStrategyReclaim)
+	}
+	if requireTemplate && !hasTemplate(&obj.Spec) {
+		return admission.Errored(http.StatusUnprocessableEntity, field.Required(field.NewPath("spec"),
+			"either spec.template or spec.templateRef is required"))
+	}
+	if templateRefChanged && obj.Spec.TemplateRef != nil && obj.Spec.TemplateRef.Name == "" {
+		return admission.Errored(http.StatusUnprocessableEntity, field.Required(field.NewPath("spec", "templateRef", "name"),
+			"template reference name is required"))
+	}
 	// Occupancy is a creation-time concern: names are immutable, so re-checking
 	// an acknowledged pool on UPDATE would turn the create-time name race into
 	// a permanent 409 lockout. Names that are not valid label values can never
@@ -87,23 +115,6 @@ func (h *SandboxSetValidatingHandler) Handle(ctx context.Context, req admission.
 		} else if len(versions.Items) > 0 {
 			return admission.Errored(http.StatusConflict, fmt.Errorf("name %q is occupied by template Builds", obj.Name))
 		}
-	}
-	// Only guard binding changes: an already-bound pool must stay manageable
-	// (scaling, relabeling) while its referenced Version is terminating or
-	// temporarily not Ready. The /scale subresource bypasses this webhook, so
-	// the controller-side validateTemplateRef is the steady-state backstop.
-	templateRefChanged := true
-	reclaimNewlyEnabled := false
-	reclaim := obj.Spec.PauseStrategy != nil && obj.Spec.PauseStrategy.Type == agentsv1alpha1.PauseStrategyReclaim
-	if req.Operation == admissionv1.Update {
-		old := &agentsv1alpha1.SandboxSet{}
-		if err := h.Decoder.DecodeRaw(req.OldObject, old); err != nil {
-			return admission.Errored(http.StatusBadRequest, err)
-		}
-		templateRefChanged = !equality.Semantic.DeepEqual(old.Spec.TemplateRef, obj.Spec.TemplateRef)
-		// Enabling Reclaim also changes volume compatibility for an existing reference.
-		reclaimNewlyEnabled = reclaim && (old.Spec.PauseStrategy == nil ||
-			old.Spec.PauseStrategy.Type != agentsv1alpha1.PauseStrategyReclaim)
 	}
 	if obj.Spec.TemplateRef != nil && (templateRefChanged || reclaimNewlyEnabled) {
 		template := &agentsv1alpha1.SandboxTemplate{}
@@ -128,6 +139,10 @@ func (h *SandboxSetValidatingHandler) Handle(ctx context.Context, req admission.
 		}
 	}
 	return admission.Allowed("")
+}
+
+func hasTemplate(spec *agentsv1alpha1.SandboxSetSpec) bool {
+	return spec.Template != nil || spec.TemplateRef != nil
 }
 
 func validateSandboxSetMetadata(metadata metav1.ObjectMeta, fldPath *field.Path) field.ErrorList {
