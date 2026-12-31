@@ -333,14 +333,14 @@ func diagnoseSandboxSetUpdate(agentsClient apiv1alpha1.ApiV1alpha1Interface, kub
 							break
 						}
 					}
-					// Check container statuses for ImagePullBackOff, etc.
+					// Check container statuses for ImagePullBackOff, etc. Init
+					// containers come first: while one is blocked, every regular
+					// container only waits with PodInitializing.
 					if msg == "" {
-						for _, cs := range pod.Status.ContainerStatuses {
-							if cs.State.Waiting != nil && cs.State.Waiting.Reason != "" {
-								msg = fmt.Sprintf("%s: %s", cs.Name, cs.State.Waiting.Reason)
-								break
-							}
-						}
+						msg = firstWaitingContainer(pod.Status.InitContainerStatuses)
+					}
+					if msg == "" {
+						msg = firstWaitingContainer(pod.Status.ContainerStatuses)
 					}
 				}
 			}
@@ -353,4 +353,15 @@ func diagnoseSandboxSetUpdate(agentsClient apiv1alpha1.ApiV1alpha1Interface, kub
 			reported[sbx.Name] = true
 		}
 	}
+}
+
+// firstWaitingContainer returns "<name>: <reason>" for the first container
+// status that is waiting with a reason, or "" if there is none.
+func firstWaitingContainer(statuses []corev1.ContainerStatus) string {
+	for _, cs := range statuses {
+		if cs.State.Waiting != nil && cs.State.Waiting.Reason != "" {
+			return fmt.Sprintf("%s: %s", cs.Name, cs.State.Waiting.Reason)
+		}
+	}
+	return ""
 }

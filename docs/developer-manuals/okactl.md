@@ -157,7 +157,8 @@ okactl status sandboxset <name> [flags]
 When a rollout appears stuck, the command automatically diagnoses potential issues using a three-layer error source:
 1. `sandbox.Status.Message` — controller-reported messages
 2. Pod `conditions[PodScheduled]` — scheduling failures (e.g., insufficient cpu)
-3. Pod `containerStatuses` — runtime issues (ImagePullBackOff, CrashLoopBackOff, etc.)
+3. Pod `initContainerStatuses`, then `containerStatuses` — runtime issues (ImagePullBackOff, CrashLoopBackOff, etc.);
+   a blocked init container is reported instead of the regular containers waiting in PodInitializing
 
 **Examples**:
 
