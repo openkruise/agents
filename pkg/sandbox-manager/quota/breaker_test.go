@@ -19,6 +19,7 @@ package quota
 import (
 	"context"
 	"errors"
+	"math"
 	"testing"
 	"time"
 
@@ -176,6 +177,127 @@ func TestBreakerMaintenanceSuccessDoesNotResetAcquireFailures(t *testing.T) {
 	require.Equal(t, 2, backend.acquireCalls, "open acquire breaker must not touch inner")
 }
 
+func TestBreakerCallerCancellation(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		release  bool
+		halfOpen bool
+		deadline bool
+	}{
+		{name: "acquire cancellation"},
+		{name: "release cancellation", release: true},
+		{name: "caller deadline", deadline: true},
+		{name: "canceled acquire probe", halfOpen: true},
+		{name: "canceled release probe", release: true, halfOpen: true},
+		{name: "expired probe deadline", halfOpen: true, deadline: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			clk := &breakerTestClock{t: time.Unix(0, 0)}
+			backend := &breakerTestBackend{acquireErr: ErrBackendUnavailable, releaseErr: ErrBackendUnavailable}
+			b := NewBreakerBackend(backend, 3, 30*time.Second)
+			b.now = clk.now
+			failures := 1
+			if tt.halfOpen {
+				failures = 3
+			}
+			for i := 0; i < failures; i++ {
+				require.ErrorIs(t, b.Acquire(t.Context(), AcquireParams{}), ErrBackendUnavailable)
+			}
+			clk.t = clk.t.Add(31 * time.Second)
+			openedUntil, consecutiveErr := b.openedUntil, b.consecutiveErr
+
+			for i := 0; i < 3; i++ {
+				ctx, cancel := context.WithCancel(t.Context())
+				wantErr := context.Canceled
+				backend.beforeReturn = cancel
+				if tt.deadline {
+					cancel()
+					ctx, cancel = context.WithTimeout(t.Context(), 50*time.Millisecond)
+					wantErr = context.DeadlineExceeded
+					backend.beforeReturn = func() { <-ctx.Done() }
+				}
+				var err error
+				if tt.release {
+					err = b.Release(ctx, "caller", "lock")
+				} else {
+					err = b.Acquire(ctx, AcquireParams{User: "caller", LockString: "lock"})
+				}
+				cancel()
+				require.ErrorIs(t, err, wantErr)
+				require.NotErrorIs(t, err, ErrBackendUnavailable)
+				require.Equal(t, consecutiveErr, b.consecutiveErr)
+				require.Equal(t, openedUntil, b.openedUntil)
+				require.False(t, b.halfOpen, "a canceled probe must allow another probe")
+			}
+			if tt.release {
+				require.Equal(t, 3, backend.releaseCalls)
+			} else {
+				require.Equal(t, failures+3, backend.acquireCalls)
+			}
+
+			backend.beforeReturn = nil
+			backend.acquireErr = ErrQuotaExceeded
+			require.ErrorIs(t, b.Acquire(t.Context(), AcquireParams{User: "other", LockString: "lock"}), ErrQuotaExceeded)
+		})
+	}
+}
+
+func TestBreakerBackendTimeout(t *testing.T) {
+	backend, _ := newTestRedisBackend(t)
+	b := NewBreakerBackend(backend, 3, 30*time.Second)
+	// Hold the connection gate so Redis's own 50ms acquire deadline expires.
+	require.NoError(t, backend.operationGate.Acquire(t.Context(), math.MaxInt64))
+	defer backend.operationGate.Release(math.MaxInt64)
+	for i := 0; i < 3; i++ {
+		require.ErrorIs(t, b.Acquire(t.Context(), AcquireParams{}), ErrBackendUnavailable)
+		require.NoError(t, t.Context().Err(), "the caller must still be live")
+	}
+	require.True(t, time.Now().Before(b.openedUntil), "backend timeouts must still open the breaker")
+}
+
+func TestBreakerCanceledCallDoesNotReleaseAnotherProbe(t *testing.T) {
+	clk := &breakerTestClock{t: time.Unix(0, 0)}
+	started, finish := make(chan struct{}), make(chan struct{})
+	backend := &breakerTestBackend{
+		acquireErr:   ErrBackendUnavailable,
+		releaseErr:   ErrBackendUnavailable,
+		beforeReturn: func() { close(started); <-finish },
+	}
+	b := NewBreakerBackend(backend, 1, 30*time.Second)
+	b.now = clk.now
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- b.Acquire(ctx, AcquireParams{}) }()
+	<-started
+
+	// Open the breaker while the earlier call is still in flight.
+	backend.beforeReturn = nil
+	require.ErrorIs(t, b.Release(t.Context(), "user", "lock"), ErrBackendUnavailable)
+	clk.t = clk.t.Add(31 * time.Second)
+	probeStarted, finishProbe := make(chan struct{}), make(chan struct{})
+	backend.beforeReturn = func() { close(probeStarted); <-finishProbe }
+	probeCtx, cancelProbe := context.WithCancel(t.Context())
+	defer cancelProbe()
+	probeDone := make(chan error, 1)
+	go func() { probeDone <- b.Acquire(probeCtx, AcquireParams{}) }()
+	<-probeStarted
+
+	cancel()
+	close(finish)
+	require.ErrorIs(t, <-done, context.Canceled)
+	b.mu.Lock()
+	halfOpen := b.halfOpen
+	b.mu.Unlock()
+	require.True(t, halfOpen, "the earlier caller does not own the probe slot")
+	require.ErrorIs(t, b.Acquire(t.Context(), AcquireParams{}), ErrBackendUnavailable)
+
+	cancelProbe()
+	close(finishProbe)
+	require.ErrorIs(t, <-probeDone, context.Canceled)
+	require.False(t, b.halfOpen)
+}
+
 type breakerTestClock struct {
 	t time.Time
 }
@@ -185,6 +307,7 @@ func (c *breakerTestClock) now() time.Time {
 }
 
 type breakerTestBackend struct {
+	beforeReturn   func()
 	acquireErr     error
 	panicAcquire   bool
 	releaseErr     error
@@ -203,11 +326,17 @@ func (b *breakerTestBackend) Acquire(context.Context, AcquireParams) error {
 	if b.panicAcquire {
 		panic("boom")
 	}
+	if b.beforeReturn != nil {
+		b.beforeReturn()
+	}
 	return b.acquireErr
 }
 
 func (b *breakerTestBackend) Release(context.Context, string, string) error {
 	b.releaseCalls++
+	if b.beforeReturn != nil {
+		b.beforeReturn()
+	}
 	return b.releaseErr
 }
 
