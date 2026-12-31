@@ -560,6 +560,249 @@ func TestInitialize_InitTransportDispatch(t *testing.T) {
 	}
 }
 
+func TestInitialize_OndemandMountConditionResults(t *testing.T) {
+	tests := []struct {
+		name                string
+		mountStatus         int
+		liveRemount         bool
+		omitInitCondition   bool
+		wantErr             bool
+		wantTerminal        bool
+		wantKeepInitialized bool
+		wantCondType        string
+		wantOnDemandReason  string
+		wantMessageContains string
+		wantSettledHash     bool
+	}{
+		{
+			name:                "initial mount success records OndemandVolumesMount Succeeded",
+			mountStatus:         http.StatusOK,
+			wantCondType:        string(agentsv1alpha1.SandboxConditionOndemandVolumesMount),
+			wantOnDemandReason:  agentsv1alpha1.SandboxOndemandVolumesMountReasonSucceeded,
+			wantMessageContains: ondemandMountConditionSucceededMessage,
+			wantSettledHash:     true,
+		},
+		{
+			name:                "resume 4xx rejection records initial condition Failed with error detail",
+			mountStatus:         http.StatusBadRequest,
+			wantErr:             true,
+			wantTerminal:        true,
+			wantKeepInitialized: false,
+			wantCondType:        string(agentsv1alpha1.SandboxConditionOndemandVolumesMount),
+			wantOnDemandReason:  agentsv1alpha1.SandboxOndemandVolumesMountReasonFailed,
+			wantMessageContains: "mount status 400",
+			wantSettledHash:     true,
+		},
+		{
+			name:                "live append success records append condition and preserves initial",
+			mountStatus:         http.StatusOK,
+			liveRemount:         true,
+			wantCondType:        string(agentsv1alpha1.SandboxConditionOndemandVolumesMountAppend),
+			wantOnDemandReason:  agentsv1alpha1.SandboxOndemandVolumesMountReasonSucceeded,
+			wantMessageContains: ondemandMountConditionSucceededMessage,
+			wantSettledHash:     true,
+		},
+		{
+			name:                "live append 4xx rejection records append Failed with error detail",
+			mountStatus:         http.StatusBadRequest,
+			liveRemount:         true,
+			wantErr:             true,
+			wantTerminal:        true,
+			wantKeepInitialized: true,
+			wantCondType:        string(agentsv1alpha1.SandboxConditionOndemandVolumesMountAppend),
+			wantOnDemandReason:  agentsv1alpha1.SandboxOndemandVolumesMountReasonFailed,
+			wantMessageContains: "mount status 400",
+			wantSettledHash:     true,
+		},
+		{
+			name:                "live append 4xx with absent RuntimeInitialized condition records append Failed",
+			mountStatus:         http.StatusBadRequest,
+			liveRemount:         true,
+			omitInitCondition:   true,
+			wantErr:             true,
+			wantTerminal:        true,
+			wantKeepInitialized: true,
+			wantCondType:        string(agentsv1alpha1.SandboxConditionOndemandVolumesMountAppend),
+			wantOnDemandReason:  agentsv1alpha1.SandboxOndemandVolumesMountReasonFailed,
+			wantMessageContains: "mount status 400",
+			wantSettledHash:     true,
+		},
+		{
+			name:                "runtime 5xx initial mount failure records Failed without settling hash",
+			mountStatus:         http.StatusInternalServerError,
+			wantErr:             true,
+			wantCondType:        string(agentsv1alpha1.SandboxConditionOndemandVolumesMount),
+			wantOnDemandReason:  agentsv1alpha1.SandboxOndemandVolumesMountReasonFailed,
+			wantMessageContains: "mount status 500",
+			wantSettledHash:     false,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var mountHits atomic.Int32
+			mountSvr := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				require.Equal(t, http.MethodPost, r.Method)
+				require.Equal(t, "/v1/storage/mounts", r.URL.Path)
+				mountHits.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tt.mountStatus)
+				if tt.mountStatus == http.StatusOK {
+					_, _ = w.Write([]byte(`{"success":true}`))
+					return
+				}
+				_, _ = w.Write([]byte(fmt.Sprintf(`{"success":false,"message":"mount status %d"}`, tt.mountStatus)))
+			}))
+			defer mountSvr.Close()
+
+			caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: mountSvr.Certificate().Raw})
+			podIP, portStr, err := net.SplitHostPort(mountSvr.Listener.Addr().String())
+			require.NoError(t, err)
+			tlsPort, err := strconv.Atoi(portStr)
+			require.NoError(t, err)
+
+			box := &agentsv1alpha1.Sandbox{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-sandbox-mount-4xx",
+					Namespace: "default",
+				},
+				Spec: agentsv1alpha1.SandboxSpec{
+					OndemandVolumesMount: []agentsv1alpha1.CSIMountConfig{{PvName: "pv-mount", MountPath: "/data/mount"}},
+				},
+			}
+			box.Status.PodInfo.PodIP = podIP
+			if tt.liveRemount {
+				box.Status.Conditions = append(box.Status.Conditions, ondemandConditionFor(agentsv1alpha1.SandboxOndemandVolumesMountReasonSucceeded))
+			}
+			if !tt.omitInitCondition {
+				box.Status.Conditions = append(box.Status.Conditions, metav1.Condition{
+					Type:   string(agentsv1alpha1.RuntimeInitialized),
+					Status: metav1.ConditionTrue,
+					Reason: agentsv1alpha1.SandboxConditionRuntimeInitReasonSucceeded,
+				})
+			}
+			pv := &corev1.PersistentVolume{
+				ObjectMeta: metav1.ObjectMeta{Name: "pv-mount"},
+				Spec: corev1.PersistentVolumeSpec{
+					PersistentVolumeSource: corev1.PersistentVolumeSource{
+						CSI: &corev1.CSIPersistentVolumeSource{Driver: "test-mount-driver", VolumeHandle: "pv-mount"},
+					},
+				},
+			}
+			registry := storages.NewStorageProvider()
+			registry.RegisterProvider("test-mount-driver", &storages.MountProvider{})
+			fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(box, pv).Build()
+
+			err = initializeWithMode(t.Context(), box, &box.Status, fc, fc, registry, tt.liveRemount,
+				utilruntime.WithTLS(utilruntime.TLSBundle{CABundle: caPEM}),
+				utilruntime.WithAuthority("example.com"),
+				utilruntime.WithTLSPort(tlsPort),
+				utilruntime.WithRetry(wait.Backoff{Duration: time.Millisecond, Steps: 1}))
+			if tt.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Equal(t, tt.wantTerminal, isTerminalInitializationError(err), "unexpected terminal classification: %v", err)
+			assert.GreaterOrEqual(t, mountHits.Load(), int32(1))
+			if tt.wantTerminal {
+				var terminalErr *terminalInitializationError
+				require.True(t, errors.As(err, &terminalErr))
+				assert.Equal(t, tt.wantKeepInitialized, terminalErr.keepInitialized)
+			}
+
+			updated := &agentsv1alpha1.Sandbox{}
+			require.NoError(t, fc.Get(t.Context(), client.ObjectKey{Namespace: "default", Name: box.Name}, updated))
+			assert.NotContains(t, updated.Annotations, "e2b.agents.kruise.io/csi-volume-remount-requested")
+			if tt.wantSettledHash {
+				hash, hashErr := OndemandMountConfigHash(box.Spec.OndemandVolumesMount)
+				require.NoError(t, hashErr)
+				assert.Equal(t, hash, updated.Annotations[agentsv1alpha1.AnnotationCSIMountConfigHash])
+			} else {
+				assert.NotContains(t, updated.Annotations, agentsv1alpha1.AnnotationCSIMountConfigHash)
+			}
+			cond := sandboxobservation.Condition(&box.Status, tt.wantCondType)
+			require.NotNil(t, cond)
+			assert.Equal(t, tt.wantOnDemandReason, cond.Reason)
+			assert.Contains(t, cond.Message, tt.wantMessageContains)
+			assert.NotContains(t, cond.Message, "config=", "condition message must stay human-readable")
+			if tt.liveRemount {
+				initialCond := sandboxobservation.Condition(&box.Status, string(agentsv1alpha1.SandboxConditionOndemandVolumesMount))
+				require.NotNil(t, initialCond)
+				assert.Equal(t, agentsv1alpha1.SandboxOndemandVolumesMountReasonSucceeded, initialCond.Reason,
+					"append result must preserve the initial mount condition")
+			}
+		})
+	}
+}
+
+func TestRuntimeInitFailureReason(t *testing.T) {
+	baseErr := errors.New("boom")
+	tests := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{name: "terminal mount rejection", err: &terminalInitializationError{err: baseErr}, want: agentsv1alpha1.SandboxConditionRuntimeInitReasonMountRejected},
+		{name: "external webhook rejected", err: fmt.Errorf("%w: no", externalhook.ErrRejected), want: agentsv1alpha1.SandboxConditionRuntimeInitReasonExternalWebhookRejected},
+		{name: "external webhook invalid metadata", err: fmt.Errorf("%w: bad", externalhook.ErrInvalidMetadata), want: agentsv1alpha1.SandboxConditionRuntimeInitReasonExternalWebhookInvalidMetadata},
+		{name: "generic error", err: baseErr, want: agentsv1alpha1.SandboxConditionRuntimeInitReasonFailed},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, runtimeInitFailureReason(tt.err))
+		})
+	}
+}
+
+func TestTerminalInitializationErrorWrapping(t *testing.T) {
+	baseErr := errors.New("mount rejected")
+	err := &terminalInitializationError{err: baseErr}
+	assert.Equal(t, baseErr.Error(), err.Error())
+	assert.ErrorIs(t, err, baseErr)
+	assert.True(t, isTerminalInitializationError(fmt.Errorf("wrapped: %w", err)))
+	assert.False(t, isTerminalInitializationError(baseErr))
+}
+
+func TestRuntimeInitTerminal(t *testing.T) {
+	tests := []struct {
+		name   string
+		status *agentsv1alpha1.SandboxStatus
+		want   bool
+	}{
+		{name: "nil status", status: nil, want: false},
+		{name: "no condition", status: &agentsv1alpha1.SandboxStatus{}, want: false},
+		{
+			name: "succeeded condition",
+			status: &agentsv1alpha1.SandboxStatus{Conditions: []metav1.Condition{{
+				Type: string(agentsv1alpha1.RuntimeInitialized), Status: metav1.ConditionTrue,
+				Reason: agentsv1alpha1.SandboxConditionRuntimeInitReasonSucceeded,
+			}}},
+			want: false,
+		},
+		{
+			name: "generic failed condition",
+			status: &agentsv1alpha1.SandboxStatus{Conditions: []metav1.Condition{{
+				Type: string(agentsv1alpha1.RuntimeInitialized), Status: metav1.ConditionFalse,
+				Reason: agentsv1alpha1.SandboxConditionRuntimeInitReasonFailed,
+			}}},
+			want: false,
+		},
+		{
+			name: "mount rejected condition",
+			status: &agentsv1alpha1.SandboxStatus{Conditions: []metav1.Condition{{
+				Type: string(agentsv1alpha1.RuntimeInitialized), Status: metav1.ConditionFalse,
+				Reason: agentsv1alpha1.SandboxConditionRuntimeInitReasonMountRejected,
+			}}},
+			want: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, runtimeInitTerminal(tt.status))
+		})
+	}
+}
+
 type fakeGateApprover struct {
 	err    error
 	called int

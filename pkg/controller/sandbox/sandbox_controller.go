@@ -42,6 +42,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/agent-runtime/storages"
 	"github.com/openkruise/agents/pkg/controller/sandbox/core"
 	"github.com/openkruise/agents/pkg/discovery"
 	"github.com/openkruise/agents/pkg/features"
@@ -202,10 +203,11 @@ func Add(mgr manager.Manager, metricsCleanup Enqueuer, runtimeTLSBundle *runtime
 				CSIResetSignalFileName: csiResetSignalFileName,
 			},
 		}),
-		rateLimiter:    rateLimiter,
-		lifecycleHooks: lifecycleHooks,
-		metricsCleanup: metricsCleanup,
-		recorder:       recorder,
+		rateLimiter:     rateLimiter,
+		lifecycleHooks:  lifecycleHooks,
+		metricsCleanup:  metricsCleanup,
+		recorder:        recorder,
+		storageRegistry: storages.NewStorageProvider(),
 
 		syncRouteWithPeers: syncRouteWithPeers,
 	}).SetupWithManager(mgr)
@@ -226,6 +228,7 @@ type SandboxReconciler struct {
 	checkpointControl *core.CheckpointControl
 	metricsCleanup    Enqueuer
 	recorder          record.EventRecorder
+	storageRegistry   storages.VolumeMountProviderRegistry
 	messageRegexCache compiledMessageRegexCache
 
 	syncRouteWithPeers func(context.Context, sandboxroute.Route) error
@@ -374,6 +377,26 @@ func (r *SandboxReconciler) reconcilePhase(ctx context.Context, logger klog.Logg
 	// Refresh the phase attribute now that calculateStatus determined the
 	// phase this iteration actually handles.
 	reconcileSpan.SetAttributes(attribute.String(tracing.AttrSandboxPhase, string(newStatus.Phase)))
+
+	// Reconcile spec.ondemandVolumesMount after timers/status. Validation only
+	// reads the informer cache and retries transient misses a bounded number of
+	// times within this reconcile; failures settle as Rejected. Patch failures
+	// are returned so the reconciliation stops with an error.
+	updatedBox, ondemandErr := core.ReconcileOndemandVolumesMount(ctx, r.Client, r.recorder, box, newStatus, r.storageRegistry)
+	if ondemandErr != nil {
+		logger.Error(ondemandErr, "failed to reconcile ondemand volume mount", "sandbox", klog.KObj(box))
+		return ctrl.Result{}, nil, ondemandErr
+	}
+	box = updatedBox
+	args.Box = box
+
+	// An unsettled spec.ondemandVolumesMount config reuses the
+	// RuntimeInitialized gate: the Running-phase EnsureSandboxUpdated path runs
+	// Initialize on the live pod once it is ready, which re-mounts the
+	// effective CSI volumes and settles the on-demand mount conditions.
+	if newStatus.Phase == agentsv1alpha1.SandboxRunning {
+		args.LiveOndemandRemount = core.ResetOndemandMountForRemount(box, newStatus)
+	}
 
 	phaseBefore := newStatus.Phase
 

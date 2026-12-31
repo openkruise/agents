@@ -17,7 +17,10 @@ limitations under the License.
 package sandboxcr
 
 import (
+	"encoding/json"
 	"strings"
+
+	"k8s.io/klog/v2"
 
 	"github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/identity"
@@ -69,11 +72,29 @@ func copyPreservedAnnotations(src, dst map[string]string) map[string]string {
 }
 
 func PropagateAnnotationsToCheckpoint(sbx *v1alpha1.Sandbox, cp *v1alpha1.Checkpoint) {
-	sbxAnnotations := sbx.GetAnnotations()
-	if sbxAnnotations == nil {
+	if sbx == nil {
 		return
 	}
-	cp.SetAnnotations(copyPreservedAnnotations(sbxAnnotations, cp.GetAnnotations()))
+	sbxAnnotations := sbx.GetAnnotations()
+	if sbxAnnotations != nil {
+		cp.SetAnnotations(copyPreservedAnnotations(sbxAnnotations, cp.GetAnnotations()))
+	}
+	// Materialize the authoritative spec mount list onto the checkpoint snapshot
+	// as the legacy annotation so clone/restore can carry mounts that were never
+	// mirrored onto the source Sandbox metadata. The source Sandbox is untouched.
+	if len(sbx.Spec.OndemandVolumesMount) > 0 {
+		raw, err := json.Marshal(sbx.Spec.OndemandVolumesMount)
+		if err != nil {
+			klog.ErrorS(err, "failed to marshal spec.ondemandVolumesMount for checkpoint", "sandbox", klog.KObj(sbx))
+			return
+		}
+		annotations := cp.GetAnnotations()
+		if annotations == nil {
+			annotations = make(map[string]string)
+		}
+		annotations[v1alpha1.AnnotationCSIVolumeConfig] = string(raw)
+		cp.SetAnnotations(annotations)
+	}
 }
 
 // RestoreAnnotationsFromCheckpoint copies necessary annotations from a Checkpoint back to a Sandbox.

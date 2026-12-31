@@ -528,6 +528,18 @@ func TestEnsureSandboxRecycled(t *testing.T) {
 						Reason:             agentsv1alpha1.SandboxRecyclingReasonCompleted,
 						LastTransitionTime: metav1.NewTime(time.Now().Add(-2 * time.Second)),
 					},
+					{
+						Type:    string(agentsv1alpha1.RuntimeInitialized),
+						Status:  metav1.ConditionFalse,
+						Reason:  agentsv1alpha1.SandboxConditionRuntimeInitReasonMountRejected,
+						Message: "runtime rejected mount",
+					},
+					{
+						Type:    string(agentsv1alpha1.SandboxConditionOndemandVolumesMount),
+						Status:  metav1.ConditionFalse,
+						Reason:  agentsv1alpha1.SandboxOndemandVolumesMountReasonRejected,
+						Message: "config=abc",
+					},
 				},
 			},
 			expectPhase:         agentsv1alpha1.SandboxRunning,
@@ -1325,6 +1337,12 @@ func TestEnsureSandboxRecycled(t *testing.T) {
 			if tt.expectCondReason != "" {
 				require.NotNil(t, cond)
 				assert.Equal(t, tt.expectCondReason, cond.Reason)
+				if tt.expectCondReason == agentsv1alpha1.SandboxRecyclingReasonSucceeded {
+					assert.Nil(t, sandboxobservation.Condition(tt.newStatus, string(agentsv1alpha1.RuntimeInitialized)),
+						"recycle success must drop stale RuntimeInitialized conditions")
+					assert.Nil(t, sandboxobservation.Condition(tt.newStatus, string(agentsv1alpha1.SandboxConditionOndemandVolumesMount)),
+						"recycle success must drop stale OndemandVolumesMount conditions")
+				}
 			}
 
 			if tt.expectPhase != "" {
@@ -1768,6 +1786,55 @@ func TestResetSandboxForPool(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestResetSandboxForPoolClearsOndemandVolumesMount(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = clientgoscheme.AddToScheme(scheme)
+	_ = agentsv1alpha1.AddToScheme(scheme)
+
+	box := &agentsv1alpha1.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-sandbox",
+			Namespace: "default",
+			Labels: map[string]string{
+				agentsv1alpha1.LabelSandboxPool:      "test-pool",
+				agentsv1alpha1.LabelSandboxIsClaimed: agentsv1alpha1.True,
+			},
+			Annotations: map[string]string{
+				agentsv1alpha1.AnnotationCSIVolumeConfig:    `[{"pvName":"pv-old","mountPath":"/data/old"}]`,
+				legacyOndemandRemountAnnotation:             "applied:oldhash",
+				agentsv1alpha1.AnnotationCSIMountConfigHash: "oldhash",
+				agentsv1alpha1.AnnotationStorageAuth:        `[{"credentialProviderName":"cp-old"}]`,
+			},
+		},
+		Spec: agentsv1alpha1.SandboxSpec{
+			OndemandVolumesMount: []agentsv1alpha1.CSIMountConfig{{PvName: "pv-old", MountPath: "/data/old"}},
+		},
+	}
+	sbs := &agentsv1alpha1.SandboxSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-pool",
+			Namespace: "default",
+			UID:       types.UID("test-uid"),
+		},
+		Spec: agentsv1alpha1.SandboxSetSpec{Replicas: 1},
+	}
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(box, sbs).Build()
+	control := NewSandboxRecycleControl(fakeClient, record.NewFakeRecorder(10), SandboxRecycleConfig{})
+
+	require.NoError(t, control.resetSandboxForPool(context.TODO(), box, sbs))
+
+	updated := &agentsv1alpha1.Sandbox{}
+	require.NoError(t, fakeClient.Get(context.TODO(), types.NamespacedName{Name: box.Name, Namespace: box.Namespace}, updated))
+	assert.Nil(t, updated.Spec.OndemandVolumesMount, "previous tenant's on-demand mounts must not survive recycle")
+	assert.NotContains(t, updated.Annotations, agentsv1alpha1.AnnotationCSIVolumeConfig)
+	assert.NotContains(t, updated.Annotations, legacyOndemandRemountAnnotation)
+	assert.NotContains(t, updated.Annotations, agentsv1alpha1.AnnotationCSIMountConfigHash)
+	assert.NotContains(t, updated.Annotations, agentsv1alpha1.AnnotationStorageAuth, "previous tenant's storage authorization must not survive recycle")
+	assert.NotContains(t, agentsv1alpha1.AnnotationsClearedOnRecycle, "e2b.agents.kruise.io/csi-volume-remount-requested")
+	assert.Contains(t, agentsv1alpha1.AnnotationsClearedOnRecycle, agentsv1alpha1.AnnotationCSIMountConfigHash)
+	assert.Contains(t, agentsv1alpha1.AnnotationsClearedOnRecycle, agentsv1alpha1.AnnotationStorageAuth)
 }
 
 func TestResetSandboxForPool_PatchError(t *testing.T) {
@@ -2623,6 +2690,38 @@ func TestEnsureCSIResetSignal(t *testing.T) {
 			box:         sandboxWithCSI(),
 			wantCalls:   0,
 			expectError: "csi-reset-signal-dir is not configured",
+		},
+		{
+			name:     "retained volume hash without effective config still writes reset signal",
+			dir:      "/var/run/csi-reset",
+			fileName: "reset",
+			box: &agentsv1alpha1.Sandbox{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-sandbox",
+					Namespace: "default",
+					Annotations: map[string]string{
+						agentsv1alpha1.AnnotationCSIMountConfigHash: "oldhash",
+					},
+				},
+			},
+			wantCalls:    1,
+			wantFilePath: "/var/run/csi-reset/reset",
+		},
+		{
+			name:     "retained legacy marker without effective config still writes reset signal",
+			dir:      "/var/run/csi-reset",
+			fileName: "reset",
+			box: &agentsv1alpha1.Sandbox{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-sandbox",
+					Namespace: "default",
+					Annotations: map[string]string{
+						legacyOndemandRemountAnnotation: "applied:oldhash",
+					},
+				},
+			},
+			wantCalls:    1,
+			wantFilePath: "/var/run/csi-reset/reset",
 		},
 		{
 			name: "no csi annotation skips write",

@@ -141,7 +141,7 @@ func (i *Infra) tryCloneSandbox(ctx context.Context, opts createOptions,
 	// an unparsable or unresolvable config fails fast before create.
 	csiMount := mounts.options
 	if csiMount == nil {
-		csiMount, err = runtime.ResolveCSIMountFromAnnotation(ctx, sbx.Sandbox, sbx.Cache.GetClient(), sbx.Cache, sbx.storageRegistry)
+		csiMount, err = runtime.ResolveCSIMounts(ctx, sbx.Sandbox, sbx.Cache.GetClient(), sbx.Cache, sbx.storageRegistry)
 		if err != nil {
 			return nil, metrics, err
 		}

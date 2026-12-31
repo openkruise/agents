@@ -383,7 +383,7 @@ func TestInitRuntime_RequestBodyContainsOpts(t *testing.T) {
 	require.NoError(t, err)
 }
 
-func TestResolveCSIMountFromAnnotation_NoAnnotation(t *testing.T) {
+func TestResolveCSIMounts_NoAnnotation(t *testing.T) {
 	sbx := &agentsv1alpha1.Sandbox{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        "test-sandbox",
@@ -391,12 +391,12 @@ func TestResolveCSIMountFromAnnotation_NoAnnotation(t *testing.T) {
 			Annotations: map[string]string{},
 		},
 	}
-	result, err := ResolveCSIMountFromAnnotation(context.Background(), sbx, nil, nil, nil)
+	result, err := ResolveCSIMounts(context.Background(), sbx, nil, nil, nil)
 	assert.NoError(t, err)
 	assert.Nil(t, result)
 }
 
-func TestResolveCSIMountFromAnnotation_InvalidJSON(t *testing.T) {
+func TestResolveCSIMounts_InvalidJSON(t *testing.T) {
 	sbx := &agentsv1alpha1.Sandbox{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "test-sandbox",
@@ -406,10 +406,63 @@ func TestResolveCSIMountFromAnnotation_InvalidJSON(t *testing.T) {
 			},
 		},
 	}
-	result, err := ResolveCSIMountFromAnnotation(context.Background(), sbx, nil, nil, nil)
+	result, err := ResolveCSIMounts(context.Background(), sbx, nil, nil, nil)
 	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "failed to parse csi mount config from annotation")
+	assert.Contains(t, err.Error(), "failed to parse csi mount config")
 	assert.Nil(t, result)
+}
+
+func TestGetCSIMountConfigsPrefersSpecOverAnnotation(t *testing.T) {
+	specMounts := []agentsv1alpha1.CSIMountConfig{{PvName: "spec-pv", MountPath: "/spec"}}
+	tests := []struct {
+		name        string
+		spec        []agentsv1alpha1.CSIMountConfig
+		annotations map[string]string
+		want        []agentsv1alpha1.CSIMountConfig
+		wantErr     bool
+	}{
+		{
+			name:        "spec field wins over annotation",
+			spec:        specMounts,
+			annotations: map[string]string{agentsv1alpha1.AnnotationCSIVolumeConfig: `[{"pvName":"anno-pv","mountPath":"/anno"}]`},
+			want:        specMounts,
+		},
+		{
+			name:        "invalid annotation is ignored when spec field is set",
+			spec:        specMounts,
+			annotations: map[string]string{agentsv1alpha1.AnnotationCSIVolumeConfig: "not-json"},
+			want:        specMounts,
+		},
+		{
+			name:        "empty spec falls back to annotation",
+			annotations: map[string]string{agentsv1alpha1.AnnotationCSIVolumeConfig: `[{"pvName":"anno-pv","mountPath":"/anno"}]`},
+			want:        []agentsv1alpha1.CSIMountConfig{{PvName: "anno-pv", MountPath: "/anno"}},
+		},
+		{
+			name:        "empty spec with invalid annotation reports error",
+			annotations: map[string]string{agentsv1alpha1.AnnotationCSIVolumeConfig: "not-json"},
+			wantErr:     true,
+		},
+		{
+			name: "no spec and no annotation returns nil",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sbx := &agentsv1alpha1.Sandbox{
+				ObjectMeta: metav1.ObjectMeta{Annotations: tt.annotations},
+				Spec:       agentsv1alpha1.SandboxSpec{OndemandVolumesMount: tt.spec},
+			}
+			got, err := GetCSIMountConfigs(sbx)
+			if tt.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+	assert.Nil(t, func() []agentsv1alpha1.CSIMountConfig { m, _ := GetCSIMountConfigs(nil); return m }())
 }
 
 func TestRunCommandWithRuntime_NoRuntimeURL(t *testing.T) {

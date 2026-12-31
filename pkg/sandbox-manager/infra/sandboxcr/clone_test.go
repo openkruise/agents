@@ -1869,7 +1869,7 @@ func TestCloneSandbox(t *testing.T) {
 			checkpointAnnotations: map[string]string{
 				models.ExtensionKeyClaimWithCSIMount_MountConfig: "not-valid-json",
 			},
-			expectError: "failed to parse csi mount config from annotation",
+			expectError: "failed to parse csi mount config",
 		},
 		{
 			name: "annotation fallback - valid json but pv not found",

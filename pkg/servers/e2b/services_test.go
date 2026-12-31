@@ -1634,7 +1634,7 @@ func TestCloneSandboxWithCSIMountFromCheckpointAnnotation(t *testing.T) {
 			checkpointAnnotations: map[string]string{
 				models.ExtensionKeyClaimWithCSIMount_MountConfig: "not-valid-json",
 			},
-			wantError: "failed to parse csi mount config from annotation",
+			wantError: "failed to parse csi mount config",
 		},
 		{
 			name:         "clone success with no csi mount annotation in checkpoint",
