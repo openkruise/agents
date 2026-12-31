@@ -1017,10 +1017,6 @@ func pickFromCandidates(ctx context.Context, candidates []*v1alpha1.Sandbox, pic
 	return nil, errors.New("all candidates are picked")
 }
 
-// FilteredAnnotationsOnCreation lists annotation keys stripped from a sandbox
-// built cold from a SandboxSet. It is populated by the sandbox-manager driver.
-var FilteredAnnotationsOnCreation []string
-
 func newSandboxFromSandboxSet(ctx context.Context, opts Options, cache infracache.Provider) (*Sandbox, LockType, error) {
 	sbs, err := cache.PickSandboxSet(ctx, infracache.PickSandboxSetOptions{Namespace: opts.Namespace, Name: opts.Template})
 	if err != nil {
@@ -1055,9 +1051,6 @@ func newSandboxFromSandboxSet(ctx context.Context, opts Options, cache infracach
 	}
 	// sandbox manager creates high-priority sandbox
 	sbx.Annotations[v1alpha1.SandboxAnnotationPriority] = "100"
-	for _, anno := range FilteredAnnotationsOnCreation {
-		delete(sbx.Annotations, anno)
-	}
 	return NewSandbox(sbx, cache), LockTypeCreate, nil
 }
 
