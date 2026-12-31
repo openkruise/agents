@@ -99,6 +99,34 @@ func TestEvaluateCronPolicies(t *testing.T) {
 			expectedReason: "cron policy \"frequent\" triggered",
 		},
 		{
+			name: "stale baseline on a frequent policy still finds its latest trigger",
+			policies: []agentsv1alpha1.CronScalingPolicy{
+				{Name: "every-minute", Schedule: "* * * * *", TargetReplicas: 50, TimeZone: &utc},
+				{Name: "daily", Schedule: "0 8 * * *", TargetReplicas: 100, TimeZone: &utc},
+			},
+			now: time.Date(2026, 7, 3, 9, 0, 0, 0, time.UTC),
+			existingStatus: []agentsv1alpha1.CronScalingPolicyStatus{
+				{Name: "every-minute", LastScheduleTime: timePtr(2026, 7, 1, 0, 0, 0)}, // e.g. after a controller outage
+				{Name: "daily", LastScheduleTime: timePtr(2026, 7, 2, 8, 0, 0)},
+			},
+			expectedTarget: 50,
+			expectedReason: "cron policy \"every-minute\" triggered at 2026-07-03T09:00:00Z",
+		},
+		{
+			name: "stale baseline in a non-UTC timezone still finds the latest trigger",
+			policies: []agentsv1alpha1.CronScalingPolicy{
+				{Name: "every-minute", Schedule: "* * * * *", TargetReplicas: 50, TimeZone: strPtr("Asia/Shanghai")},
+				{Name: "morning", Schedule: "0 8 * * *", TargetReplicas: 100, TimeZone: strPtr("Asia/Shanghai")},
+			},
+			now: time.Date(2026, 7, 3, 1, 0, 0, 0, time.UTC), // Beijing 9am
+			existingStatus: []agentsv1alpha1.CronScalingPolicyStatus{
+				{Name: "every-minute", LastScheduleTime: timePtr(2026, 7, 1, 0, 0, 0)},
+				{Name: "morning", LastScheduleTime: timePtr(2026, 7, 2, 0, 0, 0)},
+			},
+			expectedTarget: 50,
+			expectedReason: "cron policy \"every-minute\" triggered at 2026-07-03T09:00:00+08:00",
+		},
+		{
 			name: "timezone support",
 			policies: []agentsv1alpha1.CronScalingPolicy{
 				{Name: "morning", Schedule: "0 8 * * *", TargetReplicas: 50, TimeZone: strPtr("Asia/Shanghai")},
@@ -155,12 +183,16 @@ func TestEvaluateCronPolicies(t *testing.T) {
 }
 
 func TestFindTriggerSince(t *testing.T) {
+	newYork, err := time.LoadLocation("America/New_York")
+	require.NoError(t, err)
+
 	tests := []struct {
 		name     string
 		schedule string
 		since    time.Time
 		now      time.Time
 		hasMatch bool
+		expected time.Time // when set, the exact trigger expected
 	}{
 		{
 			name:     "trigger within window",
@@ -191,6 +223,38 @@ func TestFindTriggerSince(t *testing.T) {
 			hasMatch: false,
 		},
 		{
+			name:     "trigger exactly at now — included (now is inclusive)",
+			schedule: "0 8 * * *",
+			since:    time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC),
+			now:      time.Date(2026, 7, 3, 8, 0, 0, 0, time.UTC),
+			hasMatch: true,
+			expected: time.Date(2026, 7, 3, 8, 0, 0, 0, time.UTC),
+		},
+		{
+			name:     "leap-day schedule with an old baseline — latest leap day",
+			schedule: "0 0 29 2 *",
+			since:    time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC),
+			now:      time.Date(2026, 7, 3, 9, 0, 0, 0, time.UTC),
+			hasMatch: true,
+			expected: time.Date(2024, 2, 29, 0, 0, 0, 0, time.UTC),
+		},
+		{
+			name:     "DST fall-back (01:30 occurs twice) — the second, EST, 01:30",
+			schedule: "30 1 * * *",
+			since:    time.Date(2025, 10, 30, 0, 0, 0, 0, newYork),
+			now:      time.Date(2025, 11, 2, 3, 0, 0, 0, newYork),
+			hasMatch: true,
+			expected: time.Date(2025, 11, 2, 6, 30, 0, 0, time.UTC), // 01:30 EST
+		},
+		{
+			name:     "DST spring-forward (02:30 is skipped) — the next day's 02:30",
+			schedule: "30 2 * * *",
+			since:    time.Date(2025, 3, 5, 0, 0, 0, 0, newYork),
+			now:      time.Date(2025, 3, 10, 3, 0, 0, 0, newYork),
+			hasMatch: true,
+			expected: time.Date(2025, 3, 10, 6, 30, 0, 0, time.UTC), // 02:30 EDT
+		},
+		{
 			name:     "never-firing schedule (Feb 31) — no unbounded scan",
 			schedule: "0 0 31 2 *",
 			since:    time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC),
@@ -198,11 +262,43 @@ func TestFindTriggerSince(t *testing.T) {
 			hasMatch: false,
 		},
 		{
-			name:     "very old baseline with high-frequency schedule — iteration cap",
+			name:     "very old baseline with high-frequency schedule — latest trigger",
 			schedule: "* * * * *",
 			since:    time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC),
+			now:      time.Date(2026, 7, 3, 9, 0, 30, 0, time.UTC),
+			hasMatch: true,
+			expected: time.Date(2026, 7, 3, 9, 0, 0, 0, time.UTC),
+		},
+		{
+			name:     "very old baseline with daily schedule — latest trigger",
+			schedule: "0 8 * * *",
+			since:    time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC),
 			now:      time.Date(2026, 7, 3, 9, 0, 0, 0, time.UTC),
-			hasMatch: true, // scan stops at the cap and returns the last computed trigger
+			hasMatch: true,
+			expected: time.Date(2026, 7, 3, 8, 0, 0, 0, time.UTC),
+		},
+		{
+			name:     "zero-time baseline with high-frequency schedule — latest trigger",
+			schedule: "* * * * *",
+			since:    time.Time{},
+			now:      time.Date(2026, 7, 3, 9, 0, 30, 0, time.UTC),
+			hasMatch: true,
+			expected: time.Date(2026, 7, 3, 9, 0, 0, 0, time.UTC),
+		},
+		{
+			name:     "never-firing schedule with zero-time baseline — no trigger",
+			schedule: "0 0 31 2 *",
+			since:    time.Time{},
+			now:      time.Date(2026, 7, 3, 9, 0, 0, 0, time.UTC),
+			hasMatch: false,
+		},
+		{
+			name:     "dense burst far before now — latest trigger of the burst",
+			schedule: "* * 1 * *", // every minute on the 1st, 1440 triggers
+			since:    time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC),
+			now:      time.Date(2026, 7, 20, 9, 0, 0, 0, time.UTC),
+			hasMatch: true,
+			expected: time.Date(2026, 7, 1, 23, 59, 0, 0, time.UTC),
 		},
 	}
 
@@ -214,6 +310,9 @@ func TestFindTriggerSince(t *testing.T) {
 			if tt.hasMatch {
 				assert.False(t, result.IsZero())
 				assert.False(t, result.After(tt.now), "trigger must not be in the future")
+				if !tt.expected.IsZero() {
+					assert.True(t, tt.expected.Equal(result), "expected %s, got %s", tt.expected, result)
+				}
 			} else {
 				assert.True(t, result.IsZero())
 			}
