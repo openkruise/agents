@@ -190,6 +190,10 @@ func TestSubmitTemplateBuild(t *testing.T) {
 		{name: "matching runtimes", mutate: func(v *v1alpha1.SandboxTemplate, o *infra.SubmitTemplateBuildOptions) {
 			o.OpenKruise.Runtimes = []string{"agent-runtime"}
 		}},
+		{name: "matching runtimes in different order", mutate: func(v *v1alpha1.SandboxTemplate, o *infra.SubmitTemplateBuildOptions) {
+			v.Spec.Runtimes = []v1alpha1.RuntimeConfig{{Name: "agent-runtime"}, {Name: "custom"}, {Name: "traffic-proxy"}}
+			o.OpenKruise.Runtimes = []string{"traffic-proxy", "custom", "traffic-proxy"}
+		}},
 		{name: "nil pod", mutate: func(v *v1alpha1.SandboxTemplate, o *infra.SubmitTemplateBuildOptions) { v.Spec.Template = nil }, code: managererrors.ErrorBadRequest},
 		{name: "missing container", mutate: func(v *v1alpha1.SandboxTemplate, o *infra.SubmitTemplateBuildOptions) {
 			v.Spec.Template.Spec.Containers[0].Name = "other"
@@ -601,7 +605,8 @@ func TestCreateStaticTemplate(t *testing.T) {
 				}}}],
 				"volumeClaimTemplates":[{"metadata":{"name":"data"},"spec":{"accessModes":["ReadWriteOnce"],"resources":{"requests":{"storage":"1Gi"}}}}],
 				"persistentContents":["ip","memory","filesystem"],"pauseStrategy":{"type":"Hibernate"},
-				"runtimes":[{"name":"agent-runtime"},{"name":"traffic-proxy"}],"checkpoint":{"enable":false}
+				"runtimes":[{"name":"traffic-proxy"},{"name":"agent-runtime"},{"name":"custom"},{"name":"traffic-proxy"}],
+				"checkpoint":{"enable":false}
 			}`),
 		},
 	}
@@ -620,7 +625,7 @@ func TestCreateStaticTemplate(t *testing.T) {
 	assert.Nil(t, v.Spec.BuildOptions)
 	assert.Equal(t, []string{"ip", "memory", "filesystem"}, v.Spec.PersistentContents)
 	assert.Equal(t, &v1alpha1.CheckpointStrategy{Enable: false}, v.Spec.Checkpoint)
-	assert.Equal(t, []v1alpha1.RuntimeConfig{{Name: "agent-runtime"}, {Name: "traffic-proxy"}}, v.Spec.Runtimes)
+	assert.Equal(t, []v1alpha1.RuntimeConfig{{Name: "agent-runtime"}, {Name: "traffic-proxy"}, {Name: "custom"}}, v.Spec.Runtimes)
 	var boxes v1alpha1.SandboxList
 	require.NoError(t, c.List(ctx, &boxes))
 	assert.Empty(t, boxes.Items)

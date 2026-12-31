@@ -67,7 +67,7 @@ func (i *Infra) CreateTemplate(ctx context.Context, opts infra.CreateTemplateOpt
 
 	// Reuse the name index, including unready groups. Concurrent reservations
 	// that are not yet visible in the informer can still create another Version.
-	current, err := i.ListTemplateBuilds(ctx, opts.Namespace, opts.Name)
+	current, err := i.listTemplateBuilds(ctx, opts.Namespace, opts.Name)
 	if err != nil {
 		return infra.TemplateInfo{}, err
 	}
@@ -91,16 +91,12 @@ func (i *Infra) CreateTemplate(ctx context.Context, opts infra.CreateTemplateOpt
 }
 
 func (w *podWorkload) templateSpec() v1alpha1.SandboxTemplateSpec {
-	names := make([]string, 0, len(w.Runtimes))
-	for _, runtime := range w.Runtimes {
-		names = append(names, runtime.Name)
-	}
 	// A workload never inherits the namespace's default service account token.
 	w.AutomountServiceAccountToken = ptr.To(false)
 	spec := v1alpha1.SandboxTemplateSpec{
 		Backend:            v1alpha1.SandboxTemplateBackendKubernetes,
 		Template:           &corev1.PodTemplateSpec{Spec: w.PodSpec},
-		Runtimes:           templateRuntimeConfigs(names),
+		Runtimes:           normalizeTemplateRuntimes(w.Runtimes),
 		PersistentContents: w.PersistentContents,
 		PauseStrategy:      w.PauseStrategy,
 		Checkpoint:         w.Checkpoint,

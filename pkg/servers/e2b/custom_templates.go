@@ -123,9 +123,12 @@ func (sc *Controller) customTemplateScope(r *http.Request) (string, *web.ApiErro
 	if r.URL.RawQuery == "" {
 		return sc.templateNamespace(user), nil
 	}
-	query, err := url.ParseQuery(r.URL.RawQuery)
-	if err != nil || r.Method == http.MethodPost || len(query) != 1 || len(query["backend"]) != 1 {
+	if r.Method == http.MethodPost {
 		return "", badRequest("unsupported template query")
+	}
+	query, apiErr := parseTemplateQuery(r.URL.RawQuery, "template", "backend")
+	if apiErr != nil {
+		return "", apiErr
 	}
 	if query.Get("backend") != customTemplateBackend {
 		return "", badRequest("unsupported template backend %q", query.Get("backend"))

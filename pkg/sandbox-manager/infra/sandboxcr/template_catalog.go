@@ -33,7 +33,6 @@ import (
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/klog/v2"
-	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/openkruise/agents/api/v1alpha1"
@@ -109,12 +108,11 @@ func (i *Infra) ListTemplates(ctx context.Context, namespace string) ([]infra.Te
 }
 
 func templateSummary(entry *infra.TemplateBuildGroup) infra.TemplateInfo {
-	current, latest := entry.Build, entry.LatestBuild
+	current := entry.Build
 	return infra.TemplateInfo{
 		Namespace: current.Namespace, Name: current.Name, Resources: current.Resources,
-		CreatedAt: entry.CreatedAt, UpdatedAt: ptr.Deref(latest.FinishedAt, latest.CreatedAt),
-		State: latest.State, Message: latest.Message, Deliverable: current.Deliverable,
-		Catalog: entry,
+		CreatedAt: entry.CreatedAt, State: entry.LatestBuild.State,
+		Deliverable: current.Deliverable, Catalog: entry,
 	}
 }
 

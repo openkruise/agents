@@ -736,7 +736,7 @@ func TestCustomTemplateRoutes(t *testing.T) {
 	assert.JSONEq(t, "[]", resourceRequestOn(t, templates, http.MethodGet, path, other, http.StatusOK))
 	resourceRequestOn(t, templates, http.MethodGet, detail, other, http.StatusNotFound)
 	resourceRequestOn(t, templates, http.MethodDelete, detail, other, http.StatusNoContent)
-	for _, query := range []string{"?backend=", "?backend=other", "?backend=k8s&backend=other", "?namespace=team-b"} {
+	for _, query := range []string{"?backend=", "?backend=other", "?backend=k8s&backend=other", "?namespace=team-b", "?backend=%zz"} {
 		resourceRequestOn(t, templates, http.MethodDelete, detail+query, member, http.StatusBadRequest)
 	}
 	var versions v1alpha1.SandboxTemplateList
@@ -782,6 +782,8 @@ func TestCustomTemplateRoutes(t *testing.T) {
 	require.NoError(t, c.List(t.Context(), &versions))
 	require.Len(t, versions.Items, 1)
 	require.NotNil(t, versions.Items[0].DeletionTimestamp)
+	// Deleting Versions remain reserved until the name index no longer contains them.
+	create(body, http.StatusConflict)
 	resourceRequestOn(t, templates, http.MethodGet, detail, creator, http.StatusNotFound)
 	assert.JSONEq(t, "[]", resourceRequestOn(t, templates, http.MethodGet, path, creator, http.StatusOK))
 	assert.NotContains(t, resourceRequest(t, sc, http.MethodGet, "/templates", member, http.StatusOK), `"templateID":"my_app"`)

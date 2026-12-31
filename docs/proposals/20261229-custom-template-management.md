@@ -232,7 +232,7 @@ type Infrastructure interface {
   The document contains workload data only. HTTP envelopes, Kubernetes
   clients, PodSpec objects, CRs and provider SDK types stay outside the
   root contract. Adapters decode the workload into their local types.
-- Extend `TemplateInfo` with `State`, `Message`, `Deliverable`, `UpdatedAt`,
+- Extend `TemplateInfo` with `State`, `Deliverable`,
   an opaque detail-time `Revisions` map for conditional deletion and optional
   `Catalog *TemplateBuildGroup`. Retain `Namespace`, `Name`, `Resources`, `CreatedAt`
   and `Terminating`. Derive all fields from one observation. The API

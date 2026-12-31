@@ -116,9 +116,7 @@ type TemplateInfo struct {
 	Terminating bool
 	// State tracks the latest attempt. An older definition may remain deliverable.
 	State       templatebuild.State
-	Message     string
 	Deliverable bool
-	UpdatedAt   time.Time
 	// Catalog is present for backends with independent Build versions.
 	Catalog *TemplateBuildGroup
 	// Revisions maps opaque backend IDs to deletion preconditions on detail reads only.
