@@ -26,10 +26,42 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	cacheutils "github.com/openkruise/agents/pkg/cache/utils"
+	"github.com/openkruise/agents/pkg/utils/expectations"
 )
+
+func TestWaitFilterObservesVersionsWithoutWaiters(t *testing.T) {
+	r := WaitReconciler[*agentsv1alpha1.Sandbox]{waitHooks: &sync.Map{}}
+	filter := r.eventFilter()
+	old := &agentsv1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "box", UID: "first", ResourceVersion: "1"}}
+	written := old.DeepCopy()
+	written.ResourceVersion = "2"
+	replacement := written.DeepCopy()
+	replacement.UID = "second"
+	replacement.ResourceVersion = "3"
+	defer expectations.ResourceVersionExpectationDelete(old)
+	defer expectations.ResourceVersionExpectationDelete(replacement)
+
+	expectations.ResourceVersionExpectationExpect(written)
+	require.False(t, filter.Create(event.CreateEvent{Object: old, IsInInitialList: true}))
+	require.False(t, expectations.ResourceVersionExpectationSatisfied(old))
+	require.False(t, filter.Update(event.UpdateEvent{ObjectOld: old, ObjectNew: written}))
+	require.True(t, expectations.ResourceVersionExpectationSatisfied(old))
+
+	expectations.ResourceVersionExpectationExpect(written)
+	pending := replacement.DeepCopy()
+	pending.ResourceVersion = "4"
+	expectations.ResourceVersionExpectationExpect(pending)
+	require.False(t, filter.Update(event.UpdateEvent{ObjectOld: written, ObjectNew: replacement}))
+	require.True(t, expectations.ResourceVersionExpectationSatisfied(old))
+	require.False(t, filter.Delete(event.DeleteEvent{Object: written}))
+	require.False(t, expectations.ResourceVersionExpectationSatisfied(replacement))
+	require.False(t, filter.Delete(event.DeleteEvent{Object: replacement, DeleteStateUnknown: true}))
+	require.True(t, expectations.ResourceVersionExpectationSatisfied(replacement))
+}
 
 func TestCacheSandboxWaitReconciler_Reconcile(t *testing.T) {
 	obj := &agentsv1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "sbx"}}
@@ -56,6 +88,15 @@ func TestCacheSandboxWaitReconciler_Reconcile(t *testing.T) {
 					return tt.satisfied, nil
 				})
 			}
+			filter := r.eventFilter()
+			other := obj.DeepCopy()
+			other.Namespace = "other"
+			require.False(t, filter.Create(event.CreateEvent{Object: other}))
+			cp := WaitReconciler[*agentsv1alpha1.Checkpoint]{waitHooks: &hooks}
+			require.False(t, cp.eventFilter().Create(event.CreateEvent{Object: &agentsv1alpha1.Checkpoint{ObjectMeta: obj.ObjectMeta}}))
+			require.Equal(t, tt.registered, filter.Create(event.CreateEvent{Object: obj}))
+			require.Equal(t, tt.registered, filter.Update(event.UpdateEvent{ObjectOld: obj, ObjectNew: obj}))
+			require.Equal(t, tt.registered, filter.Delete(event.DeleteEvent{Object: obj}))
 			_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(obj)})
 			require.NoError(t, err)
 			if !tt.registered || tt.present && !tt.satisfied {

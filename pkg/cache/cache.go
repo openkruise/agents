@@ -280,6 +280,24 @@ func (c *Cache) EnableTemplateBuilds() error {
 	return controllers.AddSandboxTemplateWaitReconciler(c.mgr, c.waitHooks)
 }
 
+// NewClaimCache shares the operator's informers and only adds pool lookups
+// and Sandbox readiness waits. The operator owns manager startup.
+func NewClaimCache(mgr ctrl.Manager) (*Cache, error) {
+	for _, idx := range claimIndexes() {
+		if err := mgr.GetCache().IndexField(context.Background(), idx.Obj, idx.FieldName, idx.Extract); err != nil {
+			return nil, fmt.Errorf("index %T by %s: %w", idx.Obj, idx.FieldName, err)
+		}
+	}
+	hooks := &sync.Map{}
+	if err := controllers.AddCacheSandboxWaitReconciler(mgr, hooks); err != nil {
+		return nil, fmt.Errorf("register Sandbox readiness waits: %w", err)
+	}
+	return &Cache{
+		client: mgr.GetClient(), reader: mgr.GetAPIReader(), mgr: mgr,
+		waitHooks: hooks, controllers: &controllers.CacheControllerHandlers{},
+	}, nil
+}
+
 // NewCache creates a new Cache instance from a pre-configured controller manager.
 // The metadata must have been returned by NewControllerManager.
 // When sandboxOnly is true, only Sandbox-related controllers and indexes are
@@ -347,7 +365,7 @@ func (c *Cache) Run(ctx context.Context) error {
 			return fmt.Errorf("timed out waiting for caches to sync")
 		}
 	}
-	log.Info("waiting for initial sandbox event handlers to sync")
+	log.Info("informer caches synced, waiting for initial sandbox event handlers to sync")
 	if !toolscache.WaitForCacheSync(ctx.Done(), c.sandboxEventHandlersSynced) {
 		cancel()
 		return fmt.Errorf("waiting for initial sandbox event handlers to sync: %w", ctx.Err())
@@ -355,7 +373,7 @@ func (c *Cache) Run(ctx context.Context) error {
 	if c.health != nil {
 		c.health.MarkSynced()
 	}
-	log.V(logs.DebugLogLevel).Info("Cache started, caches synced")
+	log.Info("initial sandbox event handlers synced")
 	return nil
 }
 

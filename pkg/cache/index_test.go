@@ -44,6 +44,23 @@ func (r *recordingCache) IndexField(_ context.Context, _ client.Object, field st
 	return nil
 }
 
+func TestClaimIndexes(t *testing.T) {
+	var sandbox, sets []string
+	for _, idx := range claimIndexes() {
+		switch idx.Obj.(type) {
+		case *agentsv1alpha1.Sandbox:
+			sandbox = append(sandbox, idx.FieldName)
+		case *agentsv1alpha1.SandboxSet:
+			sets = append(sets, idx.FieldName)
+		default:
+			t.Fatalf("unexpected Claim index on %T", idx.Obj)
+		}
+	}
+	if !slices.Equal(sandbox, []string{IndexSandboxPool, IndexUser}) || !slices.Equal(sets, []string{IndexTemplateID}) {
+		t.Fatalf("unexpected Claim indexes: Sandbox %v, SandboxSet %v", sandbox, sets)
+	}
+}
+
 func TestGetIndexFuncs_OptionalGVK(t *testing.T) {
 	for _, idx := range GetIndexFuncs() {
 		_, isTrafficPolicy := idx.Obj.(*agentsv1alpha1.TrafficPolicy)
@@ -88,7 +105,7 @@ func TestAddIndexesToCache(t *testing.T) {
 		{
 			name:        "sandboxOnly registers only Sandbox indexes",
 			sandboxOnly: true,
-			wantFields:  []string{IndexSandboxPool, IndexClaimedSandboxID, IndexUser},
+			wantFields:  []string{IndexSandboxPool, IndexUser, IndexClaimedSandboxID},
 		},
 	}
 	for _, tt := range tests {

@@ -25,9 +25,10 @@ import (
 	"k8s.io/klog/v2"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
-	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	cacheutils "github.com/openkruise/agents/pkg/cache/utils"
 	"github.com/openkruise/agents/pkg/utils/expectations"
 	"github.com/openkruise/agents/pkg/utils/logs"
@@ -43,6 +44,10 @@ type CustomReconciler[T client.Object] struct {
 	Scheme    *runtime.Scheme
 	handlers  []CustomReconcileHandler[T]
 	NewObject func() T
+}
+
+func (c *CustomReconciler[T]) eventFilter() predicate.Predicate {
+	return predicate.NewPredicateFuncs(func(client.Object) bool { return len(c.handlers) != 0 })
 }
 
 func (c *CustomReconciler[T]) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -61,7 +66,6 @@ func (c *CustomReconciler[T]) Reconcile(ctx context.Context, req ctrl.Request) (
 			notFound = true
 			obj.SetNamespace(req.Namespace)
 			obj.SetName(req.Name)
-			expectations.ResourceVersionExpectationDelete(obj)
 		} else {
 			log.Error(err, "failed to get SandboxSet")
 			return ctrl.Result{}, err
@@ -93,39 +97,55 @@ type WaitReconciler[T client.Object] struct {
 	NewObject func() T
 }
 
+// The informer has already updated its store. Observe writes even when
+// nobody is waiting. A later waiter always reads once after registration.
+func (r *WaitReconciler[T]) eventFilter() predicate.Predicate {
+	hasWaiter := func(obj client.Object) bool {
+		_, ok := r.loadWaitHook(cacheutils.WaitHookKey(obj))
+		return ok
+	}
+	observe := func(obj client.Object) bool {
+		expectations.ResourceVersionExpectationObserve(obj)
+		return hasWaiter(obj)
+	}
+	filter := predicate.NewPredicateFuncs(observe)
+	filter.UpdateFunc = func(e event.UpdateEvent) bool {
+		// A relist can report a same-name replacement as an update.
+		if e.ObjectOld.GetUID() != e.ObjectNew.GetUID() {
+			expectations.ResourceVersionExpectationDelete(e.ObjectOld)
+		}
+		return observe(e.ObjectNew)
+	}
+	filter.DeleteFunc = func(e event.DeleteEvent) bool {
+		expectations.ResourceVersionExpectationDelete(e.Object)
+		return hasWaiter(e.Object)
+	}
+	return filter
+}
+
 func (r *WaitReconciler[T]) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	entry, ok := r.loadWaitHook(cacheutils.WaitHookKeyFromRequest[T](req))
+	if !ok {
+		return ctrl.Result{}, nil
+	}
 	ctx = logs.NewContextFrom(ctx, "reconciler", r.Name, "request", req.String())
 	log := klog.FromContext(ctx)
-	waitKey := cacheutils.WaitHookKeyFromRequest[T](req)
 
 	obj := r.NewObject()
 	err := r.Get(ctx, req.NamespacedName, obj)
 	if err != nil {
 		if errors.IsNotFound(err) {
 			log.V(logs.DebugLogLevel).Info("object not found, may have been deleted")
-			if entry, ok := r.loadWaitHook(waitKey); ok {
-				entry.RequestRead()
-			}
-			expectations.ResourceVersionExpectationDelete(obj)
+			entry.RequestRead()
 		} else {
 			log.Error(err, "failed to get object")
 		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
-	expectations.ResourceVersionExpectationObserve(obj)
-	r.checkWaitHooks(ctx, waitKey, obj)
-	return ctrl.Result{}, nil
-}
-
-func (r *WaitReconciler[T]) checkWaitHooks(ctx context.Context, key string, obj T) {
-	entry, ok := r.loadWaitHook(key)
-	if !ok {
-		return
-	}
-	log := klog.FromContext(ctx)
 	log.V(logs.DebugLogLevel).Info("object with wait hook changed", "resourceVersion", obj.GetResourceVersion())
 	entry.Observe(obj)
+	return ctrl.Result{}, nil
 }
 
 func (r *WaitReconciler[T]) loadWaitHook(key string) (*cacheutils.WaitEntry[T], bool) {
@@ -141,24 +161,6 @@ func (r *WaitReconciler[T]) loadWaitHook(key string) (*cacheutils.WaitEntry[T], 
 		return nil, false
 	}
 	return entry, true
-}
-
-func NewSandboxTemplate() *agentsv1alpha1.SandboxTemplate {
-	return &agentsv1alpha1.SandboxTemplate{}
-}
-
-// AddSandboxTemplateWaitReconciler enables template visibility waits on the manager cache.
-func AddSandboxTemplateWaitReconciler(mgr manager.Manager, waitHooks *sync.Map) error {
-	r := &WaitReconciler[*agentsv1alpha1.SandboxTemplate]{
-		Client:    mgr.GetClient(),
-		Name:      "SandboxTemplateWait",
-		waitHooks: waitHooks,
-		NewObject: NewSandboxTemplate,
-	}
-	return ctrl.NewControllerManagedBy(mgr).
-		For(r.NewObject()).
-		Named("cache-sandboxtemplate-wait-controller").
-		Complete(r)
 }
 
 // CacheControllerHandlers holds references to the custom reconcilers

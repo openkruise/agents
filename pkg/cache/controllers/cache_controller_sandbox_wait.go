@@ -34,6 +34,7 @@ type CacheSandboxWaitReconciler struct {
 func (r *CacheSandboxWaitReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&agentsv1alpha1.Sandbox{}).
+		WithEventFilter(r.eventFilter()).
 		Named("cache-sandbox-wait-controller").
 		Complete(r)
 }

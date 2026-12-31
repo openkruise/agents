@@ -1304,6 +1304,11 @@ func determineUpgradeResumeReason(
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *SandboxReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	// Include PVCs in the manager's startup cache sync for VolumeClaimTemplates.
+	if _, err := mgr.GetCache().GetInformer(context.Background(), &corev1.PersistentVolumeClaim{}); err != nil {
+		return fmt.Errorf("register PVC informer: %w", err)
+	}
+
 	b := ctrl.NewControllerManagedBy(mgr).
 		WithOptions(controller.Options{MaxConcurrentReconciles: concurrentReconciles}).
 		For(&agentsv1alpha1.Sandbox{}).
