@@ -272,6 +272,23 @@ shared instead of reporting a node. Pod creation then:
    `agents.kruise.io/checkpoint-restore-pod` annotation on the checkpoint before
    creating the pod.
 
+**Recording which images a checkpoint came from.** The daemon records each
+checkpointed container's resolved image reference (`ContainerStatus.ImageRef`, a
+pullable repo digest) and config digest in `status.containerImages`. This is
+provenance: it lets an operator tell what a checkpoint was taken from, and it
+makes a cross-node failure diagnosable. **It is not a restore prerequisite** —
+nothing in this repository pulls an image or gates a restore on it.
+
+Cross-node restore does need the container's base image (the immutable rootfs
+lower) present on the target before Kata validates it at sandbox Run, which is
+earlier than kubelet would pull. That is being resolved on the runtime side, not
+here: kata-containers/kata-containers#14667 adds a `bundled` mode that stores the
+complete immutable lower inside the checkpoint, so the target need not reproduce
+it. **That PR is open and unmerged, and `reference` is still the default**, so
+today every checkpoint node must already have the base image cached, and private
+images that are not pre-pulled cannot be restored on another node. Image pull
+secrets are out of scope for this iteration.
+
 **The in-use claim.** A Kata VM restored from a dump maps the guest memory
 file for its whole life. On a network filesystem a file unlinked from another
 node does not survive through that mapping, so the artifacts must outlive the
@@ -391,7 +408,10 @@ Enabling the feature in a cluster is three independent steps: label the nodes
 whose runtime implements `CheckpointPod`, deploy the DaemonSet from
 `config/sandbox-daemon`, and set `--checkpoint-id-annotation-key` on the
 controller once a runtime can consume the annotation. A Sandbox only uses any of
-it by selecting `PauseStrategy: Hibernate`.
+it by selecting `PauseStrategy: Hibernate`. The shipped DaemonSet does not select
+on that label: which nodes run the daemon is a deployment decision, so labelling
+a node does not by itself place a daemon there, and the operator ensures the two
+agree.
 
 The shared storage mode additionally requires mounting the shared filesystem on
 every labelled node, setting `--shared-storage` on the daemon, switching the
