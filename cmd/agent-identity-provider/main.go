@@ -54,28 +54,38 @@ func init() {
 
 func main() {
 	var metricsAddr, probeAddr string
-	var enableLeaderElection bool
 	var issuerCfg agentidentity.IssuerConfig
 	var encryptionKeyDir, userInfoKeyDir, agentEnvKeyDir string
 	flag.StringVar(&metricsAddr, "metrics-bind-address", ":8080", "The address the metric endpoint binds to.")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
-	flag.BoolVar(&enableLeaderElection, "leader-elect", false,
-		"Enable leader election, ensuring only one active instance reconciles.")
+
+	// JWT issuer identity and signing. The URL becomes the iss claim, and
+	// JWKS publishes the public key corresponding to the signing key.
 	flag.StringVar(&issuerCfg.IssuerURL, "issuer-url", "",
 		"Absolute HTTPS URL this issuer is reachable at. Becomes the iss claim. Required.")
 	flag.StringVar(&issuerCfg.SigningKeyFile, "signing-key-file", "",
 		"PEM private key to sign tokens with. Required.")
+
+	// Public HTTPS listener for Discovery and JWKS. The TLS key is only for
+	// handshakes, and the local bind address can differ from the issuer URL.
+	flag.StringVar(&issuerCfg.BindAddress, "issuer-bind-address", ":8443",
+		"The address the discovery and JWKS endpoints bind to.")
 	flag.StringVar(&issuerCfg.TLSCertFile, "tls-cert-file", "",
 		"Certificate serving the discovery and JWKS endpoints. Required.")
 	flag.StringVar(&issuerCfg.TLSKeyFile, "tls-key-file", "",
 		"Private key for --tls-cert-file. Required.")
-	flag.StringVar(&issuerCfg.BindAddress, "issuer-bind-address", ":8443",
-		"The address the discovery and JWKS endpoints bind to.")
+
+	// Dedicated control-plane mTLS listener for Agent Token issuance. When
+	// enabled, all four flags below and --agent-envinfo-key-dir are required.
 	flag.StringVar(&issuerCfg.ControlPlaneBindAddress, "controlplane-bind-address", "",
 		"Bind address for the dedicated mTLS token issuer, for example :9444. Empty disables it.")
-	flag.StringVar(&issuerCfg.ControlPlaneTLSCertFile, "controlplane-tls-cert-file", "", "Serving certificate for control plane issuance.")
-	flag.StringVar(&issuerCfg.ControlPlaneTLSKeyFile, "controlplane-tls-key-file", "", "Serving private key for control plane issuance.")
-	flag.StringVar(&issuerCfg.ControlPlaneClientCAFile, "controlplane-client-ca-file", "", "Dedicated CA for control plane client certificates.")
+	flag.StringVar(&issuerCfg.ControlPlaneTLSCertFile, "controlplane-tls-cert-file", "",
+		"Serving certificate for control plane issuance.")
+	flag.StringVar(&issuerCfg.ControlPlaneTLSKeyFile, "controlplane-tls-key-file", "",
+		"Serving private key for control plane issuance.")
+	flag.StringVar(&issuerCfg.ControlPlaneClientCAFile, "controlplane-client-ca-file", "",
+		"Dedicated CA for control plane client certificates.")
+
 	flag.StringVar(&agentEnvKeyDir, "agent-envinfo-key-dir", "", "Separate keyring directory for the encrypted Agent Token envInfo claim.")
 	flag.StringVar(&encryptionKeyDir, "encryption-key-dir", "",
 		"Directory of root keys sealing persisted credential records, one file per key ID "+
@@ -104,8 +114,6 @@ func main() {
 		Scheme:                 scheme,
 		Metrics:                metricsserver.Options{BindAddress: metricsAddr},
 		HealthProbeBindAddress: probeAddr,
-		LeaderElection:         enableLeaderElection,
-		LeaderElectionID:       "agent-identity-provider.agents.kruise.io",
 	})
 	if err != nil {
 		setupLog.Error(err, "unable to start manager")

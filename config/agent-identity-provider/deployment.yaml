@@ -34,7 +34,6 @@ spec:
                 fieldRef:
                   fieldPath: metadata.namespace
           args:
-            - --leader-elect=true
             - --zap-log-level=info
             # Before deploying, set the issuer URL and configure the signing
             # key and public TLS arguments and their volume mounts. The issuer

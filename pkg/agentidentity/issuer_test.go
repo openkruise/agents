@@ -40,7 +40,6 @@ import (
 	apiMeta "k8s.io/apimachinery/pkg/api/meta"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
-	"sigs.k8s.io/controller-runtime/pkg/manager"
 
 	"github.com/openkruise/agents/pkg/identity/aead"
 	"github.com/openkruise/agents/pkg/identity/jwtissuer"
@@ -563,35 +562,4 @@ func TestAddIssuerFailsOnAnOccupiedPort(t *testing.T) {
 		}
 		require(t, rebound.Close())
 	})
-}
-
-// TestIssuerRunnablesRunOnEveryReplica covers the leader-election behaviour of
-// the registered runnables.
-//
-// A bare manager.RunnableFunc does not implement LeaderElectionRunnable, and
-// the manager's default for anything that does not is the leader-election
-// group. Since every replica binds the issuer port at startup and /readyz
-// answers before the lease is held, a leader-only server means a non-leader
-// joins Service endpoints and then accepts connections it never answers.
-func TestIssuerRunnablesRunOnEveryReplica(t *testing.T) {
-	runnable := everyReplica(func(context.Context) error { return nil })
-
-	elective, ok := runnable.(manager.LeaderElectionRunnable)
-	if !ok {
-		t.Fatal("the runnable must implement LeaderElectionRunnable, " +
-			"or the manager defaults it into the leader-election group")
-	}
-	if elective.NeedLeaderElection() {
-		t.Error("the issuer endpoints must serve from every replica, not only the leader")
-	}
-
-	// A bare RunnableFunc is what this exists to avoid: it does not implement
-	// the interface at all, which is how it ends up leader-only. If a future
-	// controller-runtime changes that, everyReplica stops being necessary and
-	// this says so rather than leaving the wrapper unexplained.
-	var bare manager.Runnable = manager.RunnableFunc(func(context.Context) error { return nil })
-	if _, implements := bare.(manager.LeaderElectionRunnable); implements {
-		t.Error("manager.RunnableFunc now implements LeaderElectionRunnable; " +
-			"re-check whether everyReplica is still needed")
-	}
 }

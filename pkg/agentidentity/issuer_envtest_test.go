@@ -31,9 +31,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/jwt"
-	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apiMeta "k8s.io/apimachinery/pkg/api/meta"
@@ -53,7 +51,6 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	securityv1alpha1 "github.com/openkruise/agents/api/security/v1alpha1"
-	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/identity/delegation"
 	"github.com/openkruise/agents/pkg/identity/identityapi"
 	"github.com/openkruise/agents/pkg/identity/jwtissuer"
@@ -248,156 +245,6 @@ func TestRoleReadinessFollowsDependencyWatches(t *testing.T) {
 	wantBinding(metav1.ConditionFalse, "RoleNotFound")
 }
 
-// TestEndpointsServeOnANonLeader is the reason unconditionalRunnable exists.
-//
-// A bare manager.RunnableFunc does not implement LeaderElectionRunnable, and
-// the manager's default for anything that does not is the leader-election
-// group. Discovery and JWKS are read-only, every replica binds the port at
-// startup, and /readyz answers before the lease is held, so a non-leader that
-// did not serve them would join Service endpoints and then accept connections
-// it never answers.
-//
-// Nothing could check that without a real lease. The lease here is taken by
-// somebody else first and held for the whole test, so this manager starts with
-// leader election enabled and never becomes the leader.
-func TestEndpointsServeOnANonLeader(t *testing.T) {
-	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
-		t.Skip("KUBEBUILDER_ASSETS is not set; run under make test or point it at envtest binaries")
-	}
-	ctrl.SetLogger(klog.Background())
-
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-
-	scheme := apiruntime.NewScheme()
-	if err := clientgoscheme.AddToScheme(scheme); err != nil {
-		t.Fatalf("register the core scheme: %v", err)
-	}
-	if err := securityv1alpha1.AddToScheme(scheme); err != nil {
-		t.Fatalf("register the security scheme: %v", err)
-	}
-	if err := agentsv1alpha1.AddToScheme(scheme); err != nil {
-		t.Fatalf("register the sandbox scheme: %v", err)
-	}
-
-	env := &envtest.Environment{
-		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "config", "crd", "bases")},
-		ErrorIfCRDPathMissing: true,
-		Scheme:                scheme,
-	}
-	restConfig, err := env.Start()
-	if err != nil {
-		t.Fatalf("start the API server: %v", err)
-	}
-	t.Cleanup(func() { stopEnvironment(t, env) })
-
-	c, err := client.New(restConfig, client.Options{Scheme: scheme})
-	if err != nil {
-		t.Fatalf("build a client: %v", err)
-	}
-
-	const (
-		namespace = "kube-system"
-		leaseName = "agent-identity-provider"
-	)
-
-	// Another replica takes the lease first and holds it. A long duration with a
-	// fresh acquire time means this manager cannot time it out and take over.
-	holder := "the-other-replica"
-	lease := &coordinationv1.Lease{
-		ObjectMeta: metav1.ObjectMeta{Name: leaseName, Namespace: namespace},
-		Spec: coordinationv1.LeaseSpec{
-			HolderIdentity:       &holder,
-			LeaseDurationSeconds: ptr.To[int32](3600),
-			AcquireTime:          &metav1.MicroTime{Time: time.Now()},
-			RenewTime:            &metav1.MicroTime{Time: time.Now()},
-		},
-	}
-	if err := c.Create(ctx, lease); err != nil {
-		t.Fatalf("take the lease on behalf of another replica: %v", err)
-	}
-
-	dir := t.TempDir()
-	signingKeyFile, keyID := writeLocalSigningKey(t, dir)
-	certFile, keyFile, certPEM := writeLocalServingCertificate(t, dir)
-
-	port := freePort(t)
-	issuerURL := fmt.Sprintf("https://127.0.0.1:%d", port)
-
-	mgr, err := ctrl.NewManager(restConfig, ctrl.Options{
-		Scheme:                        scheme,
-		Metrics:                       ctrlmetrics.Options{BindAddress: "0"},
-		LeaderElection:                true,
-		LeaderElectionID:              leaseName,
-		LeaderElectionNamespace:       namespace,
-		LeaderElectionReleaseOnCancel: true,
-		Controller:                    ctrlconfig.Controller{SkipNameValidation: ptr.To(true)},
-	})
-	if err != nil {
-		t.Fatalf("build manager: %v", err)
-	}
-
-	issuer, err := AddIssuer(mgr, IssuerConfig{
-		IssuerURL:      issuerURL,
-		SigningKeyFile: signingKeyFile,
-		TLSCertFile:    certFile,
-		TLSKeyFile:     keyFile,
-		BindAddress:    fmt.Sprintf("127.0.0.1:%d", port),
-	})
-	if err != nil {
-		t.Fatalf("add the issuer: %v", err)
-	}
-
-	// A leader-only runnable, so the test can prove this manager really is not
-	// the leader rather than assuming the lease held.
-	leaderOnly := make(chan struct{})
-	if err := mgr.Add(&leaderGatedRunnable{started: leaderOnly}); err != nil {
-		t.Fatalf("add the leader-only runnable: %v", err)
-	}
-
-	go func() { _ = mgr.Start(ctx) }()
-
-	fixture := &chain{issuer: issuer, issuerURL: issuerURL, keyID: keyID, trusting: trustingClient(certPEM)}
-
-	// The endpoints must come up without the lease.
-	waitForEndpoint(t, fixture, issuerURL+jwtissuer.DiscoveryPath)
-
-	var document struct {
-		Issuer  string `json:"issuer"`
-		JWKSURI string `json:"jwks_uri"`
-	}
-	fetchJSONOver(t, fixture, issuerURL+jwtissuer.DiscoveryPath, &document)
-	if document.Issuer != issuerURL {
-		t.Errorf("iss is %q, want %q", document.Issuer, issuerURL)
-	}
-
-	var keySet jose.JSONWebKeySet
-	fetchJSONOver(t, fixture, issuerURL+jwtissuer.JWKSPath, &keySet)
-	if len(keySet.Keys) != 1 {
-		t.Fatalf("the non-leader published %d keys, want 1", len(keySet.Keys))
-	}
-	if keySet.Keys[0].KeyID != keyID {
-		t.Errorf("kid is %q, want %q", keySet.Keys[0].KeyID, keyID)
-	}
-
-	// Confirm the premise: a leader-gated runnable must not have started, or
-	// this replica was the leader after all and the test proved nothing.
-	select {
-	case <-leaderOnly:
-		t.Fatal("this replica acquired the lease, so the non-leader path was never exercised")
-	default:
-	}
-
-	// And the lease is still somebody else's.
-	observed := &coordinationv1.Lease{}
-	if err := c.Get(ctx, client.ObjectKeyFromObject(lease), observed); err != nil {
-		t.Fatalf("re-read the lease: %v", err)
-	}
-	if observed.Spec.HolderIdentity == nil || *observed.Spec.HolderIdentity != holder {
-		t.Fatalf("the lease holder is %v, want %q", observed.Spec.HolderIdentity, holder)
-	}
-}
-
 // TestExchangeAuthorizesThroughTheManagerCache drives ExchangePrincipalToken
 // over the served endpoint, with the Authorizer reading AgentRoleBindings
 // through the manager's own cache. A fake client has to be handed the field
@@ -578,19 +425,6 @@ func TestExchangeAuthorizesThroughTheManagerCache(t *testing.T) {
 	}
 	awaitExchangeStatus(http.StatusForbidden)
 }
-
-// leaderGatedRunnable signals when it starts and needs the lease to do so.
-type leaderGatedRunnable struct {
-	started chan struct{}
-}
-
-func (r *leaderGatedRunnable) Start(ctx context.Context) error {
-	close(r.started)
-	<-ctx.Done()
-	return nil
-}
-
-func (r *leaderGatedRunnable) NeedLeaderElection() bool { return true }
 
 // TestServingCertificateReloadsWithoutARestart covers the reason AddIssuer uses
 // certwatcher rather than passing the file paths to ServeTLS.

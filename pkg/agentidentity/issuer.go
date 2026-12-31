@@ -210,7 +210,7 @@ func addIssuer(mgr ctrl.Manager, cfg IssuerConfig, publicKeys *jwksCache) (*jwti
 		}); err != nil {
 			return nil, err
 		}
-		if err := mgr.Add(everyReplica(func(ctx context.Context) error {
+		if err := mgr.Add(manager.RunnableFunc(func(ctx context.Context) error {
 			if mgr.GetCache().WaitForCacheSync(ctx) {
 				ready.Store(true)
 				<-ctx.Done()
@@ -290,16 +290,10 @@ func addIssuerListener(mgr ctrl.Manager, address, certFile, keyFile string, hand
 		return err
 	}
 
-	// Both of these must run on every replica, not just the leader. Discovery
-	// and JWKS are read-only, every replica has already bound the port, and
-	// /readyz answers before the lease is held, so a non-leader would enter
-	// Service endpoints and then accept connections it never answers.
-	if err := mgr.Add(everyReplica(func(ctx context.Context) error {
-		return watcher.Start(ctx)
-	})); err != nil {
+	if err := mgr.Add(manager.RunnableFunc(watcher.Start)); err != nil {
 		return nil, closeListener(fmt.Errorf("register the certificate watcher: %w", err))
 	}
-	if err := mgr.Add(everyReplica(func(ctx context.Context) error {
+	if err := mgr.Add(manager.RunnableFunc(func(ctx context.Context) error {
 		return serve(ctx, server, listener)
 	})); err != nil {
 		return nil, closeListener(fmt.Errorf("register issuer endpoints: %w", err))
@@ -432,26 +426,6 @@ func addResourceService(mgr ctrl.Manager, cfg IssuerConfig, issuer *jwtissuer.Is
 		return nil, err
 	}
 	return service, nil
-}
-
-// unconditionalRunnable is a Runnable that runs whether or not this replica
-// holds the leader lease.
-//
-// A bare manager.RunnableFunc does not implement LeaderElectionRunnable, and
-// the manager's default for anything that does not is the leader-election
-// group. Serving read-only endpoints from the leader alone is wrong here: every
-// replica binds the port at startup and answers /readyz before the lease is
-// held, so a non-leader joins Service endpoints and then accepts connections it
-// never answers.
-type unconditionalRunnable func(context.Context) error
-
-func (r unconditionalRunnable) Start(ctx context.Context) error { return r(ctx) }
-
-// NeedLeaderElection puts this runnable in the manager's "others" group.
-func (r unconditionalRunnable) NeedLeaderElection() bool { return false }
-
-func everyReplica(run func(context.Context) error) manager.Runnable {
-	return unconditionalRunnable(run)
 }
 
 // serve runs server on listener until ctx is cancelled, then drains it.
