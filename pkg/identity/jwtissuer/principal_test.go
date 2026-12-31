@@ -387,11 +387,6 @@ func TestIssuePrincipalTokenRejectsIncompleteBindings(t *testing.T) {
 			mutate:  func(b *PrincipalBinding) { b.Agent.AgentIdentityName = "" },
 			wantErr: "agent identity name must not be empty",
 		},
-		{
-			name:    "no sandbox UID",
-			mutate:  func(b *PrincipalBinding) { b.Agent.SandboxUID = "" },
-			wantErr: "sandbox UID must not be empty",
-		},
 	}
 
 	for _, tt := range tests {

@@ -87,7 +87,6 @@ type IssuerConfig struct {
 	ControlPlaneTLSCertFile  string
 	ControlPlaneTLSKeyFile   string
 	ControlPlaneClientCAFile string
-	AgentEnvKeyring          *aead.Keyring
 
 	// PodNamespace is the namespace of the identity provider Pod, where it
 	// persists OAuth sessions and delegations. Empty defaults to sandbox-system.
@@ -115,14 +114,9 @@ func addIssuer(mgr ctrl.Manager, cfg IssuerConfig, publicKeys *jwksCache) (*jwti
 	}
 	controlPlane := cfg.ControlPlaneBindAddress != "" || cfg.ControlPlaneTLSCertFile != "" ||
 		cfg.ControlPlaneTLSKeyFile != "" || cfg.ControlPlaneClientCAFile != ""
-	if controlPlane {
-		if cfg.ControlPlaneBindAddress == "" || cfg.ControlPlaneTLSCertFile == "" ||
-			cfg.ControlPlaneTLSKeyFile == "" || cfg.ControlPlaneClientCAFile == "" {
-			return nil, errors.New("control plane issuance requires a bind address, server certificate/key and client CA")
-		}
-		if cfg.AgentEnvKeyring == nil {
-			return nil, errors.New("control plane issuance requires an envInfo keyring")
-		}
+	if controlPlane && (cfg.ControlPlaneBindAddress == "" || cfg.ControlPlaneTLSCertFile == "" ||
+		cfg.ControlPlaneTLSKeyFile == "" || cfg.ControlPlaneClientCAFile == "") {
+		return nil, errors.New("control plane issuance requires a bind address, server certificate/key and client CA")
 	}
 	resources := cfg.CredentialKeyring != nil
 	if resources && cfg.UserInfoKeyring == nil {
@@ -144,9 +138,6 @@ func addIssuer(mgr ctrl.Manager, cfg IssuerConfig, publicKeys *jwksCache) (*jwti
 	var opts []jwtissuer.Option
 	if cfg.UserInfoKeyring != nil {
 		opts = append(opts, jwtissuer.WithUserInfoKeyring(cfg.UserInfoKeyring))
-	}
-	if cfg.AgentEnvKeyring != nil {
-		opts = append(opts, jwtissuer.WithAgentEnvKeyring(cfg.AgentEnvKeyring))
 	}
 	issuer, err := jwtissuer.New(cfg.IssuerURL, signingKey, opts...)
 	if err != nil {

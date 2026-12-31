@@ -57,7 +57,7 @@ func acceptsControlPlanePeer(state *tls.ConnectionState) bool {
 
 func (h agentTokenHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	id := setRequestID(w)
-	if r.URL.Path != identityapi.IssueAgentTokenPath && r.URL.Path != identityapi.RefreshAgentTokenPath {
+	if r.URL.Path != identityapi.IssueAgentTokenPath {
 		writeAgentTokenError(w, http.StatusNotFound, "NotFound", "unknown path")
 		return
 	}
@@ -68,10 +68,6 @@ func (h agentTokenHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if !acceptsControlPlanePeer(r.TLS) {
 		writeAgentTokenError(w, http.StatusForbidden, "NoPermission", "untrusted control plane identity")
-		return
-	}
-	if r.URL.Path == identityapi.RefreshAgentTokenPath {
-		h.refresh(w, r)
 		return
 	}
 	var body identityapi.IssueAgentTokenRequest
@@ -95,12 +91,11 @@ func (h agentTokenHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeAgentTokenError(w, http.StatusPreconditionFailed, "FailedPrecondition", "agent identity is not ready")
 		return
 	}
-	podUID, err := issuingPodUID(r.Context(), h.client, body.Sandbox)
-	if err != nil {
+	if err := validateIssuingPod(r.Context(), h.client, body.Sandbox); err != nil {
 		writeIssuingPodError(w, err)
 		return
 	}
-	result, err := h.issuer.IssueAgentTokenPair(body, podUID)
+	result, err := h.issuer.IssueControlPlaneAgentToken(body)
 	if err != nil {
 		klog.ErrorS(err, "Unable to sign agent token", "requestID", id)
 		writeAgentTokenError(w, http.StatusInternalServerError, "InternalError", "internal error")
@@ -128,21 +123,21 @@ func issuingPodMetadata() *metav1.PartialObjectMetadata {
 
 var errInvalidIssuingPod = errors.New("pod does not match the sandbox instance")
 
-func issuingPodUID(ctx context.Context, reader client.Reader, sandbox identityapi.SandboxReference) (string, error) {
+func validateIssuingPod(ctx context.Context, reader client.Reader, sandbox identityapi.SandboxReference) error {
 	pod := issuingPodMetadata()
 	if err := reader.Get(ctx, client.ObjectKey{Namespace: sandbox.PodNamespace, Name: sandbox.PodName}, pod); err != nil {
-		return "", err
+		return err
 	}
 	if pod.UID != "" && pod.DeletionTimestamp.IsZero() {
 		for _, owner := range pod.OwnerReferences {
 			groupVersion, err := schema.ParseGroupVersion(owner.APIVersion)
 			if err == nil && groupVersion.Group == agentsv1alpha1.GroupVersion.Group && owner.Kind == "Sandbox" &&
 				owner.Name == sandbox.SandboxName && string(owner.UID) == sandbox.SandboxUID && owner.Controller != nil && *owner.Controller {
-				return string(pod.UID), nil
+				return nil
 			}
 		}
 	}
-	return "", errInvalidIssuingPod
+	return errInvalidIssuingPod
 }
 
 func writeIssuingPodError(w http.ResponseWriter, err error) {
@@ -154,37 +149,6 @@ func writeIssuingPodError(w http.ResponseWriter, err error) {
 		klog.ErrorS(err, "Unable to read Pod metadata for agent token", "requestID", w.Header().Get("X-Request-ID"))
 	}
 	writeAgentTokenError(w, http.StatusServiceUnavailable, "ServiceUnavailable", "pod metadata unavailable")
-}
-
-func (h agentTokenHandler) refresh(w http.ResponseWriter, r *http.Request) {
-	var body identityapi.RefreshAgentTokenRequest
-	if err := decodeJSONRequest(w, r, 64<<10, map[string]any{
-		"accessToken": &body.AccessToken, "refreshToken": &body.RefreshToken,
-	}); err != nil || body.AccessToken == "" || body.RefreshToken == "" {
-		writeAgentTokenError(w, http.StatusBadRequest, "InvalidParameter", "both tokens are required")
-		return
-	}
-	var podErr error
-	result, err := h.issuer.RefreshAgentTokenPair(body, func(ref identityapi.SandboxReference, uid string) error {
-		var actual string
-		actual, podErr = issuingPodUID(r.Context(), h.client, ref)
-		if podErr == nil && actual != uid {
-			podErr = errInvalidIssuingPod
-		}
-		return podErr
-	})
-	switch {
-	case errors.Is(err, jwtissuer.ErrAgentTokenPairRejected):
-		writeAgentTokenError(w, http.StatusUnauthorized, "Unauthorized", "invalid or expired token pair")
-	case podErr != nil:
-		writeIssuingPodError(w, podErr)
-	case err != nil:
-		klog.ErrorS(err, "Unable to refresh agent token", "requestID", w.Header().Get("X-Request-ID"))
-		writeAgentTokenError(w, http.StatusInternalServerError, "InternalError", "internal error")
-	default:
-		result.RequestID = w.Header().Get("X-Request-ID")
-		writeJSONResponse(w, http.StatusOK, result)
-	}
 }
 
 func writeAgentTokenError(w http.ResponseWriter, status int, code, message string) {

@@ -41,7 +41,7 @@ func opaqueDigestLabel(digest string) string {
 }
 
 // AcquirePending reuses the active authorization attempt for the same principal,
-// workload, provider and scopes. Only an expired attempt may be replaced.
+// provider and scopes. Only an expired attempt may be replaced.
 func (s *SecretSessionStore) AcquirePending(ctx context.Context, candidate Session, now time.Time) (*Session, error) {
 	if err := validateDelegationKey(DelegationKey{
 		Namespace: candidate.Key.Namespace, UserIssuer: candidate.UserIssuer, UserSubject: candidate.UserSubject,
@@ -53,13 +53,14 @@ func (s *SecretSessionStore) AcquirePending(ctx context.Context, candidate Sessi
 		(!candidate.DirectCallback && (candidate.LaunchDigest == "" || candidate.LaunchURL == "")) ||
 		(candidate.DirectCallback && (candidate.LaunchDigest != "" || candidate.LaunchURL != "")) ||
 		candidate.AgentIdentityUID == "" || candidate.ProviderUID == "" || candidate.ProviderConfig == "" ||
-		candidate.PrincipalID == "" || candidate.SandboxUID == "" ||
+		candidate.PrincipalID == "" ||
 		candidate.RedirectURI == "" || !candidate.ExpiresAt.After(now) {
 		return nil, fmt.Errorf("delegation: incomplete pending session")
 	}
 	candidate.Scopes = slices.Clone(candidate.Scopes)
 	slices.Sort(candidate.Scopes)
 	candidate.Scopes = slices.Compact(candidate.Scopes)
+	// Keep the same slot for an existing Principal Token carrying a legacy Sandbox UID.
 	parts := []string{"pending-slot-v2", candidate.Key.Namespace, candidate.UserIssuer, candidate.UserSubject,
 		candidate.PrincipalID, candidate.AgentIdentity, candidate.SandboxUID, candidate.CredentialProvider}
 	if candidate.DirectCallback {

@@ -153,8 +153,13 @@ func TestGitHubCallbackCompletesDelegationForResourcePolling(t *testing.T) {
 		return mux
 	}
 	first, second := newReplica(), newReplica()
+	issued, err := fixture.issuer.IssueControlPlaneAgentToken(identityapi.IssueAgentTokenRequest{
+		Agent:   identityapi.AgentReference{Namespace: testNamespace, AgentName: subject.Name},
+		Sandbox: identityapi.SandboxReference{SandboxName: "sandbox", SandboxID: "sandbox-id"},
+	})
+	require(t, err)
 	issuePrincipal := func() string {
-		exchange := postExchange(first, "Bearer "+fixture.rawAgentToken, idTokenRequestBody(fixture))
+		exchange := postExchange(first, "Bearer "+string(issued.AccessToken), idTokenRequestBody(fixture))
 		if exchange.Code != http.StatusOK {
 			t.Fatalf("principal exchange: got HTTP %d", exchange.Code)
 		}

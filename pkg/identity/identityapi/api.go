@@ -25,7 +25,6 @@ import (
 
 const (
 	IssueAgentTokenPath        = "/agent-tokens"
-	RefreshAgentTokenPath      = "/agent-tokens/refresh"
 	AgentTokenType             = "Agent"
 	ExchangePrincipalTokenPath = "/oauth2/exchange-principal-token"
 	GetResourceOAuth2TokenPath = "/oauth2/get-resource-oauth2-token"
@@ -72,12 +71,13 @@ type RefreshAgentTokenRequest struct {
 }
 
 type IssueAgentTokenResponse struct {
-	RequestID              string    `json:"requestId"`
-	AccessToken            Sensitive `json:"accessToken"`
-	AccessTokenExpiration  time.Time `json:"accessTokenExpiration"`
-	RefreshToken           Sensitive `json:"refreshToken"`
-	RefreshTokenExpiration time.Time `json:"refreshTokenExpiration"`
-	SandboxClientID        string    `json:"sandboxClientId"`
+	RequestID             string    `json:"requestId"`
+	AccessToken           Sensitive `json:"accessToken"`
+	AccessTokenExpiration time.Time `json:"accessTokenExpiration"`
+	// Only managed issuers return a refresh credential and sandbox client ID.
+	RefreshToken           Sensitive `json:"refreshToken,omitempty"`
+	RefreshTokenExpiration time.Time `json:"refreshTokenExpiration,omitzero"`
+	SandboxClientID        string    `json:"sandboxClientId,omitempty"`
 }
 
 type AgentTokenErrorResponse struct {

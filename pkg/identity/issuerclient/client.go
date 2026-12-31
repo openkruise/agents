@@ -122,23 +122,31 @@ func New(c Config) (*Client, error) {
 		},
 	}
 	u.Path, u.RawPath = "", ""
-	pairs := ttlcache.New(
-		ttlcache.WithCapacity[workloadKey, identityapi.IssueAgentTokenResponse](maxCachedPairs),
-		ttlcache.WithDisableTouchOnHit[workloadKey, identityapi.IssueAgentTokenResponse](),
-	)
-	return &Client{origin: u.String(), http: h, bearerTokenFile: c.BearerTokenFile, pairs: pairs}, nil
+	result := &Client{origin: u.String(), http: h, bearerTokenFile: c.BearerTokenFile}
+	if c.BearerTokenFile != "" {
+		result.pairs = ttlcache.New(
+			ttlcache.WithCapacity[workloadKey, identityapi.IssueAgentTokenResponse](maxCachedPairs),
+			ttlcache.WithDisableTouchOnHit[workloadKey, identityapi.IssueAgentTokenResponse](),
+		)
+	}
+	return result, nil
 }
 
-// Issue requests a fresh binding, or renews an existing binding when called by
-// the refresh reconciler. Pairs never leave this process or reach the runtime.
+// Issue always requests fresh issuance from the community issuer. The managed
+// issuer can renew a cached binding; its token pair never reaches the runtime.
 func (c *Client) Issue(ctx context.Context, binding identityapi.IssueAgentTokenRequest, podUID string, renew bool) (identityapi.IssueAgentTokenResponse, error) {
-	key := workloadKey{request: binding, podUID: podUID}
 	ctx, cancel := context.WithTimeout(ctx, issueTimeout)
 	defer cancel()
+	if c.bearerTokenFile == "" {
+		result, _, err := c.call(ctx, identityapi.IssueAgentTokenPath, "", binding)
+		return result, err
+	}
+
+	key := workloadKey{request: binding, podUID: podUID}
 	if renew && podUID != "" {
 		if cached := c.pairs.Get(key); cached != nil {
 			pair := cached.Value()
-			result, status, err := c.call(ctx, identityapi.RefreshAgentTokenPath, managedRefreshAction, identityapi.RefreshAgentTokenRequest{
+			result, status, err := c.call(ctx, "/", managedRefreshAction, identityapi.RefreshAgentTokenRequest{
 				AccessToken: pair.AccessToken, RefreshToken: pair.RefreshToken,
 			})
 			if err == nil {
@@ -150,7 +158,7 @@ func (c *Client) Issue(ctx context.Context, binding identityapi.IssueAgentTokenR
 			}
 		}
 	}
-	result, _, err := c.call(ctx, identityapi.IssueAgentTokenPath, managedIssueAction, binding)
+	result, _, err := c.call(ctx, "/", managedIssueAction, binding)
 	if err == nil && podUID != "" {
 		c.cachePair(key, result)
 	}
@@ -202,9 +210,6 @@ func readBearer(path string) (string, error) {
 
 func (c *Client) request(ctx context.Context, path, managedAction string, body []byte) (identityapi.IssueAgentTokenResponse, int, error) {
 	var result identityapi.IssueAgentTokenResponse
-	if c.bearerTokenFile != "" {
-		path = "/"
-	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.origin+path, bytes.NewReader(body))
 	if err != nil {
 		return result, 0, fmt.Errorf("build agent token issuer request: %w", err)
@@ -230,8 +235,8 @@ func (c *Client) request(ctx context.Context, path, managedAction string, body [
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	now := time.Now()
 	if err != nil || len(data) > maxResponseBytes || json.Unmarshal(data, &result) != nil ||
-		result.AccessToken == "" || result.RefreshToken == "" || result.SandboxClientID == "" ||
-		!result.AccessTokenExpiration.After(now) || !result.RefreshTokenExpiration.After(now) {
+		result.AccessToken == "" || !result.AccessTokenExpiration.After(now) ||
+		(c.bearerTokenFile != "" && (result.RefreshToken == "" || result.SandboxClientID == "" || !result.RefreshTokenExpiration.After(now))) {
 		return identityapi.IssueAgentTokenResponse{}, resp.StatusCode, fmt.Errorf("agent token issuer returned an invalid response")
 	}
 	return result, resp.StatusCode, nil

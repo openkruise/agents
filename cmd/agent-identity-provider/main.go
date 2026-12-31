@@ -55,7 +55,7 @@ func init() {
 func main() {
 	var metricsAddr, probeAddr string
 	var issuerCfg agentidentity.IssuerConfig
-	var encryptionKeyDir, userInfoKeyDir, agentEnvKeyDir string
+	var encryptionKeyDir, userInfoKeyDir string
 	flag.StringVar(&metricsAddr, "metrics-bind-address", ":8080", "The address the metric endpoint binds to.")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
 
@@ -76,7 +76,7 @@ func main() {
 		"Private key for --tls-cert-file. Required.")
 
 	// Dedicated control-plane mTLS listener for Agent Token issuance. When
-	// enabled, all four flags below and --agent-envinfo-key-dir are required.
+	// enabled, all four flags below are required.
 	flag.StringVar(&issuerCfg.ControlPlaneBindAddress, "controlplane-bind-address", "",
 		"Bind address for the dedicated mTLS token issuer, for example :9444. Empty disables it.")
 	flag.StringVar(&issuerCfg.ControlPlaneTLSCertFile, "controlplane-tls-cert-file", "",
@@ -86,7 +86,6 @@ func main() {
 	flag.StringVar(&issuerCfg.ControlPlaneClientCAFile, "controlplane-client-ca-file", "",
 		"Dedicated CA for control plane client certificates.")
 
-	flag.StringVar(&agentEnvKeyDir, "agent-envinfo-key-dir", "", "Separate keyring directory for the encrypted Agent Token envInfo claim.")
 	flag.StringVar(&encryptionKeyDir, "encryption-key-dir", "",
 		"Directory of root keys sealing persisted credential records, one file per key ID "+
 			"alongside an \"active\" file naming which of them seals. GitHub delegation requires these keys and principal token issuance.")
@@ -162,13 +161,6 @@ func main() {
 	}
 	if issuerCfg.CredentialKeyring != nil {
 		setupLog.Info("credential encryption keys loaded", "activeKeyID", issuerCfg.CredentialKeyring.ActiveKeyID())
-	}
-	if agentEnvKeyDir != "" {
-		issuerCfg.AgentEnvKeyring, err = aead.LoadKeyringFromDir(agentEnvKeyDir)
-		if err != nil {
-			setupLog.Error(err, "unable to load the Agent Token envInfo keys")
-			os.Exit(1)
-		}
 	}
 	if _, err := agentidentity.AddIssuer(mgr, issuerCfg); err != nil {
 		setupLog.Error(err, "unable to add the token issuer")

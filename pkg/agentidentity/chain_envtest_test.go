@@ -514,27 +514,26 @@ func checkControlPlaneIssuance(t *testing.T, ctx context.Context, c *chain, name
 		}))
 		return issued
 	}
-	issued, independent := issue(), issue()
+	issued := issue()
 	claims, err := c.issuer.VerifyAgentToken(string(issued.AccessToken))
 	testrequire.NoError(t, err)
 	testrequire.Equal(t, namespace, claims.Namespace)
 	testrequire.Equal(t, agent, claims.AgentIdentityName)
-	testrequire.Equal(t, string(owner.UID), claims.SandboxUID)
+	testrequire.Empty(t, claims.SandboxUID)
 	testrequire.Equal(t, "spiffe://agentidentity.openkruise.io/ns/"+namespace+"/agent/"+agent+"/sandbox/"+owner.Name, claims.Subject)
-	testrequire.NotEqual(t, independent.SandboxClientID, issued.SandboxClientID)
-
-	refresh := identityapi.RefreshAgentTokenRequest{AccessToken: issued.AccessToken, RefreshToken: issued.RefreshToken}
-	response, err := post(ctx, controller, c.controlPlaneURL, refreshPath, refresh)
+	testrequire.Empty(t, issued.RefreshToken)
+	testrequire.True(t, issued.RefreshTokenExpiration.IsZero())
+	testrequire.Empty(t, issued.SandboxClientID)
+	keys, err := c.issuer.PublicKeySet()
 	testrequire.NoError(t, err)
-	testrequire.Equal(t, http.StatusOK, response.StatusCode)
-	var renewed identityapi.IssueAgentTokenResponse
-	decodeErr := json.NewDecoder(response.Body).Decode(&renewed)
-	testrequire.NoError(t, response.Body.Close())
-	testrequire.NoError(t, decodeErr)
-	testrequire.Equal(t, issued.SandboxClientID, renewed.SandboxClientID)
-	testrequire.True(t, renewed.AccessToken != issued.AccessToken)
-	_, err = c.issuer.VerifyAgentToken(string(renewed.AccessToken))
+	parsed, err := jwt.ParseSigned(string(issued.AccessToken), []jose.SignatureAlgorithm{jose.RS256})
 	testrequire.NoError(t, err)
+	var payload map[string]any
+	testrequire.NoError(t, parsed.Claims(&keys, &payload))
+	testrequire.Equal(t, request.Sandbox.SandboxID, payload["sandboxId"])
+	for _, claim := range []string{"sandboxUid", "podNamespace", "podName", "podUid", "sandboxClientId", "envInfo", "workloadId"} {
+		testrequire.NotContains(t, payload, claim)
+	}
 
 	wrongUID, wrongName := request, request
 	wrongUID.Sandbox.SandboxUID = "another-uid"
@@ -552,7 +551,7 @@ func checkControlPlaneIssuance(t *testing.T, ctx context.Context, c *chain, name
 		{"wrong client certificate identity", issuePath, mtlsClient(c.clientCert(t, controlPlaneURI+"other")), request, http.StatusForbidden},
 		{"wrong owner UID", issuePath, controller, wrongUID, http.StatusPreconditionFailed},
 		{"wrong owner name", issuePath, controller, wrongName, http.StatusPreconditionFailed},
-		{"mismatched refresh pair", refreshPath, controller, identityapi.RefreshAgentTokenRequest{AccessToken: issued.AccessToken, RefreshToken: independent.RefreshToken}, http.StatusUnauthorized},
+		{"refresh path is not served", refreshPath, controller, request, http.StatusNotFound},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			resp, err := post(ctx, tc.hc, c.controlPlaneURL, tc.path, tc.body)
@@ -571,22 +570,6 @@ func checkControlPlaneIssuance(t *testing.T, ctx context.Context, c *chain, name
 			testrequire.Equal(t, resp.Header.Get("X-Request-ID"), failure.RequestID)
 		})
 	}
-
-	testrequire.NoError(t, c.client.Delete(ctx, first, client.GracePeriodSeconds(0)))
-	replacement := makePod(first.Name)
-	testrequire.NotEqual(t, first.UID, replacement.UID)
-	testrequire.NoError(t, wait.PollUntilContextTimeout(ctx, 25*time.Millisecond, 5*time.Second, true, func(ctx context.Context) (bool, error) {
-		resp, err := post(ctx, controller, c.controlPlaneURL, refreshPath, refresh)
-		if err != nil {
-			return false, err
-		}
-		defer func() { testrequire.NoError(t, resp.Body.Close()) }()
-		if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusServiceUnavailable {
-			return false, nil
-		}
-		testrequire.Equal(t, http.StatusPreconditionFailed, resp.StatusCode)
-		return true, nil
-	}))
 
 	resp, err := post(ctx, c.trusting, c.issuerURL, issuePath, request)
 	testrequire.NoError(t, err)
@@ -674,7 +657,9 @@ func TestControlPlaneMTLSOnlyAgainstARealAPIServer(t *testing.T) {
 			testrequire.NoError(t, err)
 			renewed, err := caller.Issue(ctx, request, string(pod.UID), true)
 			testrequire.NoError(t, err)
-			testrequire.Equal(t, issued.SandboxClientID, renewed.SandboxClientID, "renewal must not issue a fresh binding")
+			testrequire.True(t, issued.AccessToken != renewed.AccessToken, "renewal must issue a fresh access token")
+			testrequire.False(t, renewed.AccessTokenExpiration.Before(issued.AccessTokenExpiration))
+			testrequire.Empty(t, renewed.RefreshToken)
 		})
 	}
 }
@@ -746,7 +731,6 @@ func startChain(t *testing.T, ctx context.Context) *chain {
 		ControlPlaneTLSCertFile:  certFile,
 		ControlPlaneTLSKeyFile:   keyFile,
 		ControlPlaneClientCAFile: caFile,
-		AgentEnvKeyring:          userInfoKeyringForTest(t),
 	}
 	issuer, err := AddIssuer(mgr, issuerCfg)
 	if err != nil {

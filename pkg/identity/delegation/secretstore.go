@@ -200,7 +200,7 @@ func providerAnnotations(namespace, name, uid string) map[string]string {
 type sessionPayload struct {
 	Verifier           string    `json:"verifier"`
 	AgentIdentity      string    `json:"agentIdentity"`
-	SandboxUID         string    `json:"sandboxUid"`
+	SandboxUID         string    `json:"sandboxUid,omitempty"`
 	UserIssuer         string    `json:"userIssuer"`
 	UserSubject        string    `json:"userSubject"`
 	CredentialProvider string    `json:"credentialProvider"`

@@ -133,7 +133,6 @@ type Issuer struct {
 	// signing key: a verifier needs the public signing key to check the token,
 	// and must not thereby be able to read the user identity inside it.
 	userInfoKeys *aead.Keyring
-	agentEnvKeys *aead.Keyring
 
 	active SigningKey
 	now    func() time.Time
@@ -269,8 +268,7 @@ func (i *Issuer) IssueTrafficAccessToken(subject string, binding SandboxBinding,
 type AgentBinding struct {
 	Namespace         string
 	AgentIdentityName string
-	// SandboxUID identifies the workload rather than the sandbox name, because a
-	// name can be reused and a UID cannot.
+	// SandboxUID is carried through for legacy Agent Tokens and their sessions.
 	SandboxUID string
 }
 
@@ -331,166 +329,60 @@ func (i *Issuer) IssueAgentToken(binding AgentBinding, validity time.Duration) (
 	return rawJWT, expiry, nil
 }
 
-// WithAgentEnvKeyring supplies the separate keyring used to seal workload metadata.
-func WithAgentEnvKeyring(keys *aead.Keyring) Option {
-	return func(i *Issuer) { i.agentEnvKeys = keys }
-}
-
-const (
-	agentTrustDomain     = "agentidentity.openkruise.io"
-	agentEnvContext      = "agent-token-envinfo"
-	agentRefreshLifetime = time.Hour
-)
-
-// AgentEnvironment is the authenticated instance metadata carried in envInfo.
-// PodUID must come from the Pod read by the issuer, not the issuance request.
-type AgentEnvironment struct {
-	Agent   identityapi.AgentReference `json:"-"`
-	Sandbox agentSandboxEnvironment    `json:"sandboxInfo"`
-}
-
-type agentSandboxEnvironment struct {
-	identityapi.SandboxReference
-	PodUID          string `json:"podUid"`
-	SandboxClientID string `json:"sandboxClientId"`
-	WorkloadID      string `json:"workloadId"`
-}
-
-type agentEnvInfo struct {
-	Agent struct {
-		AgentName string `json:"agentName"`
-		Namespace string `json:"podNamespace"`
-	} `json:"agentInfo"`
-	Sandbox agentSandboxEnvironment `json:"sandboxInfo"`
-}
+const agentSubjectPrefix = "spiffe://agentidentity.openkruise.io/ns/"
 
 type agentAccessClaims struct {
 	jwt.Claims
 	TokenType string `json:"tokenType"`
 	TokenID   string `json:"tokenId"`
 	SandboxID string `json:"sandboxId"`
-	EnvInfo   string `json:"envInfo"`
 }
 
-// IssueAgentTokenPair mints the control-plane protocol's workload token pair.
-func (i *Issuer) IssueAgentTokenPair(request identityapi.IssueAgentTokenRequest, podUID string) (identityapi.IssueAgentTokenResponse, error) {
-	return i.signAgentPair(AgentEnvironment{Agent: request.Agent, Sandbox: agentSandboxEnvironment{
-		SandboxReference: request.Sandbox, PodUID: podUID, SandboxClientID: uuid.NewString(), WorkloadID: request.Sandbox.SandboxID,
-	}}, "agent_"+uuid.NewString())
-}
-
-func agentSubject(env AgentEnvironment) string {
-	return "spiffe://" + agentTrustDomain + "/ns/" + env.Agent.Namespace + "/agent/" + env.Agent.AgentName + "/sandbox/" + env.Sandbox.SandboxName
-}
-
-func (i *Issuer) signAgentPair(env AgentEnvironment, id string) (identityapi.IssueAgentTokenResponse, error) {
+// IssueControlPlaneAgentToken mints an access token after the caller has checked
+// the AgentIdentity and the Pod's Sandbox owner.
+func (i *Issuer) IssueControlPlaneAgentToken(request identityapi.IssueAgentTokenRequest) (identityapi.IssueAgentTokenResponse, error) {
 	var result identityapi.IssueAgentTokenResponse
-	if i.agentEnvKeys == nil || !validAgentEnvironment(env) {
-		return result, fmt.Errorf("missing envInfo keyring or invalid workload binding")
+	issuedAt := i.now().UTC().Truncate(time.Second)
+	expiry := issuedAt.Add(i.lifetime)
+	access := agentAccessClaims{
+		Claims: jwt.Claims{
+			Issuer: i.issuerURL, Subject: agentSubjectPrefix + request.Agent.Namespace + "/agent/" + request.Agent.AgentName + "/sandbox/" + request.Sandbox.SandboxName,
+			Audience: jwt.Audience{AgentTokenAudience}, IssuedAt: jwt.NewNumericDate(issuedAt),
+			NotBefore: jwt.NewNumericDate(issuedAt), Expiry: jwt.NewNumericDate(expiry),
+		},
+		TokenType: identityapi.AgentTokenType,
+		TokenID:   "agent_" + uuid.NewString(),
+		SandboxID: request.Sandbox.SandboxID,
 	}
-	var info agentEnvInfo
-	info.Agent.AgentName, info.Agent.Namespace = env.Agent.AgentName, env.Agent.Namespace
-	info.Sandbox = env.Sandbox
-	data, err := json.Marshal(info)
-	if err != nil {
-		return result, fmt.Errorf("encode envInfo: %w", err)
-	}
-	encrypted, err := i.agentEnvKeys.Seal(data, agentEnvContext, id)
-	if err != nil {
-		return result, fmt.Errorf("seal envInfo: %w", err)
+	if _, err := access.agentReference(); err != nil {
+		return result, err
 	}
 	signer, err := i.newSigner()
 	if err != nil {
 		return result, err
 	}
-	issuedAt := i.now().UTC().Truncate(time.Second)
-	accessExpiry := issuedAt.Add(i.lifetime)
-	refreshExpiry := issuedAt.Add(agentRefreshLifetime)
-	claims := jwt.Claims{Issuer: i.issuerURL, IssuedAt: jwt.NewNumericDate(issuedAt), NotBefore: jwt.NewNumericDate(issuedAt)}
-	access := agentAccessClaims{Claims: claims, TokenType: identityapi.AgentTokenType, TokenID: id,
-		SandboxID: env.Sandbox.SandboxID, EnvInfo: base64.StdEncoding.EncodeToString(encrypted)}
-	access.Subject, access.Expiry, access.Audience = agentSubject(env), jwt.NewNumericDate(accessExpiry), jwt.Audience{AgentTokenAudience}
 	accessJWT, err := jwt.Signed(signer).Claims(access).Serialize()
 	if err != nil {
 		return result, fmt.Errorf("sign agent access token: %w", err)
 	}
-	claims.Subject, claims.Expiry = "refresh_"+id, jwt.NewNumericDate(refreshExpiry)
-	refreshJWT, err := jwt.Signed(signer).Claims(claims).Serialize()
-	if err != nil {
-		return result, fmt.Errorf("sign agent refresh token: %w", err)
-	}
 	return identityapi.IssueAgentTokenResponse{
-		AccessToken: identityapi.Sensitive(accessJWT), AccessTokenExpiration: accessExpiry,
-		RefreshToken: identityapi.Sensitive(refreshJWT), RefreshTokenExpiration: refreshExpiry, SandboxClientID: env.Sandbox.SandboxClientID,
+		AccessToken: identityapi.Sensitive(accessJWT), AccessTokenExpiration: expiry,
 	}, nil
 }
 
-func validAgentEnvironment(env AgentEnvironment) bool {
-	return len(validation.IsDNS1123Label(env.Agent.Namespace)) == 0 &&
-		len(validation.IsDNS1123Subdomain(env.Agent.AgentName)) == 0 &&
-		len(validation.IsDNS1123Label(env.Sandbox.PodNamespace)) == 0 &&
-		len(validation.IsDNS1123Subdomain(env.Sandbox.PodName)) == 0 &&
-		len(validation.IsDNS1123Subdomain(env.Sandbox.SandboxName)) == 0 &&
-		env.Sandbox.SandboxUID != "" && env.Sandbox.PodUID != "" && env.Sandbox.SandboxID != "" && env.Sandbox.SandboxClientID != ""
-}
-
-func (i *Issuer) openAgentEnvironment(claims agentAccessClaims) (AgentEnvironment, error) {
-	var env AgentEnvironment
-	if i.agentEnvKeys == nil || !strings.HasPrefix(claims.TokenID, "agent_") || claims.TokenType != identityapi.AgentTokenType {
-		return env, fmt.Errorf("invalid agent access token or missing envInfo keyring")
+func (claims agentAccessClaims) agentReference() (identityapi.AgentReference, error) {
+	path, ok := strings.CutPrefix(claims.Subject, agentSubjectPrefix)
+	parts := strings.Split(path, "/")
+	if !ok || len(parts) != 5 || parts[1] != "agent" || parts[3] != "sandbox" ||
+		len(validation.IsDNS1123Label(parts[0])) != 0 ||
+		len(validation.IsDNS1123Subdomain(parts[2])) != 0 ||
+		len(validation.IsDNS1123Subdomain(parts[4])) != 0 {
+		return identityapi.AgentReference{}, errors.New("invalid agent token subject")
 	}
-	sealed, err := base64.StdEncoding.DecodeString(claims.EnvInfo)
-	if err != nil {
-		return env, fmt.Errorf("invalid envInfo encoding")
+	if claims.TokenType != identityapi.AgentTokenType || !strings.HasPrefix(claims.TokenID, "agent_") || claims.SandboxID == "" {
+		return identityapi.AgentReference{}, errors.New("invalid agent token workload binding")
 	}
-	plaintext, err := i.agentEnvKeys.Open(sealed, agentEnvContext, claims.TokenID)
-	if err != nil {
-		return env, fmt.Errorf("cannot open agent envInfo: %w", err)
-	}
-	var decoded agentEnvInfo
-	if err := json.Unmarshal(plaintext, &decoded); err != nil {
-		return env, fmt.Errorf("cannot decode agent envInfo")
-	}
-	env = AgentEnvironment{Agent: identityapi.AgentReference{Namespace: decoded.Agent.Namespace, AgentName: decoded.Agent.AgentName}, Sandbox: decoded.Sandbox}
-	if !validAgentEnvironment(env) || claims.SandboxID != env.Sandbox.SandboxID || claims.Subject != agentSubject(env) {
-		return AgentEnvironment{}, fmt.Errorf("agent environment does not match signed claims")
-	}
-	return env, nil
-}
-
-// ErrAgentTokenPairRejected reports invalid, expired, or mismatched credentials.
-var ErrAgentTokenPairRejected = errors.New("agent token pair rejected")
-
-// RefreshAgentTokenPair verifies both tokens before the caller rechecks the
-// workload. A rejected credential never reaches the workload check.
-func (i *Issuer) RefreshAgentTokenPair(request identityapi.RefreshAgentTokenRequest, checkWorkload func(identityapi.SandboxReference, string) error) (identityapi.IssueAgentTokenResponse, error) {
-	var result identityapi.IssueAgentTokenResponse
-	var access agentAccessClaims
-	var refresh jwt.Claims
-	if err := i.verifyOwnToken(string(request.AccessToken), "agent access", &access); err != nil {
-		return result, ErrAgentTokenPairRejected
-	}
-	if err := i.verifyOwnToken(string(request.RefreshToken), "agent refresh", &refresh); err != nil {
-		return result, ErrAgentTokenPairRejected
-	}
-	if err := i.validateOwnClaims(access.Claims, "agent access", AgentTokenAudience); err != nil {
-		return result, ErrAgentTokenPairRejected
-	}
-	now := i.now()
-	if !now.Before(access.Expiry.Time()) || refresh.Expiry == nil || !now.Before(refresh.Expiry.Time()) ||
-		refresh.IssuedAt == nil || refresh.NotBefore == nil || refresh.Issuer != i.issuerURL ||
-		refresh.Subject != "refresh_"+access.TokenID || len(refresh.Audience) != 0 ||
-		refresh.ValidateWithLeeway(jwt.Expected{Issuer: i.issuerURL, Time: now}, agentTokenClockSkew) != nil {
-		return result, ErrAgentTokenPairRejected
-	}
-	env, err := i.openAgentEnvironment(access)
-	if err != nil {
-		return result, ErrAgentTokenPairRejected
-	}
-	if err := checkWorkload(env.Sandbox.SandboxReference, env.Sandbox.PodUID); err != nil {
-		return result, err
-	}
-	return i.signAgentPair(env, access.TokenID)
+	return identityapi.AgentReference{Namespace: parts[0], AgentName: parts[2]}, nil
 }
 
 // AgentTokenClaims carries the workload identity the control plane derived.
@@ -551,17 +443,16 @@ func (i *Issuer) VerifyAgentToken(rawJWT string) (*AgentTokenClaims, error) {
 		return nil, err
 	}
 	if access.TokenType != "" {
-		env, err := i.openAgentEnvironment(access)
+		agent, err := access.agentReference()
 		if err != nil {
 			return nil, err
 		}
 		claims.TokenType = access.TokenType
-		claims.Namespace = env.Agent.Namespace
-		claims.AgentIdentityName = env.Agent.AgentName
-		claims.SandboxUID = env.Sandbox.SandboxUID
+		claims.Namespace = agent.Namespace
+		claims.AgentIdentityName = agent.AgentName
 		return claims, nil
 	}
-	// Legacy access tokens can still be exchanged until they expire, but cannot be refreshed.
+	// Legacy access tokens can still be exchanged until they expire.
 	if claims.TokenType != AgentTokenType {
 		return nil, fmt.Errorf("agent token token_type is %q, want %q", claims.TokenType, AgentTokenType)
 	}
@@ -711,9 +602,6 @@ func (i *Issuer) IssuePrincipalToken(binding PrincipalBinding,
 	if binding.Agent.AgentIdentityName == "" {
 		return "", time.Time{}, fmt.Errorf("agent identity name must not be empty")
 	}
-	if binding.Agent.SandboxUID == "" {
-		return "", time.Time{}, fmt.Errorf("sandbox UID must not be empty")
-	}
 	if binding.IDToken == "" {
 		return "", time.Time{}, fmt.Errorf("verified ID token must not be empty")
 	}
@@ -822,7 +710,7 @@ func (i *Issuer) VerifyPrincipalToken(rawJWT string) (*VerifiedPrincipal, error)
 		return nil, fmt.Errorf("invalid principal token claims")
 	}
 	actor := claims.Actor
-	if actor.Namespace == "" || actor.AgentIdentityName == "" || actor.SandboxUID == "" ||
+	if actor.Namespace == "" || actor.AgentIdentityName == "" ||
 		actor.Subject != fmt.Sprintf("agent:%s:%s", actor.Namespace, actor.AgentIdentityName) {
 		return nil, fmt.Errorf("invalid principal token workload binding")
 	}
@@ -857,9 +745,7 @@ type principalTokenClaims struct {
 	UserInfo string `json:"userinfo"`
 	// Actor is the act claim from RFC 8693 section 4.1, which exists for
 	// exactly this shape: a token whose subject is one party while another
-	// party is acting. The RFC permits additional members, so the sandbox
-	// travels inside it rather than at the top level, where it would read as a
-	// property of the user.
+	// party is acting.
 	Actor actorClaim `json:"act"`
 }
 
@@ -870,7 +756,7 @@ type actorClaim struct {
 	// wherever it appears.
 	Namespace         string `json:"namespace"`
 	AgentIdentityName string `json:"agent_identity_name"`
-	SandboxUID        string `json:"sandbox_uid"`
+	SandboxUID        string `json:"sandbox_uid,omitempty"`
 }
 
 // userInfoContext is the first associated-data part every userinfo seal
