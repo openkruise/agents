@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync/atomic"
 
 	"github.com/distribution/reference"
@@ -196,6 +197,12 @@ type InPlaceUpdateState struct {
 	// UpdateImages indicates there are images that should be in-place update.
 	UpdateImages bool `json:"updateImages,omitempty"`
 
+	// ImageSuperseded indicates that an image update was replaced on this Pod
+	// while its target was not reported as running. The kubelet may still report
+	// that image later, so a changed ImageID no longer proves that a target image
+	// is running.
+	ImageSuperseded bool `json:"imageSuperseded,omitempty"`
+
 	// UpdateResources indicates there are resources that should be in-place update.
 	UpdateResources bool `json:"updateResources,omitempty"`
 }
@@ -203,6 +210,9 @@ type InPlaceUpdateState struct {
 // InPlaceUpdateContainerStatus records the statuses of the container that are mainly used
 // to determine whether the InPlaceUpdate is completed.
 type InPlaceUpdateContainerStatus struct {
+	// ContainerID, Image and ImageID are the ones reported before the update.
+	ContainerID string `json:"containerID,omitempty"`
+	Image       string `json:"image,omitempty"`
 	ImageID     string `json:"imageID,omitempty"`
 	TargetImage string `json:"targetImage,omitempty"`
 }
@@ -316,6 +326,8 @@ func DefaultGeneratePatchBodyFunc(opts InPlaceUpdateOptions) (string, error) {
 		patchSpec.Containers = append(patchSpec.Containers, patchContainer)
 		state.UpdateImages = true
 		state.LastContainerStatuses[container.Name] = InPlaceUpdateContainerStatus{
+			ContainerID: originStatus[container.Name].ContainerID,
+			Image:       originStatus[container.Name].Image,
 			ImageID:     originStatus[container.Name].ImageID,
 			TargetImage: origin.Image,
 		}
@@ -374,16 +386,24 @@ func retainPendingUpdateObservations(state, previous *InPlaceUpdateState, pod *c
 	if previous.UpdateResources && !isPodResourceResizeCompleted(pod) {
 		state.UpdateResources = true
 	}
+	state.ImageSuperseded = previous.ImageSuperseded
 	if previous.UpdateImages {
 		for name, before := range previous.LastContainerStatuses {
-			if _, replaced := state.LastContainerStatuses[name]; replaced {
-				continue
+			// Records with a target but no previous image predate ImageSuperseded,
+			// so they may have superseded an unfinished update.
+			if before.TargetImage != "" && before.Image == "" {
+				state.ImageSuperseded = true
 			}
 			current, found := originStatus[name]
-			if !found || !isContainerImageUpdateCompleted(current, before) {
-				state.LastContainerStatuses[name] = before
-				state.UpdateImages = true
+			if found && isContainerImageUpdateCompleted(current, before, previous.ImageSuperseded) {
+				continue
 			}
+			if _, replaced := state.LastContainerStatuses[name]; replaced {
+				state.ImageSuperseded = true
+				continue
+			}
+			state.LastContainerStatuses[name] = before
+			state.UpdateImages = true
 		}
 	}
 }
@@ -797,18 +817,46 @@ func isPodImageUpdateCompleted(pod *corev1.Pod, state *InPlaceUpdateState) bool 
 	}
 	for name, previous := range state.LastContainerStatuses {
 		current, ok := statuses[name]
-		if !ok || !isContainerImageUpdateCompleted(current, previous) {
+		if !ok || !isContainerImageUpdateCompleted(current, previous, state.ImageSuperseded) {
 			return false
 		}
 	}
 	return true
 }
 
-func isContainerImageUpdateCompleted(current corev1.ContainerStatus, previous InPlaceUpdateContainerStatus) bool {
-	if previous.TargetImage != "" {
-		return current.State.Running != nil && sameImageReference(current.Image, previous.TargetImage)
+func isContainerImageUpdateCompleted(current corev1.ContainerStatus, previous InPlaceUpdateContainerStatus, superseded bool) bool {
+	if previous.TargetImage == "" {
+		return current.ImageID != previous.ImageID
 	}
-	return current.ImageID != previous.ImageID
+	if current.State.Running == nil {
+		return false
+	}
+	if sameImageReference(current.Image, previous.TargetImage) || hasTargetDigest(current.ImageID, previous.TargetImage) {
+		return true
+	}
+	// The runtime may report a target tag as another tag of the same image. A
+	// changed ImageID of a new container then shows that the target runs, unless
+	// it is reported with the previous image or may run a superseded one.
+	return !superseded && current.ContainerID != previous.ContainerID &&
+		previous.Image != "" && !sameImageReference(current.Image, previous.Image) &&
+		previous.ImageID != "" && current.ImageID != "" &&
+		imageIDContent(current.ImageID) != imageIDContent(previous.ImageID)
+}
+
+// imageIDContent strips the repository from an image ID, because the runtime
+// may report the same image under another repository.
+func imageIDContent(imageID string) string {
+	return imageID[strings.LastIndex(imageID, "@")+1:]
+}
+
+// hasTargetDigest reports whether imageID carries the digest that target is pinned to.
+func hasTargetDigest(imageID, target string) bool {
+	named, err := reference.ParseNormalizedNamed(target)
+	if err != nil {
+		return false
+	}
+	pinned, ok := named.(reference.Digested)
+	return ok && imageIDContent(imageID) == pinned.Digest().String()
 }
 
 func sameImageReference(a, b string) bool {

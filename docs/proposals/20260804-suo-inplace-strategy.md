@@ -104,8 +104,14 @@ to a Pod observed later at the target revision:
 
 - **Images:** For new update records, the container must be running the target
   image recorded in `targetImage`. This allows correction back to the image
-  already running without requiring a new `ImageID`. Older records that only
-  store the previous `ImageID` still use the legacy comparison.
+  already running without requiring a new `ImageID`. The runtime may report the
+  target under another name. A target digest is therefore also compared with the
+  digest in `ImageID`. For a target tag, a new container with a changed
+  `ImageID` and a name other than the previous image completes the update. That
+  is not enough once an image update was replaced on this Pod while its target
+  was not reported as running, because the kubelet may still report that image.
+  Older records that only store the previous `ImageID` still use the legacy
+  comparison.
 - **Resources:** When resize observation is pending, the actual container
   resources must cover the requirements in the Pod spec. If the resize is
   incomplete and the kubelet reports `Infeasible`, `Deferred`, or `Error`, the

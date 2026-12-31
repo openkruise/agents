@@ -1002,7 +1002,7 @@ func TestCommonControl_EnsureSandboxUpdated_InplaceRounds(t *testing.T) {
 	runImage := func(image, imageID string) func(*corev1.Pod) {
 		return func(pod *corev1.Pod) {
 			cs := &pod.Status.ContainerStatuses[0]
-			cs.Image, cs.ImageID = image, imageID
+			cs.ContainerID, cs.Image, cs.ImageID = "containerd://"+imageID, image, imageID
 			cs.State = corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}
 		}
 	}
@@ -1178,7 +1178,7 @@ func TestCommonControl_EnsureSandboxUpdated_InplaceRounds(t *testing.T) {
 						require.Equal(t, status.UpdateRevision, pod.Labels[agentsv1alpha1.PodLabelTemplateHash])
 						state := podState(t, pod)
 						require.True(t, state.UpdateImages)
-						require.Equal(t, inplaceupdate.InPlaceUpdateContainerStatus{ImageID: "img-old", TargetImage: "test:v2"}, state.LastContainerStatuses["sandbox"])
+						require.Equal(t, inplaceupdate.InPlaceUpdateContainerStatus{Image: "test:v1", ImageID: "img-old", TargetImage: "test:v2"}, state.LastContainerStatuses["sandbox"])
 					},
 				},
 				{
@@ -1405,6 +1405,36 @@ func TestCommonControl_EnsureSandboxUpdated_InplaceRounds(t *testing.T) {
 			},
 		},
 		{
+			name: "digest target runs under its tag name",
+			steps: []step{
+				{
+					name: "digest delivered", target: setImage("test@sha256:ee6521f290b2168b6e0935a181d4cff9be1ac3f505666ef0e3c98fae8199917a"),
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating,
+					wantReady:  metav1.ConditionFalse, wantReadyReason: agentsv1alpha1.SandboxReadyReasonInplaceUpdating,
+				},
+				{
+					name: "kubelet reports the tag", kubelet: runImage("test:v2", "test@sha256:ee6521f290b2168b6e0935a181d4cff9be1ac3f505666ef0e3c98fae8199917a"),
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonSucceeded, wantMessage: msgSucceeded,
+					wantReady: metav1.ConditionTrue, wantReadyReason: agentsv1alpha1.SandboxReadyReasonPodReady,
+				},
+			},
+		},
+		{
+			name: "tag target runs under another tag of the image",
+			steps: []step{
+				{
+					name: "v2 delivered", target: setImage("test:v2"),
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating,
+					wantReady:  metav1.ConditionFalse, wantReadyReason: agentsv1alpha1.SandboxReadyReasonInplaceUpdating,
+				},
+				{
+					name: "kubelet reports latest", kubelet: runImage("test:latest", "img-v2"),
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonSucceeded, wantMessage: msgSucceeded,
+					wantReady: metav1.ConditionTrue, wantReadyReason: agentsv1alpha1.SandboxReadyReasonPodReady,
+				},
+			},
+		},
+		{
 			name: "newer image target supersedes an unfinished image update",
 			steps: []step{
 				{
@@ -1453,8 +1483,168 @@ func TestCommonControl_EnsureSandboxUpdated_InplaceRounds(t *testing.T) {
 					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating,
 					wantReady:  metav1.ConditionFalse, wantReadyReason: agentsv1alpha1.SandboxReadyReasonInplaceUpdating,
 					check: func(t *testing.T, pod *corev1.Pod, _ *agentsv1alpha1.SandboxStatus) {
-						require.Equal(t, inplaceupdate.InPlaceUpdateContainerStatus{ImageID: "img-v2", TargetImage: "test:v3"}, podState(t, pod).LastContainerStatuses["sandbox"])
+						require.Equal(t, inplaceupdate.InPlaceUpdateContainerStatus{ContainerID: "containerd://img-v2", Image: "test:v2", ImageID: "img-v2", TargetImage: "test:v3"}, podState(t, pod).LastContainerStatuses["sandbox"])
 					},
+				},
+				{
+					name: "v3 container runs", kubelet: runImage("test:v3", "img-v3"),
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonSucceeded, wantMessage: msgSucceeded,
+					wantReady: metav1.ConditionTrue, wantReadyReason: agentsv1alpha1.SandboxReadyReasonPodReady,
+				},
+			},
+		},
+		{
+			name: "image superseded by a rollback does not complete the next target",
+			steps: []step{
+				{
+					name: "v2 delivered", target: setImage("test:v2"),
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating,
+					wantReady:  metav1.ConditionFalse, wantReadyReason: agentsv1alpha1.SandboxReadyReasonInplaceUpdating,
+				},
+				{
+					name: "rolled back to v1 before v2 runs", target: setImage("test:v1"),
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonSucceeded, wantMessage: msgSucceeded,
+					wantReady: metav1.ConditionTrue, wantReadyReason: agentsv1alpha1.SandboxReadyReasonPodReady,
+				},
+				{
+					name: "v3 delivered", target: setImage("test:v3"),
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating,
+					wantReady:  metav1.ConditionFalse, wantReadyReason: agentsv1alpha1.SandboxReadyReasonInplaceUpdating,
+				},
+				{
+					name: "late v2 container does not complete v3", kubelet: runImage("test:v2", "img-v2"),
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating,
+					wantReady:  metav1.ConditionFalse, wantReadyReason: agentsv1alpha1.SandboxReadyReasonInplaceUpdating,
+					wantUnchanged: true,
+				},
+				{
+					name: "v3 container runs", kubelet: runImage("test:v3", "img-v3"),
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonSucceeded, wantMessage: msgSucceeded,
+					wantReady: metav1.ConditionTrue, wantReadyReason: agentsv1alpha1.SandboxReadyReasonPodReady,
+				},
+			},
+		},
+		{
+			name: "superseded image is remembered across a resource update",
+			steps: []step{
+				{
+					name: "v2 delivered", target: setImage("test:v2"),
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating,
+					wantReady:  metav1.ConditionFalse, wantReadyReason: agentsv1alpha1.SandboxReadyReasonInplaceUpdating,
+				},
+				{
+					name: "rolled back to v1 before v2 runs", target: setImage("test:v1"),
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonSucceeded, wantMessage: msgSucceeded,
+					wantReady: metav1.ConditionTrue, wantReadyReason: agentsv1alpha1.SandboxReadyReasonPodReady,
+				},
+				{
+					name: "resize delivered", target: setResources(burstable("200m")),
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating,
+					wantReady:  metav1.ConditionFalse, wantReadyReason: agentsv1alpha1.SandboxReadyReasonInplaceUpdating,
+				},
+				{
+					name: "kubelet applies resize", kubelet: applyResources,
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonSucceeded, wantMessage: msgSucceeded,
+					wantReady: metav1.ConditionTrue, wantReadyReason: agentsv1alpha1.SandboxReadyReasonPodReady,
+				},
+				{
+					name: "v3 delivered", target: setImage("test:v3"),
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating,
+					wantReady:  metav1.ConditionFalse, wantReadyReason: agentsv1alpha1.SandboxReadyReasonInplaceUpdating,
+				},
+				{
+					name: "late v2 container does not complete v3", kubelet: runImage("test:v2", "img-v2"),
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating,
+					wantReady:  metav1.ConditionFalse, wantReadyReason: agentsv1alpha1.SandboxReadyReasonInplaceUpdating,
+					wantUnchanged: true,
+				},
+				{
+					name: "v3 container runs", kubelet: runImage("test:v3", "img-v3"),
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonSucceeded, wantMessage: msgSucceeded,
+					wantReady: metav1.ConditionTrue, wantReadyReason: agentsv1alpha1.SandboxReadyReasonPodReady,
+				},
+			},
+		},
+		{
+			name: "finished image update is not observed again after a superseded one",
+			steps: []step{
+				{
+					name: "v2 delivered", target: setImage("test:v2"),
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating,
+					wantReady:  metav1.ConditionFalse, wantReadyReason: agentsv1alpha1.SandboxReadyReasonInplaceUpdating,
+				},
+				{
+					name: "v3 delivered before v2 runs", target: setImage("test:v3"),
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating,
+					wantReady:  metav1.ConditionFalse, wantReadyReason: agentsv1alpha1.SandboxReadyReasonInplaceUpdating,
+				},
+				{
+					name: "v3 container runs", kubelet: runImage("test:v3", "img-v3"),
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonSucceeded, wantMessage: msgSucceeded,
+					wantReady: metav1.ConditionTrue, wantReadyReason: agentsv1alpha1.SandboxReadyReasonPodReady,
+				},
+				{
+					name: "resize delivered", target: setResources(burstable("200m")),
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating,
+					wantReady:  metav1.ConditionFalse, wantReadyReason: agentsv1alpha1.SandboxReadyReasonInplaceUpdating,
+				},
+				{
+					name: "resize applied while v3 is reported as latest", kubelet: func(pod *corev1.Pod) {
+						runImage("test:latest", "img-v3")(pod)
+						applyResources(pod)
+					},
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonSucceeded, wantMessage: msgSucceeded,
+					wantReady: metav1.ConditionTrue, wantReadyReason: agentsv1alpha1.SandboxReadyReasonPodReady,
+				},
+			},
+		},
+		{
+			name: "consecutive targets both run under another tag of the image",
+			steps: []step{
+				{
+					name: "v2 delivered", target: setImage("test:v2"),
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating,
+					wantReady:  metav1.ConditionFalse, wantReadyReason: agentsv1alpha1.SandboxReadyReasonInplaceUpdating,
+				},
+				{
+					name: "v2 image runs as test:latest", kubelet: runImage("test:latest", "img-v2"),
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonSucceeded, wantMessage: msgSucceeded,
+					wantReady: metav1.ConditionTrue, wantReadyReason: agentsv1alpha1.SandboxReadyReasonPodReady,
+				},
+				{
+					name: "v3 delivered", target: setImage("test:v3"),
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating,
+					wantReady:  metav1.ConditionFalse, wantReadyReason: agentsv1alpha1.SandboxReadyReasonInplaceUpdating,
+				},
+				{
+					name: "v3 image runs as test:stable", kubelet: runImage("test:stable", "img-v3"),
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonSucceeded, wantMessage: msgSucceeded,
+					wantReady: metav1.ConditionTrue, wantReadyReason: agentsv1alpha1.SandboxReadyReasonPodReady,
+				},
+			},
+		},
+		{
+			name: "superseded image under another tag does not complete the update in a later round",
+			steps: []step{
+				{
+					name: "v2 delivered", target: setImage("test:v2"),
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating,
+					wantReady:  metav1.ConditionFalse, wantReadyReason: agentsv1alpha1.SandboxReadyReasonInplaceUpdating,
+				},
+				{
+					name: "v3 delivered before v2 runs", target: setImage("test:v3"),
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating,
+					wantReady:  metav1.ConditionFalse, wantReadyReason: agentsv1alpha1.SandboxReadyReasonInplaceUpdating,
+				},
+				{
+					name: "resize delivered while v2 runs as test:latest", kubelet: runImage("test:latest", "img-v2"), target: setResources(burstable("200m")),
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating,
+					wantReady:  metav1.ConditionFalse, wantReadyReason: agentsv1alpha1.SandboxReadyReasonInplaceUpdating,
+				},
+				{
+					name: "resize applied while v2 still runs", kubelet: applyResources,
+					wantUpdate: agentsv1alpha1.SandboxInplaceUpdateReasonInplaceUpdating,
+					wantReady:  metav1.ConditionFalse, wantReadyReason: agentsv1alpha1.SandboxReadyReasonInplaceUpdating,
 				},
 				{
 					name: "v3 container runs", kubelet: runImage("test:v3", "img-v3"),
