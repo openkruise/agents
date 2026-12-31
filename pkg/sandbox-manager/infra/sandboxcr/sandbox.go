@@ -86,7 +86,7 @@ func (s *Sandbox) GetOwner() string {
 }
 
 func (s *Sandbox) GetQuotaAllocationID() string {
-	return quotaLockStringOf(s.Sandbox)
+	return quotaAllocationIDOf(s.Sandbox)
 }
 
 func (s *Sandbox) GetRoute(ctx context.Context) (sandboxroute.Route, error) {

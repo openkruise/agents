@@ -91,6 +91,15 @@ linters:
               desc: "Keep Kubernetes clients in concrete Infra"
             - pkg: "sigs.k8s.io/controller-runtime"
               desc: "Keep Kubernetes clients and caches in concrete Infra"
+        sandbox-resource-neutral:
+          files: ["**/pkg/sandboxresource/*.go"]
+          deny:
+            - pkg: "k8s.io/"
+              desc: "Keep Kubernetes dependencies in backend-specific packages"
+            - pkg: "sigs.k8s.io/"
+              desc: "Keep Kubernetes dependencies in backend-specific packages"
+            - pkg: "github.com/openkruise/agents/api/v1alpha1"
+              desc: "Keep Sandbox CRD types out of the shared resource contract"
         controller-dependencies:
           files:
             - "**/cmd/agent-sandbox-controller/**"

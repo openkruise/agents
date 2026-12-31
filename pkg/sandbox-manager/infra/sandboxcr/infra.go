@@ -43,7 +43,7 @@ import (
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/sandboxid"
 	"github.com/openkruise/agents/pkg/sandboxobservation"
-	k8sresource "github.com/openkruise/agents/pkg/sandboxresource/kubernetes"
+	"github.com/openkruise/agents/pkg/sandboxresource/podresource"
 	"github.com/openkruise/agents/pkg/sandboxroute"
 	"github.com/openkruise/agents/pkg/sandboxtemplate"
 	"github.com/openkruise/agents/pkg/tracing"
@@ -494,7 +494,7 @@ func (i *Infra) templateInfoOf(ctx context.Context, tmpl *v1alpha1.SandboxSet) i
 	return infra.TemplateInfo{
 		Namespace:   tmpl.Namespace,
 		Name:        tmpl.Name,
-		Resources:   k8sresource.ResourceUnits(template),
+		Resources:   podresource.ResourceUnits(template),
 		CreatedAt:   tmpl.CreationTimestamp.Time,
 		Terminating: !tmpl.DeletionTimestamp.IsZero(),
 	}

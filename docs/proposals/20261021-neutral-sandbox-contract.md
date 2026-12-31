@@ -171,8 +171,9 @@ volume or a different owner. Unowned volumes remain readable.
 ## Backend access
 
 Manager keeps its Infra instance private. Neither the service API nor the
-neutral Infra contract exposes a backend cache. Only the OpenKruise backend,
-the independent controller and `pkg/sandbox-gateway/wake` may import
+neutral Infra contract exposes a backend cache. Code review checks that
+`GetInfra` and `GetCache` stay out of those interfaces. Only the OpenKruise
+backend, the independent controller and `pkg/sandbox-gateway/wake` may import
 `pkg/lifecycle/claim`, including in tests. Gateway wake reuses
 `claim.RefreshFromInformer` to reject replacements and retain a newer
 observation.
@@ -182,8 +183,9 @@ claims and clones use the `e2b` label. Independent SandboxClaim operations
 keep the `k8s` label. The neutral creation request carries no such label.
 
 Templates, instance views, admission and quota observations share the
-resource units defined in `pkg/sandboxresource`. OpenKruise uses
-`ResourceUnits` from `pkg/sandboxresource/kubernetes` to read each regular
+resource units defined in `pkg/sandboxresource`. Depguard keeps Kubernetes
+imports out of that root package. OpenKruise uses
+`ResourceUnits` from `pkg/sandboxresource/podresource` to read each regular
 container's requests and limits in millicores and bytes. Claim and clone pass the final units
 to the same admission callback after resource overrides and before persistence.
 E2B keeps separate template and instance display rules. Quota admission and

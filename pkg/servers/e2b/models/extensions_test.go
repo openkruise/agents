@@ -17,6 +17,7 @@ limitations under the License.
 package models
 
 import (
+	"encoding/json"
 	"net/http"
 	"testing"
 	"time"
@@ -31,6 +32,13 @@ import (
 
 	"github.com/openkruise/agents/api/v1alpha1"
 )
+
+func TestProtocolKeysMatchCRDConstants(t *testing.T) {
+	assert.Equal(t, v1alpha1.AnnotationCSIVolumeConfig, ExtensionKeyClaimWithCSIMount_MountConfig)
+	assert.Equal(t, v1alpha1.AnnotationReturnSandboxIP, ExtensionKeyReturnPodIP)
+	assert.Equal(t, v1alpha1.MetadataKeySecurityRules, ExtensionKeySecurityRules)
+	assert.Equal(t, v1alpha1.LabelSandboxClaimMethod, MetadataKeyClaimMethod)
+}
 
 func TestParseExtensions(t *testing.T) {
 	tests := []struct {
@@ -1028,6 +1036,14 @@ func TestParseExtensionForMultiCSIMount(t *testing.T) {
 			require.NoError(t, err)
 			assert.NotContains(t, req.Metadata, ExtensionKeyClaimWithCSIMount_MountConfig)
 			assert.Equal(t, tt.want, req.Extensions.CSIMount.MountConfigs)
+			if tt.want != nil {
+				var mounts []v1alpha1.CSIMountConfig
+				require.NoError(t, json.Unmarshal([]byte(tt.config), &mounts))
+				require.Len(t, mounts, len(tt.want))
+				for i, want := range tt.want {
+					assert.Equal(t, v1alpha1.CSIMountConfig(want), mounts[i])
+				}
+			}
 		})
 	}
 }

@@ -94,7 +94,7 @@ func (m *SandboxManager) releaseQuotaAfterDelete(ctx context.Context, sbx infra.
 	if allocationID == "" {
 		return
 	}
-	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sandboxresource.ReleaseTimeout)
+	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sandboxresource.AdmissionReleaseTimeout)
 	defer cancel()
 	if err := m.quota.Release(releaseCtx, quota.ReleaseRequest{User: user, LockString: allocationID}); err != nil {
 		klog.FromContext(releaseCtx).Error(err, "failed to release quota after accepted sandbox delete", "owner", user, "lockString", allocationID)

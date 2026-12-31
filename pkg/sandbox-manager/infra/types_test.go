@@ -18,6 +18,7 @@ package infra
 
 import (
 	"encoding/json"
+	"reflect"
 	"testing"
 	"time"
 
@@ -27,6 +28,26 @@ import (
 	"github.com/openkruise/agents/pkg/lifecycle"
 	"github.com/openkruise/agents/pkg/sandboxresource"
 )
+
+func TestQuotaSandboxSnapshotEqual(t *testing.T) {
+	snapshot := QuotaSandboxSnapshot{
+		Owner:        "owner",
+		AllocationID: "allocation",
+		Resources:    []sandboxresource.ResourceUnit{{Name: "main"}},
+		Live:         true,
+		Running:      true,
+	}
+	require.True(t, snapshot.Equal(snapshot))
+	for field := range reflect.TypeFor[QuotaSandboxSnapshot]().Fields() {
+		t.Run(field.Name, func(t *testing.T) {
+			changed := snapshot
+			value := reflect.ValueOf(&changed).Elem().FieldByIndex(field.Index)
+			require.False(t, value.IsZero(), "populate the fixture to test this field")
+			value.SetZero()
+			require.False(t, snapshot.Equal(changed))
+		})
+	}
+}
 
 func TestCreateSandboxOptionsJSON(t *testing.T) {
 	opts := CreateSandboxOptions{

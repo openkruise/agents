@@ -19,6 +19,7 @@ package infra
 import (
 	"context"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/openkruise/agents/pkg/sandboxresource"
@@ -42,6 +43,13 @@ type QuotaSandboxSnapshot struct {
 	Resources    []sandboxresource.ResourceUnit
 	Live         bool
 	Running      bool
+}
+
+// Equal reports whether the snapshots have identical quota-relevant state.
+func (s QuotaSandboxSnapshot) Equal(other QuotaSandboxSnapshot) bool {
+	return s.Owner == other.Owner && s.AllocationID == other.AllocationID &&
+		s.Live == other.Live && s.Running == other.Running &&
+		slices.Equal(s.Resources, other.Resources)
 }
 
 type QuotaSandboxEvent struct {

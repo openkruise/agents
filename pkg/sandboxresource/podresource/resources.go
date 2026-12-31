@@ -14,8 +14,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package kubernetes converts Pod templates to sandbox resource units.
-package kubernetes
+// Package podresource converts Pod templates to sandbox resource units.
+package podresource
 
 import (
 	"math"

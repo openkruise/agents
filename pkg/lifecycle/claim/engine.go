@@ -51,7 +51,7 @@ import (
 	"github.com/openkruise/agents/pkg/sandboxmetrics"
 	"github.com/openkruise/agents/pkg/sandboxobservation"
 	"github.com/openkruise/agents/pkg/sandboxresource"
-	k8sresource "github.com/openkruise/agents/pkg/sandboxresource/kubernetes"
+	"github.com/openkruise/agents/pkg/sandboxresource/podresource"
 	"github.com/openkruise/agents/pkg/sandboxstate"
 	"github.com/openkruise/agents/pkg/tracing"
 	"github.com/openkruise/agents/pkg/utils"
@@ -193,11 +193,27 @@ func unsupportedResourceNames(requests, limits corev1.ResourceList) []corev1.Res
 	return names
 }
 
+// AcquireAdmission reserves resources before persisting a claim or clone.
+// If the context is canceled after acquisition, it releases the reservation.
+func AcquireAdmission(ctx context.Context, admission *sandboxresource.SandboxAdmission, lockString string, template *corev1.PodTemplateSpec) error {
+	if admission != nil && admission.Acquire != nil {
+		if err := admission.Acquire(ctx, lockString, podresource.ResourceUnits(template)); err != nil {
+			klog.FromContext(ctx).Error(err, "failed to acquire sandbox admission", "lockString", lockString)
+			return err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		ReleaseAdmission(ctx, admission, lockString)
+		return err
+	}
+	return nil
+}
+
 func ReleaseAdmission(ctx context.Context, admission *sandboxresource.SandboxAdmission, lockString string) {
 	if admission == nil || admission.Acquire == nil || admission.Release == nil || lockString == "" {
 		return
 	}
-	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sandboxresource.ReleaseTimeout)
+	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sandboxresource.AdmissionReleaseTimeout)
 	defer cancel()
 	if err := admission.Release(releaseCtx, lockString); err != nil {
 		klog.FromContext(releaseCtx).Error(err, "failed to release sandbox admission", "lockString", lockString)
@@ -369,14 +385,7 @@ func acquireClaimWorker(ctx context.Context, claimLockChannel chan struct{}) (fu
 func lockPickedSandbox(ctx context.Context, sbx *Sandbox, lockType LockType, opts Options, lockString string,
 	cache infracache.Provider) error {
 	log := klog.FromContext(ctx)
-	if admission := opts.Admission; admission != nil && admission.Acquire != nil {
-		if err := admission.Acquire(ctx, lockString, k8sresource.ResourceUnits(sbx.Spec.Template)); err != nil {
-			log.Error(err, "failed to acquire sandbox admission", "lockString", lockString)
-			return err
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		ReleaseAdmission(ctx, opts.Admission, lockString)
+	if err := AcquireAdmission(ctx, opts.Admission, lockString, sbx.Spec.Template); err != nil {
 		return err
 	}
 

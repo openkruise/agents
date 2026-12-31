@@ -46,7 +46,6 @@ import (
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/sandboxid"
-	k8sresource "github.com/openkruise/agents/pkg/sandboxresource/kubernetes"
 	"github.com/openkruise/agents/pkg/sandboxtemplate"
 	"github.com/openkruise/agents/pkg/templatebuild"
 	"github.com/openkruise/agents/pkg/tracing"
@@ -157,14 +156,7 @@ func (i *Infra) tryCloneSandbox(ctx context.Context, opts createOptions,
 	}
 	lockString := utils.NewLockString()
 	admission := opts.Admission
-	if admission != nil && admission.Acquire != nil {
-		if err := admission.Acquire(ctx, lockString, k8sresource.ResourceUnits(sbx.Spec.Template)); err != nil {
-			log.Error(err, "failed to acquire sandbox admission", "lockString", lockString)
-			return nil, metrics, err
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		claim.ReleaseAdmission(ctx, admission, lockString)
+	if err := claim.AcquireAdmission(klog.NewContext(ctx, log), admission, lockString, sbx.Spec.Template); err != nil {
 		return nil, metrics, err
 	}
 	utils.LockSandbox(sbx.Sandbox, lockString, opts.User)

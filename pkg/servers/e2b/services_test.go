@@ -1982,8 +1982,8 @@ func assertShortQuotaRequestReleaseDeadline(t *testing.T, ctx context.Context) {
 	require.True(t, ok, "release should use a bounded context")
 	remaining := time.Until(deadline)
 	require.Greater(t, remaining, time.Duration(0), "release deadline should not already be expired")
-	require.LessOrEqual(t, remaining, sandboxresource.ReleaseTimeout+50*time.Millisecond)
-	assert.Less(t, sandboxresource.ReleaseTimeout, time.Second)
+	require.LessOrEqual(t, remaining, sandboxresource.AdmissionReleaseTimeout+50*time.Millisecond)
+	assert.Less(t, sandboxresource.AdmissionReleaseTimeout, time.Second)
 }
 
 func TestDeleteSandbox_ReleaseErrorsStillReturnAcceptedDelete(t *testing.T) {

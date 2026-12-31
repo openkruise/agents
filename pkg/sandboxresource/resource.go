@@ -44,5 +44,5 @@ type SandboxAdmission struct {
 	Release func(ctx context.Context, allocationID string) error
 }
 
-// ReleaseTimeout bounds quota release after a failed attempt or an accepted delete.
-const ReleaseTimeout = 250 * time.Millisecond
+// AdmissionReleaseTimeout bounds quota release after a failed attempt or an accepted delete.
+const AdmissionReleaseTimeout = 250 * time.Millisecond
