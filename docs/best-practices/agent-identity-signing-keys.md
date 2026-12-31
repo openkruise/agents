@@ -1,8 +1,7 @@
 # Best Practice: Signing Keys for the Agent Identity Provider
 
 This document covers the signing key the agent identity provider uses to mint agent tokens: how to
-generate one the provider accepts, how its key ID is derived, and how to rotate it without
-invalidating tokens that are still in use.
+generate one the provider accepts, how its key ID is derived, and what changes when it is replaced.
 
 A sandbox opts into the identity path by setting the `security.agents.kruise.io/agent-name`
 annotation. Once it does, the path fails closed: if the identity provider cannot mint a token, the
@@ -107,42 +106,13 @@ reachable address, not the address the pod binds to.
 Only public key material is ever published. If a `d` field or any other private parameter appears in
 the JWKS output, stop and treat it as an incident.
 
-## Step 4: Rotate the key
+## Step 4: Replace the key
 
-A rotation has to overlap. A verifier that has already fetched the key set does not necessarily
-refetch it on seeing an unknown `kid`, and tokens signed by the old key stay valid until they
-expire. Replacing the key in one step therefore rejects traffic that was perfectly valid when it was
-issued.
-
-Rotate in three stages. `--signing-key-file` names the key that signs, and
-`--retained-signing-key-file`, which can be repeated, names keys that are published without
-signing:
-
-1. **Publish the new key alongside the old one.** Generate it, add it to the Secret, and pass it as
-   `--retained-signing-key-file`. Both keys now appear in the JWKS; the old one still signs.
-2. **Switch signing to the new key.** Point `--signing-key-file` at it and pass the old one as
-   `--retained-signing-key-file` instead. New tokens carry the new `kid`. Tokens already in
-   circulation still verify, because their key is still published.
-3. **Drop the old key** once every token signed by it has expired, by removing it from
-   `--retained-signing-key-file`. Wait at least one token lifetime after stage 2 before doing this.
-
-A retained key only verifies, so from stage 2 onwards the old private key is no longer needed.
-Retain its public half instead and destroy the private key, which leaves nothing behind that could
-mint another token under the old `kid`:
-
-```bash
-openssl pkey -in old-signing.key -pubout -out old-signing.pub
-```
-
-The provider reads a public key in this form, or any private key it accepts for signing, and derives
-the same `kid` from either.
-
-Shortening stage 3 is the lever for an emergency. Dropping a key immediately invalidates every
-outstanding token signed by it, which is the only way to revoke tokens in bulk: the provider
-maintains no revocation list, so a leaked token is otherwise valid until it expires.
-
-That trade-off is deliberate. A revocation list would mean a lookup on every verification, which is
-the cost a signed token exists to avoid. Keep token lifetimes short instead.
+The provider loads one signing key from `--signing-key-file` at startup and publishes only its public
+key in JWKS. After the provider restarts with a replacement key, tokens signed with the old key no
+longer verify against the new JWKS, even if they have not expired. Verifiers that cache JWKS must
+refresh it before they can accept tokens signed with the new key. The gateway loads JWKS at startup,
+so it must be rolled after the new key is published.
 
 ## Step 5: Verify a minted token
 
@@ -172,7 +142,6 @@ accept either one wherever it expects the other. Those two claims are what keeps
 |---|---|
 | Provider refuses to start, complaining about the key | Unsupported key type, an unsupported ECDSA curve, or an RSA key below 2048 bits |
 | Provider refuses to start, complaining about the issuer URL | The issuer URL must be an absolute `https://` URL |
-| Verifier rejects tokens after a rotation | The old key was dropped before its tokens expired; re-add it as retained |
-| Provider refuses to start with a duplicate key ID | A retained key is the signing key itself, or is named twice; point `--signing-key-file` at the new key |
+| Verifier rejects tokens after a key replacement | Tokens signed with the old key need to be reissued, or the verifier still has the old JWKS cached |
 | Verifier rejects every token with an issuer mismatch | The configured issuer URL is not how callers actually reach the provider |
 | `nbf` rejections on some replicas | Clock skew between the provider and the verifier beyond the verifier's tolerance |

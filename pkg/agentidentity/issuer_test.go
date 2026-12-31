@@ -100,9 +100,8 @@ func writeServingPair(t *testing.T) (certFile, keyFile string) {
 	return certFile, keyFile
 }
 
-// TestAddIssuer covers the configuration contract. The cases that matter are
-// the refusals: issuance is opt-in, and once opted in it must not come up
-// without TLS, because the JWKS decides which keys every verifier trusts.
+// TestAddIssuer covers the configuration contract. Startup requires a signing
+// key and TLS, because the JWKS decides which keys every verifier trusts.
 func TestAddIssuer(t *testing.T) {
 	signingKey := writeSigningKey(t)
 	certFile, keyFile := writeServingPair(t)
@@ -114,14 +113,28 @@ func TestAddIssuer(t *testing.T) {
 		// withoutBindingCRD runs against a cluster with no AgentRoleBinding
 		// mapping, where the exchange handler's field index cannot exist.
 		withoutBindingCRD bool
-		// wantIssuer expects issuance to be enabled.
-		wantIssuer bool
-		wantErr    string
+		wantErr           string
 	}{
 		{
-			name:       "no signing key leaves issuance disabled",
-			cfg:        IssuerConfig{},
-			wantIssuer: false,
+			name:    "an empty signing key path is refused",
+			cfg:     IssuerConfig{PodNamespace: "sandbox-system"},
+			wantErr: "--signing-key-file is required",
+		},
+		{
+			name: "credential encryption keys without a signing key are refused",
+			cfg: IssuerConfig{
+				UserInfoKeyring:   userInfoKeys,
+				CredentialKeyring: userInfoKeys,
+			},
+			wantErr: "--signing-key-file is required",
+		},
+		{
+			name: "credential encryption keys without userinfo keys are refused",
+			cfg: IssuerConfig{
+				SigningKeyFile:    signingKey,
+				CredentialKeyring: userInfoKeys,
+			},
+			wantErr: "GitHub delegation requires principal token issuance",
 		},
 		{
 			name: "a signing key without TLS is refused",
@@ -170,30 +183,6 @@ func TestAddIssuer(t *testing.T) {
 			wantErr: "load signing key",
 		},
 		{
-			name: "a missing retained key file is refused",
-			cfg: IssuerConfig{
-				IssuerURL:               "https://issuer.test",
-				SigningKeyFile:          signingKey,
-				RetainedSigningKeyFiles: []string{filepath.Join(t.TempDir(), "absent.key")},
-				TLSCertFile:             certFile,
-				TLSKeyFile:              keyFile,
-			},
-			wantErr: "load retained signing key",
-		},
-		{
-			// A rotation that moved the key into the retained list without
-			// pointing --signing-key-file at the new one.
-			name: "retaining the signing key itself is refused",
-			cfg: IssuerConfig{
-				IssuerURL:               "https://issuer.test",
-				SigningKeyFile:          signingKey,
-				RetainedSigningKeyFiles: []string{signingKey},
-				TLSCertFile:             certFile,
-				TLSKeyFile:              keyFile,
-			},
-			wantErr: "duplicate key ID",
-		},
-		{
 			name: "a missing certificate fails startup rather than every handshake",
 			cfg: IssuerConfig{
 				IssuerURL:      "https://issuer.test",
@@ -228,7 +217,6 @@ func TestAddIssuer(t *testing.T) {
 				BindAddress:    "127.0.0.1:0",
 			},
 			withoutBindingCRD: true,
-			wantIssuer:        true,
 		},
 		{
 			name: "a full configuration enables issuance",
@@ -239,7 +227,6 @@ func TestAddIssuer(t *testing.T) {
 				TLSKeyFile:     keyFile,
 				BindAddress:    "127.0.0.1:0",
 			},
-			wantIssuer: true,
 		},
 	}
 
@@ -270,11 +257,8 @@ func TestAddIssuer(t *testing.T) {
 			if err != nil {
 				t.Fatalf("AddIssuer: unexpected error: %v", err)
 			}
-			if tt.wantIssuer && issuer == nil {
-				t.Error("expected issuance to be enabled, got a nil issuer")
-			}
-			if !tt.wantIssuer && issuer != nil {
-				t.Error("expected issuance to be disabled, got an issuer")
+			if issuer == nil {
+				t.Error("AddIssuer returned no issuer")
 			}
 		})
 	}
@@ -331,60 +315,6 @@ func TestAddIssuerWiresTheUserInfoKeyring(t *testing.T) {
 		Agent: jwtissuer.AgentBinding{Namespace: "team-a", AgentIdentityName: "checkout-agent", SandboxUID: "sbx-1"},
 	}, 0); err != nil {
 		t.Errorf("IssuePrincipalToken with a configured keyring: %v", err)
-	}
-}
-
-// TestAddIssuerPublishesRetainedKeys covers what --retained-signing-key-file
-// is for: the retained key, given as its public half alone, appears in the
-// JWKS beside the signing key, so tokens it signed before a rotation keep
-// verifying.
-func TestAddIssuerPublishesRetainedKeys(t *testing.T) {
-	signingKey := writeSigningKey(t)
-	certFile, keyFile := writeServingPair(t)
-
-	previous, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatalf("generate the previous key: %v", err)
-	}
-	der, err := x509.MarshalPKIXPublicKey(previous.Public())
-	if err != nil {
-		t.Fatalf("marshal the previous public key: %v", err)
-	}
-	retainedFile := filepath.Join(t.TempDir(), "previous.pub")
-	if err := os.WriteFile(retainedFile, pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}), 0o600); err != nil {
-		t.Fatalf("write the retained key: %v", err)
-	}
-	previousID, err := jwtissuer.ThumbprintKeyID(previous.Public())
-	if err != nil {
-		t.Fatalf("derive the previous kid: %v", err)
-	}
-	active, err := jwtissuer.LoadSigningKeyFromFile(signingKey)
-	if err != nil {
-		t.Fatalf("load the signing key: %v", err)
-	}
-
-	issuer, err := AddIssuer(newTestManager(t), IssuerConfig{
-		IssuerURL:               "https://issuer.test",
-		SigningKeyFile:          signingKey,
-		RetainedSigningKeyFiles: []string{retainedFile},
-		TLSCertFile:             certFile,
-		TLSKeyFile:              keyFile,
-		BindAddress:             "127.0.0.1:0",
-	})
-	if err != nil {
-		t.Fatalf("AddIssuer: %v", err)
-	}
-	keySet, err := issuer.PublicKeySet()
-	if err != nil {
-		t.Fatalf("PublicKeySet: %v", err)
-	}
-	published := map[string]bool{}
-	for _, key := range keySet.Keys {
-		published[key.KeyID] = true
-	}
-	if len(keySet.Keys) != 2 || !published[active.KeyID] || !published[previousID] {
-		t.Errorf("published kids %v, want the signing key %q and the retained key %q",
-			published, active.KeyID, previousID)
 	}
 }
 

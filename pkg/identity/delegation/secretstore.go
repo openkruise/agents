@@ -98,7 +98,6 @@ const delegationMetadataKey = "metadata"
 // namePrefix keeps the two kinds apart in the namespace and makes a stray
 // record recognisable.
 const (
-	sessionNamePrefix    = "oauth-session-"
 	pendingNamePrefix    = "oauth-pending-"
 	delegationNamePrefix = "user-delegation-"
 )
@@ -119,9 +118,8 @@ const (
 // alongside these, because a key reachable by the same RBAC grant as the
 // ciphertext protects nothing.
 //
-// The namespace is a deployment decision rather than a property of a record:
-// sessions and delegations are kept together in sandbox-system so one RBAC
-// rule covers them.
+// The storage namespace is shared by sessions and delegations and is separate
+// from the business namespace used to identify each record.
 type secretStore struct {
 	client    client.Client
 	keyring   *aead.Keyring
@@ -173,10 +171,7 @@ func newSecretStore(c client.Client, keyring *aead.Keyring, namespace string) (s
 	return secretStore{client: c, keyring: keyring, namespace: namespace}, nil
 }
 
-var (
-	_ SessionStore    = (*SecretSessionStore)(nil)
-	_ DelegationStore = (*SecretDelegationStore)(nil)
-)
+var _ DelegationStore = (*SecretDelegationStore)(nil)
 
 // expiresAtAnnotation holds a session's expiry in plaintext RFC3339, so a
 // sweep can decide whether a session is still live without opening the
@@ -243,18 +238,9 @@ type delegationPayload struct {
 	UpdatedAt            time.Time `json:"updatedAt"`
 }
 
-// SessionSecretName is the Secret name for a session key.
-//
-// Derived rather than composed, because a state digest is mixed-case
-// base64url, which a Secret name does not allow. The parts are
-// length-prefixed before hashing for the same reason DelegationSecretName's
-// are: concatenation would let two different addresses collide, and a
-// collision here means one session overwriting another.
+// SessionSecretName is the Secret name for a pending authorization slot.
 func SessionSecretName(key SessionKey) string {
-	if key.Slot != "" {
-		return pendingNamePrefix + key.Slot
-	}
-	return sessionNamePrefix + digestOf(key.Namespace, key.StateDigest)
+	return pendingNamePrefix + key.Slot
 }
 
 // DelegationSecretName is the Secret name for a delegation key.
@@ -344,14 +330,9 @@ func safeLabelValue(name string) string {
 
 // sessionContext is the associated data a session is sealed under.
 //
-// Binding the address into the seal is what stops a record being moved: a
-// session Secret copied to another namespace, or relabelled for another state,
-// fails to open rather than decrypting into a session that looks legitimate.
+// The seal binds the record to its business namespace and pending slot.
 func sessionContext(key SessionKey) []string {
-	if key.Slot != "" {
-		return []string{"pending-session-v2", key.Namespace, SessionSecretName(key)}
-	}
-	return []string{"session", key.Namespace, key.StateDigest}
+	return []string{"pending-session-v2", key.Namespace, SessionSecretName(key)}
 }
 
 // delegationContext is the associated data a delegation is sealed under, for
@@ -400,16 +381,6 @@ func sessionToPayload(session *Session) sessionPayload {
 	}
 }
 
-func (s *SecretSessionStore) Create(ctx context.Context, session *Session) error {
-	if err := validateSessionKey(session.Key); err != nil {
-		return err
-	}
-	if session.Key.Slot != "" {
-		return fmt.Errorf("delegation: use AcquirePending for a stable slot")
-	}
-	return s.writeSession(ctx, session, "", "")
-}
-
 func (s *SecretSessionStore) writeSession(ctx context.Context, session *Session, version string, uid types.UID) error {
 	sealed, err := s.seal(sessionToPayload(session), sessionContext(session.Key)...)
 	if err != nil {
@@ -454,16 +425,9 @@ func (s *SecretSessionStore) writeSession(ctx context.Context, session *Session,
 	return nil
 }
 
-// ResolveStateDigest finds the SessionKey for a session addressed only by its
-// state digest, with no namespace.
-//
-// This is what the OAuth callback needs: section 7.5 gives it nothing but
-// code, state and error, so by the time it runs, the only thing it can
-// compute from the request is the state's digest, never the namespace half of
-// a SessionKey. Every other method on this store takes a full SessionKey
-// because computing SessionSecretName needs both halves; this is the one way
-// to recover the half the callback was not given. The labels Create writes on
-// every session are what make the lookup possible.
+// ResolveStateDigest recovers the business namespace and pending slot for a
+// callback that only has the state digest. The digest label is an index;
+// readSession checks it against the sealed payload before use.
 func (s *SecretSessionStore) ResolveStateDigest(ctx context.Context, digest string) (SessionKey, error) {
 	if digest == "" {
 		return SessionKey{}, fmt.Errorf("delegation: state digest must not be empty")
@@ -477,26 +441,23 @@ func (s *SecretSessionStore) ResolveStateDigest(ctx context.Context, digest stri
 		return SessionKey{}, fmt.Errorf("delegation: list sessions by state digest: %w", err)
 	}
 
-	switch len(candidates.Items) {
-	case 0:
-		return SessionKey{}, ErrNotFound
-	case 1:
-		namespace := candidates.Items[0].Labels[LabelSessionNamespace]
-		name := candidates.Items[0].Name
-		key := SessionKey{Namespace: namespace, StateDigest: digest}
-		if slot, ok := strings.CutPrefix(name, pendingNamePrefix); ok {
-			if slot == "" {
-				return SessionKey{}, ErrNotFound
-			}
-			key.Slot = slot
+	var key SessionKey
+	for i := range candidates.Items {
+		item := &candidates.Items[i]
+		slot, ok := strings.CutPrefix(item.Name, pendingNamePrefix)
+		namespace := item.Labels[LabelSessionNamespace]
+		if !ok || slot == "" || namespace == "" {
+			continue
 		}
-		if name != SessionSecretName(key) {
-			return SessionKey{}, ErrNotFound
+		if key.Slot != "" {
+			return SessionKey{}, fmt.Errorf("delegation: found multiple pending sessions for state digest")
 		}
-		return key, nil
-	default:
-		return SessionKey{}, fmt.Errorf("delegation: expected one session for state digest, got %d", len(candidates.Items))
+		key = SessionKey{Namespace: namespace, StateDigest: digest, Slot: slot}
 	}
+	if key.Slot == "" {
+		return SessionKey{}, ErrNotFound
+	}
+	return key, nil
 }
 
 func (s *SecretSessionStore) Get(ctx context.Context, key SessionKey) (*Session, error) {
@@ -510,14 +471,8 @@ func (s *SecretSessionStore) Get(ctx context.Context, key SessionKey) (*Session,
 	return sessionFrom(key, secret.ResourceVersion, payload), nil
 }
 
-func (s *SecretSessionStore) BeginExchange(ctx context.Context, key SessionKey, now time.Time) (*Session, error) {
-	if key.Slot != "" {
-		return nil, ErrNotPending
-	}
-	return s.beginExchange(ctx, key, now, "", "")
-}
-
-// BeginCallbackExchange claims the exact direct-callback attempt that the caller validated.
+// BeginCallbackExchange atomically claims the exact direct-callback attempt
+// that the caller validated. Only the winning callback may exchange its code.
 func (s *SecretSessionStore) BeginCallbackExchange(ctx context.Context, key SessionKey, version string, now time.Time) (*Session, error) {
 	if key.Slot == "" || key.StateDigest == "" || version == "" {
 		return nil, ErrNotPending
@@ -542,11 +497,9 @@ func (s *SecretSessionStore) beginExchange(ctx context.Context, key SessionKey, 
 	if SessionStatus(payload.Status) != StatusPending {
 		return nil, ErrNotPending
 	}
-	if key.Slot != "" {
-		if secret.ResourceVersion != version || payload.DirectCallback != (browserProof == "") ||
-			(!payload.DirectCallback && !authzcode.StateDigest(payload.BrowserDigest).Matches(authzcode.State(browserProof))) {
-			return nil, ErrNotPending
-		}
+	if secret.ResourceVersion != version || payload.DirectCallback != (browserProof == "") ||
+		(!payload.DirectCallback && !authzcode.StateDigest(payload.BrowserDigest).Matches(authzcode.State(browserProof))) {
+		return nil, ErrNotPending
 	}
 
 	payload.Status = string(StatusExchanging)
@@ -572,6 +525,8 @@ func (s *SecretSessionStore) beginExchange(ctx context.Context, key SessionKey, 
 	return sessionFrom(key, secret.ResourceVersion, payload), nil
 }
 
+// Finish deletes the claimed session using its version and reports the terminal
+// outcome on the session without persisting it.
 func (s *SecretSessionStore) Finish(ctx context.Context, session *Session, status SessionStatus) error {
 	if status != StatusCompleted && status != StatusFailed {
 		return fmt.Errorf("delegation: %q is not a terminal session status", status)
@@ -579,13 +534,9 @@ func (s *SecretSessionStore) Finish(ctx context.Context, session *Session, statu
 	if err := validateSessionKey(session.Key); err != nil {
 		return err
 	}
-	// Finish is meant to take the Session BeginExchange just returned, so an
-	// empty Version means the caller skipped it. Falling back to an
-	// unconditional write here would let a caller carrying only a Key move any
-	// session straight to a terminal status, bypassing both the CAS contract
-	// this interface declares and BeginExchange's single-use check entirely.
+	// A caller holding only a key must not bypass the exchange claim.
 	if session.Version == "" {
-		return fmt.Errorf("delegation: finish session: a version is required; call BeginExchange first")
+		return fmt.Errorf("delegation: finish session: the exchange claim version is required")
 	}
 
 	secret, payload, err := s.readSession(ctx, session.Key)
@@ -593,7 +544,7 @@ func (s *SecretSessionStore) Finish(ctx context.Context, session *Session, statu
 		return err
 	}
 	// The status guard below is only trustworthy when this read landed on
-	// exactly the version BeginExchange wrote. A client backed by an informer
+	// exactly the version BeginCallbackExchange wrote. A client backed by an informer
 	// cache can still be serving the pre-exchange Secret here, which would
 	// show Pending even though the exchange already happened; failing that
 	// case closed with ErrNotPending would make a completed session
@@ -604,7 +555,7 @@ func (s *SecretSessionStore) Finish(ctx context.Context, session *Session, statu
 	}
 	// Section 6.4's state machine only allows Exchanging -> Completed/Failed.
 	// Without this, a Pending session could be finished directly and never
-	// pass through the single-use check BeginExchange performs.
+	// pass through the single-use check BeginCallbackExchange performs.
 	if SessionStatus(payload.Status) != StatusExchanging {
 		return ErrNotPending
 	}
@@ -635,39 +586,12 @@ func (s *SecretSessionStore) Finish(ctx context.Context, session *Session, statu
 	return nil
 }
 
-func (s *SecretSessionStore) Delete(ctx context.Context, key SessionKey) error {
-	if err := validateSessionKey(key); err != nil {
-		return err
-	}
-	secret := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{Name: SessionSecretName(key), Namespace: s.namespace},
-	}
-	var opts []client.DeleteOption
-	if key.Slot != "" {
-		var err error
-		secret, _, err = s.readSession(ctx, key)
-		if errors.Is(err, ErrNotFound) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		opts = append(opts, client.Preconditions{UID: &secret.UID, ResourceVersion: &secret.ResourceVersion})
-	}
-	if err := client.IgnoreNotFound(s.client.Delete(ctx, secret, opts...)); err != nil {
-		return fmt.Errorf("delegation: delete session: %w", err)
-	}
-	return nil
-}
-
 // SweepExpiredSessions deletes session Secrets whose window has closed.
 //
 // Finish deletes every session that reaches it, so this is for the ones that
 // never do. An authorization a user starts and abandons, closing the page or
-// simply walking away, stays Pending forever, and one whose callback crashed
-// between BeginExchange and Finish stays Exchanging; without this, the count
-// of oauth-session Secrets would grow with every such attempt. A single sweep
-// over expiresAt reclaims both, once their window has passed.
+// simply walking away, stays Pending, and one whose callback crashed after
+// claiming the session stays Exchanging. The sweep reclaims both after expiry.
 //
 // The expiry is read from the plaintext annotation rather than decrypted from
 // each payload, so sweeping needs no key and scales with the number of
@@ -723,16 +647,14 @@ func (s *SecretSessionStore) readSession(ctx context.Context, key SessionKey) (*
 	if err := s.open(secret.Data[payloadKey], &payload, sessionContext(key)...); err != nil {
 		return nil, sessionPayload{}, err
 	}
-	if key.Slot != "" && key.StateDigest != "" && payload.StateDigest != key.StateDigest {
+	if key.StateDigest != "" && payload.StateDigest != key.StateDigest {
 		return nil, sessionPayload{}, ErrNotFound
 	}
 	return secret, payload, nil
 }
 
 func sessionFrom(key SessionKey, version string, payload sessionPayload) *Session {
-	if key.Slot != "" {
-		key.StateDigest = payload.StateDigest
-	}
+	key.StateDigest = payload.StateDigest
 	return &Session{
 		Key:                key,
 		Verifier:           payload.Verifier,
@@ -1040,9 +962,10 @@ func validateSessionKey(key SessionKey) error {
 		return fmt.Errorf("delegation: session namespace must not be empty")
 	}
 	if key.StateDigest == "" {
-		// An empty digest would name the same Secret for every session in a
-		// namespace, so the first callback would find somebody else's.
 		return fmt.Errorf("delegation: session state digest must not be empty")
+	}
+	if key.Slot == "" {
+		return fmt.Errorf("delegation: pending session slot must not be empty")
 	}
 	return nil
 }

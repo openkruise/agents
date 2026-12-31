@@ -103,8 +103,7 @@ var (
 
 // SessionKey addresses one authorization round trip.
 //
-// A callback looks a session up by the digest of its state. Stable sessions
-// also carry the address of the pending slot they occupy.
+// A callback looks a session up by its state digest to recover the pending slot.
 type SessionKey struct {
 	// Namespace the session belongs to.
 	Namespace string
@@ -271,47 +270,6 @@ func (d Delegation) String() string {
 // Session.GoString.
 func (d Delegation) GoString() string {
 	return "delegation.Delegation(" + d.String() + ")"
-}
-
-// SessionStore holds authorization sessions.
-//
-// The atomicity of BeginExchange is the reason this is an interface rather than
-// a map: a second backend may keep sessions anywhere, but it must make that one
-// transition indivisible or a replayed callback redeems the code twice.
-type SessionStore interface {
-	// Create stores a new Pending session. It fails with ErrConflict if a
-	// session already exists at that address, so a repeated state cannot
-	// silently overwrite one already in flight.
-	Create(ctx context.Context, session *Session) error
-
-	// Get returns the session at key, or ErrNotFound.
-	Get(ctx context.Context, key SessionKey) (*Session, error)
-
-	// BeginExchange atomically moves a Pending session to Exchanging and
-	// returns it as it now stands.
-	//
-	// It returns ErrNotPending when the session was already claimed,
-	// ErrNotFound once it has finished (Finish deletes it), and ErrExpired when
-	// its window closed. Expiry is reported before the status so a late
-	// callback carrying a correct state learns nothing about whether that
-	// state was ever pending.
-	//
-	// This is the single-use enforcement point: a caller may contact the
-	// provider's token endpoint only after this returns nil.
-	BeginExchange(ctx context.Context, key SessionKey, now time.Time) (*Session, error)
-
-	// Finish ends a session being exchanged, with outcome Completed or Failed;
-	// nothing else is accepted. The session is deleted, conditioned on the
-	// Version the caller holds, which must be the one BeginExchange returned:
-	// a stale copy gets ErrConflict and removes nothing. Nothing reads a
-	// finished session, so its outcome is reported back on session.Status
-	// rather than stored.
-	Finish(ctx context.Context, session *Session, status SessionStatus) error
-
-	// Delete removes a session. Absence is not an error, because a caller
-	// cleaning up after a failure should not have to care whether something
-	// else got there first.
-	Delete(ctx context.Context, key SessionKey) error
 }
 
 // DelegationStore holds standing user authorizations.

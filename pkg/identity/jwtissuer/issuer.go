@@ -105,19 +105,6 @@ type SigningKey struct {
 	PrivateKey crypto.Signer
 }
 
-// VerificationKey is a public key published in the JWKS but no longer used for
-// signing. Retaining the previous key here is what makes rotation safe.
-//
-// As the gateway behaves today it snapshots the JWKS once at startup and never
-// refetches, so a new key must be published and rolled out before it signs
-// anything. If the verifier gains a refresh, retention stops being the only
-// thing preventing a fleet of 401s and becomes a window for verifiers that have
-// not refreshed yet. Retaining the previous key is correct under both.
-type VerificationKey struct {
-	KeyID     string
-	PublicKey crypto.PublicKey
-}
-
 // SandboxBinding identifies the sandbox a token is minted for. The gateway
 // compares these against the route it selected, so a token for one sandbox
 // cannot be replayed against another.
@@ -125,9 +112,7 @@ type VerificationKey struct {
 // Tokens carry no jti. They are short-lived bearer tokens bound to a single
 // sandbox, and a jti would only be useful alongside a revocation store that
 // nothing here maintains. The trade is that a leaked token stays valid for the
-// rest of its lifetime; shortening the lifetime is the lever, or rotating the
-// signing key and dropping the retained one to invalidate every outstanding
-// token at once.
+// rest of its lifetime. Shorter lifetimes limit that exposure.
 type SandboxBinding struct {
 	SandboxID  string
 	SandboxUID string
@@ -150,10 +135,8 @@ type Issuer struct {
 	userInfoKeys *aead.Keyring
 	agentEnvKeys *aead.Keyring
 
-	active   SigningKey
-	retained []VerificationKey
-
-	now func() time.Time
+	active SigningKey
+	now    func() time.Time
 }
 
 // Option adjusts an Issuer at construction time.
@@ -181,13 +164,6 @@ func WithPrincipalTokenLifetime(lifetime time.Duration) Option {
 // publish that identity to every holder of the token.
 func WithUserInfoKeyring(keyring *aead.Keyring) Option {
 	return func(i *Issuer) { i.userInfoKeys = keyring }
-}
-
-// WithRetainedKeys publishes additional public keys that are no longer used for
-// signing. Use this during a rotation overlap window so verifiers holding an
-// older JWKS snapshot still accept tokens signed by the previous key.
-func WithRetainedKeys(keys ...VerificationKey) Option {
-	return func(i *Issuer) { i.retained = append(i.retained, keys...) }
 }
 
 // withClock overrides the time source. Tests use it to mint tokens outside the
@@ -235,27 +211,7 @@ func New(issuerURL string, active SigningKey, opts ...Option) (*Issuer, error) {
 		// exp equals its iat.
 		return nil, fmt.Errorf("principal token lifetime must be positive")
 	}
-	if err := issuer.validateRetainedKeys(); err != nil {
-		return nil, err
-	}
 	return issuer, nil
-}
-
-func (i *Issuer) validateRetainedKeys() error {
-	seen := map[string]struct{}{i.active.KeyID: {}}
-	for _, key := range i.retained {
-		if key.KeyID == "" {
-			return fmt.Errorf("retained key ID must not be empty")
-		}
-		if _, exists := seen[key.KeyID]; exists {
-			return fmt.Errorf("duplicate key ID %q", key.KeyID)
-		}
-		if _, err := signatureAlgorithmFor(key.PublicKey); err != nil {
-			return fmt.Errorf("retained key %q: %w", key.KeyID, err)
-		}
-		seen[key.KeyID] = struct{}{}
-	}
-	return nil
 }
 
 // IssueTrafficAccessToken mints a token binding subject to a single sandbox and
@@ -577,12 +533,12 @@ var agentTokenSignatureAlgorithms = []jose.SignatureAlgorithm{
 	jose.RS256, jose.ES256, jose.ES384, jose.ES512, jose.EdDSA,
 }
 
-// VerifyAgentToken verifies a raw agent token against this issuer's own active
-// and retained keys and returns its claims.
+// VerifyAgentToken verifies a raw agent token against this issuer's signing
+// public key and returns its claims.
 //
 // Unlike oidc.Verifier, which checks a traffic access token against a JWKS
-// snapshot fetched from a separate issuer, this checks a token against the
-// very keys this process signs with: the identity provider is both the
+// snapshot fetched from a separate issuer, this uses the public half of the
+// key this process signs with: the identity provider is both the
 // issuer and the only intended verifier of an agent token, per
 // AgentTokenAudience, so no network fetch is involved.
 func (i *Issuer) VerifyAgentToken(rawJWT string) (*AgentTokenClaims, error) {
@@ -629,9 +585,9 @@ func (i *Issuer) verifyOwnToken(rawJWT, kind string, claims ...any) error {
 		return fmt.Errorf("%s token exceeds maximum size of %d bytes", kind, maxAgentTokenSize)
 	}
 
-	keySet, err := i.PublicKeySet()
+	key, err := i.signingPublicJWK()
 	if err != nil {
-		return fmt.Errorf("build key set: %w", err)
+		return fmt.Errorf("build signing public key: %w", err)
 	}
 	token, err := jwt.ParseSigned(rawJWT, agentTokenSignatureAlgorithms)
 	if err != nil {
@@ -641,8 +597,7 @@ func (i *Issuer) verifyOwnToken(rawJWT, kind string, claims ...any) error {
 	if header.KeyID == "" {
 		return fmt.Errorf("%s token header must contain a kid", kind)
 	}
-	key, ok := publicKeyByID(keySet, header.KeyID)
-	if !ok {
+	if header.KeyID != key.KeyID {
 		return fmt.Errorf("%s token references unknown kid", kind)
 	}
 	if key.Algorithm != header.Algorithm {
@@ -675,16 +630,6 @@ func (i *Issuer) validateOwnClaims(claims jwt.Claims, kind, audience string) err
 		return fmt.Errorf("validate %s token claims: %w", kind, err)
 	}
 	return nil
-}
-
-// publicKeyByID finds a key in a key set by its kid.
-func publicKeyByID(keySet jose.JSONWebKeySet, kid string) (jose.JSONWebKey, bool) {
-	for _, key := range keySet.Keys {
-		if key.KeyID == kid {
-			return key, true
-		}
-	}
-	return jose.JSONWebKey{}, false
 }
 
 // audienceContains reports whether an aud claim names want.
@@ -1098,35 +1043,24 @@ type sandboxClaims struct {
 	SandboxUID string `json:"sandboxUid"`
 }
 
-// PublicKeySet returns the keys to publish at the JWKS endpoint: the active
-// signing key first, then any retained keys.
+// PublicKeySet returns the signing public key in JWKS format.
 func (i *Issuer) PublicKeySet() (jose.JSONWebKeySet, error) {
-	keys := make([]jose.JSONWebKey, 0, 1+len(i.retained))
-
-	activeKey, err := publicJWK(i.active.KeyID, i.active.PrivateKey.Public())
+	key, err := i.signingPublicJWK()
 	if err != nil {
 		return jose.JSONWebKeySet{}, err
 	}
-	keys = append(keys, activeKey)
-
-	for _, retained := range i.retained {
-		key, err := publicJWK(retained.KeyID, retained.PublicKey)
-		if err != nil {
-			return jose.JSONWebKeySet{}, err
-		}
-		keys = append(keys, key)
-	}
-	return jose.JSONWebKeySet{Keys: keys}, nil
+	return jose.JSONWebKeySet{Keys: []jose.JSONWebKey{key}}, nil
 }
 
-func publicJWK(keyID string, publicKey crypto.PublicKey) (jose.JSONWebKey, error) {
+func (i *Issuer) signingPublicJWK() (jose.JSONWebKey, error) {
+	publicKey := i.active.PrivateKey.Public()
 	algorithm, err := signatureAlgorithmFor(publicKey)
 	if err != nil {
-		return jose.JSONWebKey{}, fmt.Errorf("key %q: %w", keyID, err)
+		return jose.JSONWebKey{}, fmt.Errorf("key %q: %w", i.active.KeyID, err)
 	}
 	return jose.JSONWebKey{
 		Key:       publicKey,
-		KeyID:     keyID,
+		KeyID:     i.active.KeyID,
 		Use:       "sig",
 		Algorithm: string(algorithm),
 	}, nil

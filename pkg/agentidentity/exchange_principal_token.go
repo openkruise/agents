@@ -69,8 +69,7 @@ type exchangePrincipalTokenHandler struct {
 	// per request, since nothing about it is request-scoped.
 	authorizer *authorization.Authorizer
 	// keys caches the JWKS of each issuer an ID token is verified against.
-	keys        *jwksCache
-	oidcClients map[string]*oidcVerificationClient
+	keys *jwksCache
 }
 
 // newExchangePrincipalTokenHandler builds the handler. issuer must be
@@ -195,7 +194,7 @@ func (h *exchangePrincipalTokenHandler) ServeHTTP(w http.ResponseWriter, r *http
 		return
 	}
 
-	verifiedID, err := verifyIDToken(ctx, h.reader, h.keys, namespace, identity, string(body.IDToken), h.oidcClients)
+	verifiedID, err := verifyIDToken(ctx, h.reader, h.keys, namespace, identity, string(body.IDToken))
 	if err != nil {
 		writeIDTokenFailure(w, err, namespace, agentIdentityName)
 		return

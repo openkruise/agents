@@ -80,8 +80,7 @@ func TestAuthConfigReconcile(t *testing.T) {
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	t.Cleanup(local.Close)
-	publicDiscovery, err := authConfigDiscovery("")
-	require(t, err)
+	publicDiscovery := authConfigDiscovery()
 
 	deleting := unresolvedConfig("deleting", discoveryURL)
 	now := metav1.Now()
@@ -336,7 +335,7 @@ func TestAgentIdentityBecomesReadyOnceItsConfigResolves(t *testing.T) {
 }
 
 func TestAddAuthConfigWithoutCRD(t *testing.T) {
-	if err := AddAuthConfig(newTestManager(t), ""); err != nil {
+	if err := AddAuthConfig(newTestManager(t)); err != nil {
 		t.Fatalf("AddAuthConfig with the CRD absent: %v", err)
 	}
 }

@@ -533,7 +533,7 @@ The implementation must satisfy these security requirements:
 5. Never write tokens, codes, complete `state` values, verifiers, or Client Secrets to logs, status, or events.
 6. Never return Refresh Tokens to Sandboxes.
 7. Isolate delegations by namespace, exact user issuer and subject recovered from `userinfo`, and AgentIdentity; require exact CredentialProvider authorization. Neither per-token `sub` nor `jti` is the standing delegation key.
-8. Obtain OIDC endpoints from trusted configuration. Requests for OIDC discovery, JWKS, and GitHub endpoints enforce HTTPS, destination validation, egress restrictions, and response size limits. A private Keycloak deployment requires its exact issuer and explicit `privateCIDRs` in the operator-managed `--oidc-verification-config-file`; its discovery and JWKS endpoints use the issuer's HTTPS host and port. The initial GitHub integration requires the fixed GitHub OAuth and API endpoints.
+8. Obtain OIDC endpoints from trusted configuration. Requests for OIDC discovery, JWKS, and GitHub endpoints enforce HTTPS, destination validation, egress restrictions, and response size limits. The identity service requires OIDC discovery and JWKS endpoints reachable over public HTTPS; it does not allow connections to private addresses. The initial GitHub integration requires the fixed GitHub OAuth and API endpoints.
 9. Use atomic state transitions and concurrency control for token storage updates.
 10. Generate audit records without sensitive values for all issuance, exchange, authorization, refresh, and invalidation operations.
 

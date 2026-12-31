@@ -45,6 +45,7 @@ import (
 	"github.com/openkruise/agents/pkg/identity/delegation"
 	"github.com/openkruise/agents/pkg/identity/identityapi"
 	"github.com/openkruise/agents/pkg/identity/jwtissuer"
+	"github.com/openkruise/agents/pkg/utils"
 )
 
 // readHeaderTimeout bounds how long a client may take to send its headers,
@@ -62,16 +63,9 @@ type IssuerConfig struct {
 	// service rather than how the pod binds.
 	IssuerURL string
 
-	// SigningKeyFile is the PEM private key to sign with, normally a Secret
-	// projected as a volume. Empty disables issuance entirely.
+	// SigningKeyFile is the required PEM private key to sign with, normally a
+	// Secret projected as a volume.
 	SigningKeyFile string
-
-	// RetainedSigningKeyFiles are keys published in the JWKS beside the
-	// signing key without signing anything, each a PEM private key or just its
-	// public half. They are what makes a rotation overlap: the next key is
-	// published before it signs, and the previous one stays published until the
-	// tokens it signed have expired.
-	RetainedSigningKeyFiles []string
 
 	// TLSCertFile and TLSKeyFile serve the discovery and JWKS endpoints.
 	// Required whenever SigningKeyFile is set.
@@ -95,57 +89,50 @@ type IssuerConfig struct {
 	ControlPlaneClientCAFile string
 	AgentEnvKeyring          *aead.Keyring
 
-	// OIDCVerificationConfigFile supplies the private OIDC issuer network policy.
-	OIDCVerificationConfigFile string
-	CredentialStorageNamespace string
-	CredentialKeyring          *aead.Keyring
+	// PodNamespace is the namespace of the identity provider Pod, where it
+	// persists OAuth sessions and delegations. Empty defaults to sandbox-system.
+	PodNamespace string
+	// CredentialKeyring enables GitHub delegation and encrypts its records.
+	CredentialKeyring *aead.Keyring
 }
 
 // AddIssuer builds an Issuer from cfg and registers a listener serving its
 // discovery and JWKS endpoints with the manager.
 //
-// Issuance is opt-in configuration rather than a feature gate: an empty
-// SigningKeyFile returns a nil Issuer and registers nothing, so the process runs
-// the AgentIdentity controller alone until an operator supplies a key. That is
-// the same shape as the controller itself, which does not start unless the CRD
-// is installed.
+// A signing key and TLS are required. The JWKS tells every verifier which keys
+// to trust, so serving it over plaintext would let anyone on the path
+// substitute their own and have forged tokens accepted.
 //
-// Once a key is configured TLS is mandatory. The JWKS tells every verifier
-// which keys to trust, so serving it over plaintext would let anyone on the
-// path substitute their own and have forged tokens accepted. There is no flag
-// to turn that off.
-//
-// ExchangePrincipalToken is opt-in the same way, on UserInfoKeyring: without
-// it discovery and JWKS are served and the exchange path is not.
+// ExchangePrincipalToken is opt-in through UserInfoKeyring: without it,
+// discovery and JWKS are served and the exchange path is not.
 func AddIssuer(mgr ctrl.Manager, cfg IssuerConfig) (*jwtissuer.Issuer, error) {
 	return addIssuer(mgr, cfg, newJWKSCache())
 }
 
 func addIssuer(mgr ctrl.Manager, cfg IssuerConfig, publicKeys *jwksCache) (*jwtissuer.Issuer, error) {
+	if cfg.SigningKeyFile == "" {
+		return nil, errors.New("--signing-key-file is required")
+	}
 	controlPlane := cfg.ControlPlaneBindAddress != "" || cfg.ControlPlaneTLSCertFile != "" ||
 		cfg.ControlPlaneTLSKeyFile != "" || cfg.ControlPlaneClientCAFile != ""
 	if controlPlane {
-		if cfg.SigningKeyFile == "" || cfg.ControlPlaneBindAddress == "" || cfg.ControlPlaneTLSCertFile == "" ||
+		if cfg.ControlPlaneBindAddress == "" || cfg.ControlPlaneTLSCertFile == "" ||
 			cfg.ControlPlaneTLSKeyFile == "" || cfg.ControlPlaneClientCAFile == "" {
-			return nil, errors.New("control plane issuance requires a signing key, bind address, server certificate/key and client CA")
+			return nil, errors.New("control plane issuance requires a bind address, server certificate/key and client CA")
 		}
 		if cfg.AgentEnvKeyring == nil {
 			return nil, errors.New("control plane issuance requires an envInfo keyring")
 		}
 	}
-	resources := cfg.CredentialStorageNamespace != ""
-	if resources && (cfg.CredentialKeyring == nil || cfg.UserInfoKeyring == nil || cfg.SigningKeyFile == "") {
-		return nil, errors.New("GitHub delegation requires credential keys and principal token issuance")
-	}
-	if cfg.SigningKeyFile == "" {
-		klog.InfoS("Token issuance is disabled: no signing key configured")
-		return nil, nil
+	resources := cfg.CredentialKeyring != nil
+	if resources && cfg.UserInfoKeyring == nil {
+		return nil, errors.New("GitHub delegation requires principal token issuance (--userinfo-key-dir)")
 	}
 	if cfg.IssuerURL == "" {
-		return nil, errors.New("issuer URL is required when a signing key is configured")
+		return nil, errors.New("issuer URL is required")
 	}
 	if cfg.TLSCertFile == "" || cfg.TLSKeyFile == "" {
-		return nil, errors.New("TLS certificate and key are required when a signing key is configured: " +
+		return nil, errors.New("TLS certificate and key are required: " +
 			"the JWKS determines which keys verifiers trust and must not be served over plaintext")
 	}
 
@@ -154,21 +141,7 @@ func addIssuer(mgr ctrl.Manager, cfg IssuerConfig, publicKeys *jwksCache) (*jwti
 		return nil, fmt.Errorf("load signing key: %w", err)
 	}
 
-	retained := make([]jwtissuer.VerificationKey, 0, len(cfg.RetainedSigningKeyFiles))
-	retainedIDs := make([]string, 0, len(cfg.RetainedSigningKeyFiles))
-	for _, path := range cfg.RetainedSigningKeyFiles {
-		key, err := jwtissuer.LoadVerificationKeyFromFile(path)
-		if err != nil {
-			return nil, fmt.Errorf("load retained signing key %s: %w", path, err)
-		}
-		retained = append(retained, key)
-		retainedIDs = append(retainedIDs, key.KeyID)
-	}
-
-	// New refuses a retained key whose kid repeats another, the signing key's
-	// included, so a rotation that forgot to change --signing-key-file, or
-	// named a key twice, fails here rather than publishing a confusing set.
-	opts := []jwtissuer.Option{jwtissuer.WithRetainedKeys(retained...)}
+	var opts []jwtissuer.Option
 	if cfg.UserInfoKeyring != nil {
 		opts = append(opts, jwtissuer.WithUserInfoKeyring(cfg.UserInfoKeyring))
 	}
@@ -201,12 +174,6 @@ func addIssuer(mgr ctrl.Manager, cfg IssuerConfig, publicKeys *jwksCache) (*jwti
 		resource, err = addResourceService(mgr, cfg, issuer)
 		if err != nil {
 			return nil, fmt.Errorf("configure resource delegation: %w", err)
-		}
-	}
-	if exchange != nil && cfg.OIDCVerificationConfigFile != "" {
-		exchange.oidcClients, err = loadOIDCVerificationClients(cfg.OIDCVerificationConfigFile)
-		if err != nil {
-			return nil, err
 		}
 	}
 	var exchangeHandler http.Handler
@@ -279,7 +246,7 @@ func addIssuer(mgr ctrl.Manager, cfg IssuerConfig, publicKeys *jwksCache) (*jwti
 		return nil, err
 	}
 	klog.InfoS("Token issuance is enabled", "issuerURL", cfg.IssuerURL,
-		"keyID", signingKey.KeyID, "retainedKeyIDs", retainedIDs, "bindAddress", cfg.BindAddress,
+		"keyID", signingKey.KeyID, "bindAddress", cfg.BindAddress,
 		"exchangePrincipalToken", exchange != nil, "controlPlane", controlPlane)
 	return issuer, nil
 }
@@ -375,16 +342,20 @@ func addResourceService(mgr ctrl.Manager, cfg IssuerConfig, issuer *jwtissuer.Is
 		return nil, errors.New("GitHub delegation requires an HTTPS origin as the public issuer URL")
 	}
 	origin := u.Scheme + "://" + u.Host
+	storageNamespace := cfg.PodNamespace
+	if storageNamespace == "" {
+		storageNamespace = utils.DefaultSandboxDeployNamespace
+	}
 	c := mgr.GetClient()
-	sessions, err := delegation.NewSecretSessionStore(c, cfg.CredentialKeyring, cfg.CredentialStorageNamespace)
+	sessions, err := delegation.NewSecretSessionStore(c, cfg.CredentialKeyring, storageNamespace)
 	if err != nil {
 		return nil, err
 	}
-	records, err := delegation.NewSecretDelegationStore(c, cfg.CredentialKeyring, cfg.CredentialStorageNamespace)
+	records, err := delegation.NewSecretDelegationStore(c, cfg.CredentialKeyring, storageNamespace)
 	if err != nil {
 		return nil, err
 	}
-	github := oauthOutbound([]string{"github.com:443", "api.github.com:443"}, nil)
+	github := oauthOutbound([]string{"github.com:443", "api.github.com:443"})
 	service := &resourceService{
 		reader: c, issuer: issuer, authorizer: authorization.New(c), sessions: sessions, delegations: records,
 		publicURL: origin, github: github, probes: make(map[[32]byte]githubProbe),

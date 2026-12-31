@@ -455,7 +455,7 @@ func TestVerifyIDToken(t *testing.T) {
 				keys = newJWKSCache()
 			}
 			verified, err := verifyIDToken(context.Background(), fc, keys, testNamespace,
-				tt.identity, tt.rawIDToken(), nil)
+				tt.identity, tt.rawIDToken())
 			if tt.expectError != "" {
 				if err == nil {
 					t.Fatalf("expected an error containing %q, got none", tt.expectError)
@@ -731,7 +731,7 @@ func TestJWKSCacheStopsWaitingWithItsCaller(t *testing.T) {
 func TestVerifyIDTokenRejectsUnparsableInput(t *testing.T) {
 	fc := fake.NewClientBuilder().WithScheme(scheme).Build()
 	_, err := verifyIDToken(context.Background(), fc, newJWKSCache(), testNamespace,
-		identity("checkout-agent", 1, "idp"), "not-a-jwt", nil)
+		identity("checkout-agent", 1, "idp"), "not-a-jwt")
 	if !errors.Is(err, errIDTokenRejected) {
 		t.Fatalf("error: got %v, want it classed as rejected", err)
 	}

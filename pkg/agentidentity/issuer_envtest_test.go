@@ -71,7 +71,8 @@ func TestProviderMaintenancePreservesRecordsAheadOfCache(t *testing.T) {
 	writer, err := client.New(cfg, client.Options{Scheme: scheme})
 	require(t, err)
 	ctx := t.Context()
-	for _, namespace := range []string{testNamespace, "credential-storage"} {
+	const storageNamespace = "sandbox-system"
+	for _, namespace := range []string{testNamespace, storageNamespace} {
 		require(t, writer.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}))
 	}
 	old := credentialProvider("https://issuer.example")
@@ -81,9 +82,9 @@ func TestProviderMaintenancePreservesRecordsAheadOfCache(t *testing.T) {
 	current := credentialProvider("https://issuer.example")
 	require(t, writer.Create(ctx, current))
 	keys := userInfoKeyringForTest(t)
-	records, err := delegation.NewSecretDelegationStore(writer, keys, "credential-storage")
+	records, err := delegation.NewSecretDelegationStore(writer, keys, storageNamespace)
 	require(t, err)
-	sessions, err := delegation.NewSecretSessionStore(writer, keys, "credential-storage")
+	sessions, err := delegation.NewSecretSessionStore(writer, keys, storageNamespace)
 	require(t, err)
 	record := &delegation.Delegation{
 		Key:         delegation.DelegationKey{Namespace: testNamespace, UserIssuer: "https://idp.example", UserSubject: "old-user", AgentIdentity: "agent", CredentialProvider: old.Name},
@@ -93,20 +94,25 @@ func TestProviderMaintenancePreservesRecordsAheadOfCache(t *testing.T) {
 	live := *record
 	live.Key.UserSubject, live.ProviderUID, live.Version = "new-user", string(current.UID), ""
 	require(t, records.Put(ctx, &live))
-	pending := &delegation.Session{Key: delegation.SessionKey{Namespace: testNamespace, StateDigest: "old-state"}, CredentialProvider: old.Name, ProviderUID: oldUID, ExpiresAt: time.Now().Add(time.Hour)}
-	require(t, sessions.Create(ctx, pending))
-	liveSession := *pending
-	liveSession.Key.StateDigest, liveSession.ProviderUID, liveSession.Version = "new-state", string(current.UID), ""
-	require(t, sessions.Create(ctx, &liveSession))
+	now := time.Now()
+	candidate := delegation.Session{
+		Key:                delegation.SessionKey{Namespace: testNamespace, StateDigest: "old-state"},
+		CredentialProvider: old.Name, ProviderUID: oldUID, ProviderConfig: "config",
+		UserIssuer: "https://idp.example", UserSubject: "old-user", PrincipalID: "old-principal",
+		AgentIdentity: "agent", AgentIdentityUID: "agent-uid", SandboxUID: "sandbox-uid",
+		Verifier: "fixture-verifier", DirectCallback: true, AuthorizationURL: "https://github.com/login/oauth/authorize",
+		RedirectURI: "https://issuer.example/oauth2/callback", CreatedAt: now, ExpiresAt: now.Add(time.Hour),
+	}
+	pending, err := sessions.AcquirePending(ctx, candidate, now)
+	require(t, err)
+	candidate.Key.StateDigest, candidate.ProviderUID = "new-state", string(current.UID)
+	candidate.UserSubject, candidate.PrincipalID = "new-user", "new-principal"
+	liveSession, err := sessions.AcquirePending(ctx, candidate, now)
+	require(t, err)
 
 	dir := t.TempDir()
 	signing, _ := writeLocalSigningKey(t, dir)
 	cert, key, _ := writeLocalServingCertificate(t, dir)
-	secretFile, oidcConfigFile := filepath.Join(dir, "client-secret"), filepath.Join(dir, "verification.json")
-	require(t, os.WriteFile(secretFile, []byte("fixture-secret"), 0600))
-	oidcConfig, err := json.Marshal([]oidcVerificationConfig{{Issuer: "https://idp.example", ClientID: "legacy-client", ClientSecretFile: secretFile}})
-	require(t, err)
-	require(t, os.WriteFile(oidcConfigFile, oidcConfig, 0600))
 	mgr, err := ctrl.NewManager(cfg, ctrl.Options{Scheme: scheme, Metrics: ctrlmetrics.Options{BindAddress: "0"},
 		NewClient: func(config *rest.Config, options client.Options) (client.Client, error) {
 			c, err := client.NewWithWatch(config, options)
@@ -125,7 +131,7 @@ func TestProviderMaintenancePreservesRecordsAheadOfCache(t *testing.T) {
 	require(t, err)
 	port := freePort(t)
 	_, err = AddIssuer(mgr, IssuerConfig{IssuerURL: fmt.Sprintf("https://127.0.0.1:%d", port), SigningKeyFile: signing, TLSCertFile: cert, TLSKeyFile: key,
-		BindAddress: fmt.Sprintf("127.0.0.1:%d", port), UserInfoKeyring: keys, CredentialKeyring: keys, CredentialStorageNamespace: "credential-storage", OIDCVerificationConfigFile: oidcConfigFile})
+		BindAddress: fmt.Sprintf("127.0.0.1:%d", port), UserInfoKeyring: keys, CredentialKeyring: keys})
 	require(t, err)
 	managerCtx, cancel := context.WithCancel(ctx)
 	done := make(chan error, 1)

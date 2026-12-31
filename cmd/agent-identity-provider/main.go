@@ -25,7 +25,6 @@ limitations under the License.
 package main
 
 import (
-	"errors"
 	"flag"
 	"os"
 
@@ -63,23 +62,13 @@ func main() {
 	flag.BoolVar(&enableLeaderElection, "leader-elect", false,
 		"Enable leader election, ensuring only one active instance reconciles.")
 	flag.StringVar(&issuerCfg.IssuerURL, "issuer-url", "",
-		"Absolute HTTPS URL this issuer is reachable at. Becomes the iss claim.")
+		"Absolute HTTPS URL this issuer is reachable at. Becomes the iss claim. Required.")
 	flag.StringVar(&issuerCfg.SigningKeyFile, "signing-key-file", "",
-		"PEM private key to sign tokens with. Empty disables token issuance.")
-	flag.Func("retained-signing-key-file",
-		"PEM key published in the JWKS without signing, for a rotation overlap: a private key or just "+
-			"its public half. Repeat the flag to retain more than one.",
-		func(path string) error {
-			if path == "" {
-				return errors.New("a retained signing key file must not be empty")
-			}
-			issuerCfg.RetainedSigningKeyFiles = append(issuerCfg.RetainedSigningKeyFiles, path)
-			return nil
-		})
+		"PEM private key to sign tokens with. Required.")
 	flag.StringVar(&issuerCfg.TLSCertFile, "tls-cert-file", "",
-		"Certificate serving the discovery and JWKS endpoints. Required with --signing-key-file.")
+		"Certificate serving the discovery and JWKS endpoints. Required.")
 	flag.StringVar(&issuerCfg.TLSKeyFile, "tls-key-file", "",
-		"Private key for --tls-cert-file. Required with --signing-key-file.")
+		"Private key for --tls-cert-file. Required.")
 	flag.StringVar(&issuerCfg.BindAddress, "issuer-bind-address", ":8443",
 		"The address the discovery and JWKS endpoints bind to.")
 	flag.StringVar(&issuerCfg.ControlPlaneBindAddress, "controlplane-bind-address", "",
@@ -90,16 +79,15 @@ func main() {
 	flag.StringVar(&agentEnvKeyDir, "agent-envinfo-key-dir", "", "Separate keyring directory for the encrypted Agent Token envInfo claim.")
 	flag.StringVar(&encryptionKeyDir, "encryption-key-dir", "",
 		"Directory of root keys sealing persisted credential records, one file per key ID "+
-			"alongside an \"active\" file naming which of them seals. Empty disables credential storage.")
+			"alongside an \"active\" file naming which of them seals. GitHub delegation requires these keys and principal token issuance.")
 	flag.StringVar(&userInfoKeyDir, "userinfo-key-dir", "",
 		"Directory of root keys sealing the userinfo claim of a principal token, laid out like "+
 			"--encryption-key-dir. Empty disables ExchangePrincipalToken.")
-	flag.StringVar(&issuerCfg.CredentialStorageNamespace, "credential-storage-namespace", "", "Namespace for encrypted OAuth sessions and delegations.")
-	flag.StringVar(&issuerCfg.OIDCVerificationConfigFile, "oidc-verification-config-file", "", "JSON network policy for trusted private OIDC issuers used to verify user ID tokens.")
 
 	opts := zap.Options{Development: true}
 	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
+	issuerCfg.PodNamespace = os.Getenv("POD_NAMESPACE")
 
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
 
@@ -132,7 +120,7 @@ func main() {
 	// Without this nothing ever sets an AgentAuthenticationConfig Ready, and
 	// since authenticationRefs is required and every reference must be Ready, no
 	// AgentIdentity could reach Ready either.
-	if err := agentidentity.AddAuthConfig(mgr, issuerCfg.OIDCVerificationConfigFile); err != nil {
+	if err := agentidentity.AddAuthConfig(mgr); err != nil {
 		setupLog.Error(err, "unable to add the AgentAuthenticationConfig controller")
 		os.Exit(1)
 	}

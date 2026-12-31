@@ -77,18 +77,13 @@ subjects:
     name: agent-identity-provider
     namespace: sandbox-system
 ---
-apiVersion: v1
-kind: Namespace
-metadata:
-  name: agent-identity-credentials
----
-# Only encrypted OAuth records belong in this namespace. Do not put root
-# encryption keys or workload Secrets here.
+# OAuth records are written in the provider's own namespace. Keep the root
+# encryption keys outside Kubernetes Secrets.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   name: agent-identity-credential-writer
-  namespace: agent-identity-credentials
+  namespace: sandbox-system
 rules:
   - apiGroups: [""]
     resources: ["secrets"]
@@ -98,7 +93,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   name: agent-identity-credential-writer
-  namespace: agent-identity-credentials
+  namespace: sandbox-system
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role

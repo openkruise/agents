@@ -92,55 +92,6 @@ func TestIssuedTokenPassesRealVerifier(t *testing.T) {
 	}
 }
 
-// TestRotationOverlapWindow covers the constraint that makes rotation awkward
-// here: the gateway snapshots the JWKS once and never refetches it. A key must
-// therefore be published before it signs anything, and the previous key must
-// stay published until every gateway has rolled.
-func TestRotationOverlapWindow(t *testing.T) {
-	oldKey := mustECDSAKey(t, elliptic.P256())
-	newKey := mustECDSAKey(t, elliptic.P256())
-
-	// Step 1: only the old key exists. A gateway starting now snapshots it alone.
-	beforeRotation, server := startIssuer(t, SigningKey{KeyID: "old", PrivateKey: oldKey})
-	staleVerifier := newRealVerifier(t, server)
-
-	tokenFromOldKey, _, err := beforeRotation.IssueTrafficAccessToken("sub", testBinding(), 0)
-	require.NoError(t, err)
-	_, err = staleVerifier.Verify(tokenFromOldKey)
-	require.NoError(t, err)
-
-	// Step 2: the new key is published but the old one still signs. A gateway
-	// that has not restarted keeps working.
-	publishOnly, publishServer := startIssuer(t,
-		SigningKey{KeyID: "old", PrivateKey: oldKey},
-		WithRetainedKeys(VerificationKey{KeyID: "new", PublicKey: newKey.Public()}),
-	)
-	refreshedVerifier := newRealVerifier(t, publishServer)
-
-	tokenDuringOverlap, _, err := publishOnly.IssueTrafficAccessToken("sub", testBinding(), 0)
-	require.NoError(t, err)
-	_, err = refreshedVerifier.Verify(tokenDuringOverlap)
-	require.NoError(t, err)
-
-	// Step 3: signing flips to the new key while the old one stays published.
-	afterRotation, rotatedServer := startIssuer(t,
-		SigningKey{KeyID: "new", PrivateKey: newKey},
-		WithRetainedKeys(VerificationKey{KeyID: "old", PublicKey: oldKey.Public()}),
-	)
-	rotatedVerifier := newRealVerifier(t, rotatedServer)
-
-	tokenFromNewKey, _, err := afterRotation.IssueTrafficAccessToken("sub", testBinding(), 0)
-	require.NoError(t, err)
-	_, err = rotatedVerifier.Verify(tokenFromNewKey)
-	require.NoError(t, err)
-
-	// The hazard the overlap window exists to prevent: a gateway holding the
-	// pre-rotation snapshot cannot verify a token signed by the new key.
-	_, err = staleVerifier.Verify(tokenFromNewKey)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "unknown kid")
-}
-
 func TestVerifierRejectsTokensOutsideValidityWindow(t *testing.T) {
 	tests := []struct {
 		name        string
@@ -227,22 +178,6 @@ func TestNewValidatesInput(t *testing.T) {
 			signing:     SigningKey{KeyID: "active", PrivateKey: validKey},
 			opts:        []Option{WithTokenLifetime(0)},
 			expectError: "lifetime must be positive",
-		},
-		{
-			name:      "retained key reuses the active key ID",
-			issuerURL: "https://issuer.example",
-			signing:   SigningKey{KeyID: "active", PrivateKey: validKey},
-			opts: []Option{WithRetainedKeys(
-				VerificationKey{KeyID: "active", PublicKey: mustECDSAKey(t, elliptic.P256()).Public()},
-			)},
-			expectError: "duplicate key ID",
-		},
-		{
-			name:        "retained key without an ID",
-			issuerURL:   "https://issuer.example",
-			signing:     SigningKey{KeyID: "active", PrivateKey: validKey},
-			opts:        []Option{WithRetainedKeys(VerificationKey{PublicKey: validKey.Public()})},
-			expectError: "retained key ID must not be empty",
 		},
 	}
 

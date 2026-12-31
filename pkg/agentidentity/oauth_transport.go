@@ -37,16 +37,7 @@ func parseOAuthURL(raw string) (*url.URL, error) {
 	return u, nil
 }
 
-func oauthPort(u *url.URL) string {
-	if u.Port() != "" {
-		return u.Port()
-	}
-	return "443"
-}
-
-func oauthAddress(u *url.URL) string { return net.JoinHostPort(u.Hostname(), oauthPort(u)) }
-
-func oauthOutbound(addresses []string, privateRanges []netip.Prefix) *http.Client {
+func oauthOutbound(addresses []string) *http.Client {
 	dialer := &net.Dialer{Timeout: 5 * time.Second}
 	transport := &http.Transport{
 		TLSClientConfig:        &tls.Config{MinVersion: tls.VersionTLS12},
@@ -73,7 +64,7 @@ func oauthOutbound(addresses []string, privateRanges []netip.Prefix) *http.Clien
 			var lastErr error
 			for _, ip := range ips {
 				ip = ip.Unmap()
-				if !allowedOAuthIP(ip, privateRanges) {
+				if !allowedOAuthIP(ip) {
 					continue
 				}
 				conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
@@ -109,12 +100,7 @@ var (
 	oauthMetadataIPs   = [...]netip.Addr{netip.MustParseAddr("100.100.100.200"), netip.MustParseAddr("fd00:ec2::254")}
 )
 
-func allowedOAuthIP(ip netip.Addr, privateRanges []netip.Prefix) bool {
-	if !ip.IsGlobalUnicast() || ip.Zone() != "" || slices.Contains(oauthMetadataIPs[:], ip) {
-		return false
-	}
-	if ip.IsPrivate() || sharedAddressSpace.Contains(ip) {
-		return slices.ContainsFunc(privateRanges, func(prefix netip.Prefix) bool { return prefix.Contains(ip) })
-	}
-	return true
+func allowedOAuthIP(ip netip.Addr) bool {
+	return ip.IsGlobalUnicast() && ip.Zone() == "" && !ip.IsPrivate() &&
+		!sharedAddressSpace.Contains(ip) && !slices.Contains(oauthMetadataIPs[:], ip)
 }

@@ -43,9 +43,6 @@ func opaqueDigestLabel(digest string) string {
 // AcquirePending reuses the active authorization attempt for the same principal,
 // workload, provider and scopes. Only an expired attempt may be replaced.
 func (s *SecretSessionStore) AcquirePending(ctx context.Context, candidate Session, now time.Time) (*Session, error) {
-	if err := validateSessionKey(candidate.Key); err != nil {
-		return nil, err
-	}
 	if err := validateDelegationKey(DelegationKey{
 		Namespace: candidate.Key.Namespace, UserIssuer: candidate.UserIssuer, UserSubject: candidate.UserSubject,
 		AgentIdentity: candidate.AgentIdentity, CredentialProvider: candidate.CredentialProvider,
@@ -70,6 +67,9 @@ func (s *SecretSessionStore) AcquirePending(ctx context.Context, candidate Sessi
 		parts[0] = "pending-slot-v4"
 	}
 	candidate.Key.Slot = digestOf(append(parts, candidate.Scopes...)...)
+	if err := validateSessionKey(candidate.Key); err != nil {
+		return nil, err
+	}
 	candidate.BrowserDigest = ""
 
 	var result *Session

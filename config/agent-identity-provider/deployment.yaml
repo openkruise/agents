@@ -28,18 +28,19 @@ spec:
           imagePullPolicy: IfNotPresent
           command:
             - /agent-identity-provider
+          env:
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
           args:
             - --leader-elect=true
             - --zap-log-level=info
-            # Token issuance is opt-in. Without --signing-key-file the process
-            # runs only the readiness controllers. The issuer URL must match
-            # the serving certificate and reach the public HTTPS listener.
+            # Before deploying, set the issuer URL and configure the signing
+            # key and public TLS arguments and their volume mounts. The issuer
+            # URL must match the certificate and reach the public listener.
             # - --issuer-url=https://identity.example.com
             # - --signing-key-file=/etc/agent-identity/signing/tls.key
-            # During a rotation, keys that are published without signing. See
-            # the signing key guide for the three stages; repeat the flag to
-            # retain more than one.
-            # - --retained-signing-key-file=/etc/agent-identity/signing/previous.pub
             # - --tls-cert-file=/etc/agent-identity/serving/tls.crt
             # - --tls-key-file=/etc/agent-identity/serving/tls.key
             # Use a separate server certificate with the control-plane Service
@@ -48,14 +49,13 @@ spec:
             # - --controlplane-tls-cert-file=/etc/agent-identity/control-plane/tls.crt
             # - --controlplane-tls-key-file=/etc/agent-identity/control-plane/tls.key
             # - --controlplane-client-ca-file=/etc/agent-identity/control-plane/client-ca.crt
-            # GitHub delegation needs isolated key files and the application's
-            # fixed HTTPS completion URL. The GitHub OAuth App callback remains
+            # With credential encryption keys and Principal Token issuance
+            # configured, GitHub delegation is enabled and stores encrypted
+            # records in this Pod's namespace. Configure the application's
+            # fixed HTTPS completion URL; the GitHub OAuth App callback remains
             # https://identity.example.com/oauth2/callback.
             # Each keyring has an "active" file beside one file per key ID.
-            # - --credential-storage-namespace=agent-identity-credentials
             # - --encryption-key-dir=/etc/agent-identity/encryption
-            # Optional for private OIDC discovery and JWKS, not for the GitHub browser flow.
-            # - --oidc-verification-config-file=/etc/agent-identity/oidc/verification.json
             # ExchangePrincipalToken is opt-in on a key set of its own, laid
             # out the same way. It seals the user's identity inside every
             # principal token so that only this process can read it back, which
@@ -76,9 +76,6 @@ spec:
           #     readOnly: true
           #   - name: issuer-control-plane
           #     mountPath: /etc/agent-identity/control-plane
-          #     readOnly: true
-          #   - name: oidc-verification
-          #     mountPath: /etc/agent-identity/oidc
           #     readOnly: true
           ports:
             - containerPort: 8080
@@ -148,10 +145,4 @@ spec:
       #       readOnly: true
       #       volumeAttributes:
       #         secretProviderClass: identity-userinfo-keys
-      #   - name: oidc-verification
-      #     csi:
-      #       driver: secrets-store.csi.k8s.io
-      #       readOnly: true
-      #       volumeAttributes:
-      #         secretProviderClass: identity-oidc-verification
       terminationGracePeriodSeconds: 10

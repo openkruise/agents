@@ -63,7 +63,7 @@ func (s *resourceService) githubCallback(w http.ResponseWriter, r *http.Request)
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 	key, err := s.sessions.ResolveStateDigest(ctx, digest)
-	if err != nil || key.Slot == "" {
+	if err != nil {
 		browserResult(w, http.StatusBadRequest)
 		return
 	}
