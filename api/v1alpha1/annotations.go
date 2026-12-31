@@ -34,6 +34,8 @@ const (
 	// ordinary claimed one. Its value is the resuming Sandbox name.
 	AnnotationReclaimDonorOf     = InternalPrefix + "reclaim-donor-of"
 	AnnotationInitRuntimeRequest = InternalPrefix + "init-runtime-request"
+	// AnnotationTemplateName records the template name shared by static Builds.
+	AnnotationTemplateName = InternalPrefix + "template-name"
 	// AnnotationCheckpointName records the source Checkpoint name on the Sandbox for its initial creation.
 	AnnotationCheckpointName = InternalPrefix + "checkpoint-name"
 	// AnnotationCheckpointRestorePod records, on a shared-storage Checkpoint, the
@@ -129,7 +131,7 @@ const (
 	// TemplateBuildStateReserved marks an E2B reservation whose complete build
 	// input has not been submitted yet.
 	TemplateBuildStateReserved = "reserved"
-	// TemplateBuildStateSubmitted marks a logical Template whose complete build
+	// TemplateBuildStateSubmitted marks a template whose complete build
 	// input is persisted and may be reconciled by the controller.
 	TemplateBuildStateSubmitted = "submitted"
 )

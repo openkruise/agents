@@ -32,10 +32,11 @@ import (
 type ErrorCode string
 
 const (
-	CodeBadRequest = ErrorCode("BadRequest")
-	CodeInternal   = ErrorCode("Internal")
-	CodeConflict   = ErrorCode("Conflict")
-	CodeNotFound   = ErrorCode("NotFound")
+	CodeBadRequest  = ErrorCode("BadRequest")
+	CodeInternal    = ErrorCode("Internal")
+	CodeConflict    = ErrorCode("Conflict")
+	CodeUnavailable = ErrorCode("Unavailable")
+	CodeNotFound    = ErrorCode("NotFound")
 )
 
 // Error is a classified claim error. Unwrap preserves the underlying cause so

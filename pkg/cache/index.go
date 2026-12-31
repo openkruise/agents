@@ -17,6 +17,7 @@ limitations under the License.
 package cache
 
 import (
+	"cmp"
 	"context"
 
 	corev1 "k8s.io/api/core/v1"
@@ -73,6 +74,12 @@ func SandboxManagerTemplateIndex() IndexFunc {
 	}
 }
 
+// BuildPoolKey keeps startup modes separate without changing the SandboxSet
+// revision hash. Ordinary pool names cannot contain a slash.
+func BuildPoolKey(templateName, revision string, mode agentsv1alpha1.StartupMode) string {
+	return templateName + "/" + revision + "/" + string(cmp.Or(mode, agentsv1alpha1.StartupModeImmediate))
+}
+
 // GetIndexFuncs defines the shared indexes for AddIndexesToCache and NewTestCache.
 func GetIndexFuncs() []IndexFunc {
 	return []IndexFunc{
@@ -89,6 +96,11 @@ func GetIndexFuncs() []IndexFunc {
 					(state == sandboxstate.Creating && sandboxobservation.ControlledBySandboxSet(sbx)) {
 					tmpl := utils.GetTemplateFromSandbox(sbx)
 					if tmpl != "" {
+						name := sbx.Annotations[agentsv1alpha1.AnnotationTemplateName]
+						revision := sbx.Labels[agentsv1alpha1.LabelTemplateHash]
+						if name != "" && revision != "" {
+							return []string{tmpl, BuildPoolKey(name, revision, sbx.Spec.StartupMode)}
+						}
 						return []string{tmpl}
 					}
 				}

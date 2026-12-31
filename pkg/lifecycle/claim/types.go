@@ -17,10 +17,11 @@ limitations under the License.
 package claim
 
 import (
-	"context"
 	"fmt"
 	"strings"
 	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/sandboxmetrics"
@@ -38,6 +39,14 @@ const (
 	LockTypeSpeculate = LockType("speculate")
 )
 
+// PinnedBuild binds a claim to one Build. Each attempt reads the current warm stock.
+type PinnedBuild struct {
+	Version  *v1alpha1.SandboxTemplate
+	Revision string // Workload hash shared by equivalent Builds.
+	// Metadata supplies the delivery labels and cold-start identity for this attempt.
+	Metadata metav1.ObjectMeta
+}
+
 // Options drives native claim execution for sandboxcr and the SandboxClaim controller.
 type Options struct {
 	Namespace string `json:"namespace,omitempty"`
@@ -45,8 +54,8 @@ type Options struct {
 	User string `json:"user"`
 	// Template specifies the pool to claim sandbox from, Required
 	Template string `json:"template"`
-	// PrepareNewSandbox supplies a new sandbox instead of selecting from a pool.
-	PrepareNewSandbox func(context.Context) (*Sandbox, error) `json:"-"`
+	// PinnedBuild selects warm stock and the cold-start template for this attempt.
+	PinnedBuild *PinnedBuild `json:"-"`
 	// CandidateCounts is the maximum number of available sandboxes to select from the cache
 	CandidateCounts int                               `json:"candidateCounts"`
 	Admission       *sandboxresource.SandboxAdmission `json:"-"`

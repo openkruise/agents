@@ -35,6 +35,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/lifecycle/pool"
 )
 
 // newMaterializeReconciler wires a minimal Reconciler backed by a fake client
@@ -102,7 +103,7 @@ func TestReconciler_ensureSandboxTemplate(t *testing.T) {
 				// AlreadyExists branch.
 				spec, err := r.buildSandboxTemplateSpec(context.Background(), sbs)
 				require.NoError(t, err)
-				hash, err := computeRevisionHash(spec)
+				hash, err := pool.RevisionHash(spec)
 				require.NoError(t, err)
 				_, err = r.ensureSandboxTemplate(context.Background(), sbs, spec, hash)
 				require.NoError(t, err)
@@ -163,11 +164,11 @@ func TestReconciler_ensureSandboxTemplate(t *testing.T) {
 			expectName: func(t *testing.T, r *Reconciler, sbs *v1alpha1.SandboxSet, name string) {
 				spec, err := r.buildSandboxTemplateSpec(context.Background(), sbs)
 				require.NoError(t, err)
-				h1, err := computeRevisionHash(spec)
+				h1, err := pool.RevisionHash(spec)
 				require.NoError(t, err)
 				spec2, err := r.buildSandboxTemplateSpec(context.Background(), sbs)
 				require.NoError(t, err)
-				h2, err := computeRevisionHash(spec2)
+				h2, err := pool.RevisionHash(spec2)
 				require.NoError(t, err)
 				assert.Equal(t, h1, h2)
 				assert.Equal(t, fmt.Sprintf("%s-%s", sbs.Name, h1), name)
@@ -186,7 +187,7 @@ func TestReconciler_ensureSandboxTemplate(t *testing.T) {
 				}
 			}
 			require.NoError(t, err)
-			hash, err := computeRevisionHash(spec)
+			hash, err := pool.RevisionHash(spec)
 			require.NoError(t, err)
 			name, err := r.ensureSandboxTemplate(context.Background(), sbs, spec, hash)
 			if tt.expectError != "" {

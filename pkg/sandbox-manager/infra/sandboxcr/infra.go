@@ -182,12 +182,6 @@ func (i *Infra) claimSandbox(ctx context.Context, request createOptions) (*Sandb
 		// than escaping unclassified and being re-wrapped as Internal upstream.
 		return nil, metrics, buildClaimError(err, nil, nil)
 	}
-	if request.build != nil {
-		opts.PrepareNewSandbox = func(ctx context.Context) (*claim.Sandbox, error) {
-			return newSandboxFromTemplateBuild(ctx, request.build, i.Cache)
-		}
-	}
-
 	claimCtx, cancel := context.WithTimeout(ctx, opts.ClaimTimeout)
 	defer cancel()
 
@@ -200,6 +194,15 @@ func (i *Infra) claimSandbox(ctx context.Context, request createOptions) (*Sandb
 		}
 		metrics.Retries = round - 1
 		log.Info("try to claim sandbox", "retries", metrics.Retries)
+		if request.build != nil {
+			// Recheck the pinned Build without resolving the name or tag again.
+			opts.PinnedBuild, err = i.pinTemplateBuild(claimCtx, request.build)
+			if err != nil {
+				metrics.LastError = err
+				metrics.RecordPickSandboxFailure("", err)
+				break
+			}
+		}
 		claimed, tryMetrics, claimErr := claim.TryClaimSandbox(claimCtx, opts, &i.pickCache, i.Cache, i.claimLockChannel, i.createLimiter)
 		metrics.Total += tryMetrics.Total
 		metrics.Wait += tryMetrics.Wait

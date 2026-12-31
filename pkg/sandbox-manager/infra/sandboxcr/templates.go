@@ -37,8 +37,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/openkruise/agents/api/v1alpha1"
-	infracache "github.com/openkruise/agents/pkg/cache"
 	"github.com/openkruise/agents/pkg/lifecycle/claim"
+	"github.com/openkruise/agents/pkg/lifecycle/pool"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/sandboxid"
@@ -76,7 +76,7 @@ func (i *Infra) CreateTemplateBuild(ctx context.Context, opts infra.CreateTempla
 		runtimes = append(runtimes, v1alpha1.RuntimeConfig{Name: name})
 	}
 	version := &v1alpha1.SandboxTemplate{
-		ObjectMeta: metav1.ObjectMeta{Namespace: opts.Namespace, Name: opts.BuildID, Labels: scope},
+		ObjectMeta: metav1.ObjectMeta{Namespace: opts.Namespace, Name: buildVersionPrefix + opts.BuildID, Labels: scope},
 		Spec: v1alpha1.SandboxTemplateSpec{
 			Backend: v1alpha1.SandboxTemplateBackendKubernetes,
 			Template: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{
@@ -84,6 +84,9 @@ func (i *Infra) CreateTemplateBuild(ctx context.Context, opts infra.CreateTempla
 			}},
 			Runtimes: runtimes,
 		},
+	}
+	if err := setTemplateTags(version, nil, opts.Tags); err != nil {
+		return err
 	}
 	if err := i.Cache.GetClient().Create(ctx, version); err != nil {
 		return templateError(err, "create template build %s", opts.BuildID)
@@ -116,36 +119,11 @@ func (i *Infra) templateScopeLabels(namespace, name, buildSandboxID string) (map
 	// A SessionService member cannot publish a build upload route.
 	delete(scope, sessionbinding.SessionServiceUIDLabel)
 	// Only Manager can assign the worker's ID, even when the selector references it.
-	if buildSandboxID != "" {
-		scope[sandboxid.LabelKey] = buildSandboxID
-	} else {
-		delete(scope, sandboxid.LabelKey)
-	}
+	scope[sandboxid.LabelKey] = buildSandboxID
 	if !selector.Matches(labels.Set(scope)) || scope[v1alpha1.LabelSandboxIsClaimed] == v1alpha1.True {
 		return nil, managererrors.NewError(managererrors.ErrorUnavailable, "Sandbox label selector cannot select template build resources")
 	}
 	return scope, nil
-}
-
-// Compare all reservations before checking Draft eligibility. A newer Build
-// still supersedes older Drafts after submission and while deletion is pending.
-func latestReservationTime(versions []v1alpha1.SandboxTemplate) time.Time {
-	var latest time.Time
-	for i := range versions {
-		if created := versions[i].CreationTimestamp.Time; created.After(latest) {
-			latest = created
-		}
-	}
-	return latest
-}
-
-func isActiveDraftPhase(phase v1alpha1.SandboxTemplateBuildPhase) bool {
-	switch phase {
-	case "", v1alpha1.SandboxTemplatePhasePending, v1alpha1.SandboxTemplatePhaseInitializing:
-		return true
-	default:
-		return false
-	}
 }
 
 func (i *Infra) SubmitTemplateBuild(ctx context.Context, opts infra.SubmitTemplateBuildOptions) error {
@@ -156,14 +134,14 @@ func (i *Infra) SubmitTemplateBuild(ctx context.Context, opts infra.SubmitTempla
 		}
 		alreadySubmitted := sandboxtemplate.IsSubmitted(version)
 		if !alreadySubmitted {
-			if !isActiveDraftPhase(version.Status.Phase) {
+			if !sandboxtemplate.IsActiveDraftPhase(version.Status.Phase) {
 				return managererrors.NewError(managererrors.ErrorConflict, "template build %s is not an active Draft (%s)", opts.BuildID, version.Status.Phase)
 			}
 			versions, err := i.listTemplateBuilds(ctx, version.Namespace, version.Labels[v1alpha1.LabelTemplateName])
 			if err != nil {
 				return err
 			}
-			if version.CreationTimestamp.Time.Before(latestReservationTime(versions)) {
+			if version.CreationTimestamp.Time.Before(sandboxtemplate.LatestReservationTime(versions)) {
 				return managererrors.NewError(managererrors.ErrorConflict, "template build %s was superseded by a newer reservation", opts.BuildID)
 			}
 		}
@@ -184,7 +162,8 @@ func (i *Infra) SubmitTemplateBuild(ctx context.Context, opts infra.SubmitTempla
 		if err := patchBuild(ctx, i.Cache.GetClient(), version, desired); err != nil {
 			return templateError(err, "submit template build %s", opts.BuildID)
 		}
-		klog.FromContext(ctx).Info("template build submitted", "namespace", desired.Namespace, "template", opts.Name, "buildID", desired.Name, "generation", desired.Generation)
+		klog.FromContext(ctx).Info("template build submitted", "namespace", desired.Namespace, "template", opts.Name,
+			"buildID", opts.BuildID, "generation", desired.Generation, "captureFilesystem", len(opts.Steps) > 0, "accelerateArtifacts", opts.OpenKruise.AccelerateArtifacts)
 		return nil
 	})
 	if wait.Interrupted(err) {
@@ -256,8 +235,8 @@ func (i *Infra) DeleteTemplateBuild(ctx context.Context, build infra.TemplateBui
 	if build.Deleting {
 		return nil // Deletion of this UID was already accepted.
 	}
-	version := &v1alpha1.SandboxTemplate{ObjectMeta: metav1.ObjectMeta{Namespace: build.Namespace, Name: build.BuildID}}
-	uid := types.UID(build.Revision)
+	version := &v1alpha1.SandboxTemplate{ObjectMeta: metav1.ObjectMeta{Namespace: build.Namespace, Name: buildVersionPrefix + build.BuildID}}
+	uid := types.UID(build.UID)
 	err := i.Cache.GetClient().Delete(ctx, version, client.Preconditions{UID: &uid}, client.PropagationPolicy(metav1.DeletePropagationForeground))
 	if err != nil {
 		if apierrors.IsNotFound(err) {
@@ -294,17 +273,17 @@ func patchBuild(ctx context.Context, c client.Client, before, desired client.Obj
 	return c.Patch(ctx, desired, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))
 }
 
-// newSandboxFromTemplateBuild prepares a cold-start instance from a static Ready Version.
-func newSandboxFromTemplateBuild(ctx context.Context, build *buildRef, cache infracache.Provider) (*claim.Sandbox, error) {
-	version, err := getPinnedReadyVersion(ctx, cache.GetClient(), build)
+// pinTemplateBuild rechecks the selected Build before each claim attempt.
+func (i *Infra) pinTemplateBuild(ctx context.Context, build *buildRef) (*claim.PinnedBuild, error) {
+	version, err := getPinnedReadyBuild(ctx, i.Cache.GetClient(), build)
 	if err != nil {
 		return nil, err
 	}
-	sbx, err := newSandboxFromTemplate(createOptions{build: build}, version, cache)
+	revision, err := pool.RevisionHash(&version.Spec)
 	if err != nil {
-		return nil, err
+		return nil, templateError(err, "compute revision for build %s", version.Name)
 	}
-	return claim.NewSandbox(sbx.Sandbox, cache), nil
+	return &claim.PinnedBuild{Version: version, Revision: revision, Metadata: templateMetadata(version, build)}, nil
 }
 
 // templateError classifies a Kubernetes failure of a template Build operation.

@@ -1954,7 +1954,7 @@ func TestModifyPickedSandbox_Probes(t *testing.T) {
 }
 
 // TestNewSandboxFromSandboxSet_TemplateRef covers the SandboxTemplate
-// resolution branch in newSandboxFromSandboxSet: when the SandboxSet uses
+// resolution branch in newSandboxForClaim: when the SandboxSet uses
 // spec.templateRef, the referenced SandboxTemplate must be fetched from the
 // cache and its pod template labels/annotations propagated to the new
 // Sandbox; if the SandboxTemplate cannot be resolved the function must
@@ -2066,14 +2066,22 @@ func TestNewSandboxFromSandboxSet_TemplateRef(t *testing.T) {
 			}
 			require.NoError(t, fc.Create(t.Context(), sbs))
 
+			var sbt *v1alpha1.SandboxTemplate
 			if tt.createSBT {
-				sbt := &v1alpha1.SandboxTemplate{
-					ObjectMeta: metav1.ObjectMeta{Name: refName, Namespace: "default"},
+				sbt = &v1alpha1.SandboxTemplate{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: refName, Namespace: "default", Labels: map[string]string{v1alpha1.LabelTemplateName: "app"},
+					},
 					Spec: v1alpha1.SandboxTemplateSpec{
+						Probes: tt.poolProbes,
 						Template: &corev1.PodTemplateSpec{
 							ObjectMeta: metav1.ObjectMeta{
-								Labels:      map[string]string{"app": "from-sbt"},
-								Annotations: map[string]string{"source": "sbt"},
+								Labels: map[string]string{"app": "from-sbt"},
+								Annotations: map[string]string{
+									"source": "sbt",
+									v1alpha1.AnnotationExternalSandboxWebhook: "true",
+									v1alpha1.AnnotationOwner:                  "builder",
+								},
 							},
 							Spec: corev1.PodSpec{
 								Containers: []corev1.Container{{Name: "main", Image: "img:v1"}},
@@ -2107,7 +2115,20 @@ func TestNewSandboxFromSandboxSet_TemplateRef(t *testing.T) {
 				AutoPausePolicy: tt.policy,
 				Probes:          tt.probes,
 			}
-			sbx, _, err := newSandboxFromSandboxSet(t.Context(), opts, testInfra.Cache)
+			sbx, _, err := newSandboxForClaim(t.Context(), opts, testInfra.Cache)
+
+			// A pinned Build skips pool lookup but uses the same cold-start checks.
+			if sbt != nil && !tt.reclaim {
+				opts.PinnedBuild = &PinnedBuild{Version: sbt}
+				pinned, lock, pinErr := newSandboxForClaim(t.Context(), opts, nil)
+				require.Equal(t, err, pinErr)
+				if pinErr == nil {
+					assert.Equal(t, LockTypeCreate, lock)
+					assert.Equal(t, "100", pinned.Annotations[v1alpha1.SandboxAnnotationPriority])
+					assert.Equal(t, "true", pinned.Annotations[v1alpha1.AnnotationExternalSandboxWebhook])
+					assert.NotContains(t, pinned.Annotations, v1alpha1.AnnotationOwner)
+				}
+			}
 
 			if tt.wantErr != "" {
 				require.Error(t, err)
