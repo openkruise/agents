@@ -37,6 +37,7 @@ import (
 	cacheutils "github.com/openkruise/agents/pkg/cache/utils"
 	"github.com/openkruise/agents/pkg/lifecycle/claim"
 	"github.com/openkruise/agents/pkg/sandbox-gateway/registry"
+	"github.com/openkruise/agents/pkg/sandboxobservation"
 	"github.com/openkruise/agents/pkg/sandboxroute"
 	crroute "github.com/openkruise/agents/pkg/sandboxroute/projection"
 	"github.com/openkruise/agents/pkg/utils/expectations"
@@ -344,7 +345,7 @@ func TestWakeDeadlines(t *testing.T) {
 				updated.Annotations = map[string]string{"unrelated": "changed"}
 				require.NoError(t, client.Update(t.Context(), updated))
 			}
-			wantShutdown := timeout.GetTimeoutFromSandbox(sbx).ShutdownTime
+			wantShutdown := sandboxobservation.Timeout(sbx).ShutdownTime
 			attempts := 0
 			counted := &wakeTestCache{Provider: provider, Client: client}
 			waker := &Waker{cache: cachetest.InterceptClient(counted, interceptor.Funcs{

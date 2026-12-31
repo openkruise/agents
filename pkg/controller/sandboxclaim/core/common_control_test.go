@@ -55,6 +55,7 @@ import (
 	"github.com/openkruise/agents/pkg/cache/cachetest"
 	"github.com/openkruise/agents/pkg/externalhook"
 	"github.com/openkruise/agents/pkg/features"
+	"github.com/openkruise/agents/pkg/lifecycle"
 	claimengine "github.com/openkruise/agents/pkg/lifecycle/claim"
 	"github.com/openkruise/agents/pkg/sandboxtemplate"
 	"github.com/openkruise/agents/pkg/utils/csiutils"
@@ -3474,7 +3475,7 @@ func TestCommonControl_buildClaimOptions(t *testing.T) {
 			expectError: false,
 			validate: func(t *testing.T, opts claimengine.Options) {
 				require.NotNil(t, opts.ReserveFailedSandboxFor)
-				assert.Equal(t, claimengine.ReserveFailedSandboxNever, *opts.ReserveFailedSandboxFor)
+				assert.Equal(t, lifecycle.ReserveFailedSandboxNever, *opts.ReserveFailedSandboxFor)
 			},
 		},
 		{

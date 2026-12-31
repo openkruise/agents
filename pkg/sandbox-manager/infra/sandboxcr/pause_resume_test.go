@@ -44,10 +44,10 @@ import (
 	"github.com/openkruise/agents/pkg/cache/cachetest"
 	cacheutils "github.com/openkruise/agents/pkg/cache/utils"
 	"github.com/openkruise/agents/pkg/lifecycle/claim"
-	"github.com/openkruise/agents/pkg/sandbox-manager/config"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/sandboxstate"
+	"github.com/openkruise/agents/pkg/utils/runtime/config"
 	utestutils "github.com/openkruise/agents/pkg/utils/testutils"
 	"github.com/openkruise/agents/pkg/utils/timeout"
 	testutils "github.com/openkruise/agents/test/utils"
@@ -1273,8 +1273,9 @@ func TestSandbox_ResumeConflictsWithActivePauseWaitHook(t *testing.T) {
 
 	s := AsSandbox(sandbox, cache)
 	err = s.Resume(t.Context(), infra.ResumeOptions{})
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "another action(Pause)'s wait task already exists")
+	require.ErrorContains(t, err, "another action(Pause)'s wait task already exists")
+	assert.Equal(t, managererrors.ErrorOperationInProgress, managererrors.GetErrCode(err))
+	assert.ErrorIs(t, err, cacheutils.ErrWaitTaskConflict)
 
 	waitCancel()
 	select {

@@ -458,7 +458,7 @@ func TestManagerStopClosesQuotaRedis(t *testing.T) {
 		Build()
 	require.NoError(t, err)
 
-	require.NoError(t, mgr.GetInfra().Run(t.Context()))
+	require.NoError(t, mgr.infra.Run(t.Context()))
 	mgr.quotaRedisBackend = quota.NewRedisBackend(client, time.Second)
 
 	mgr.Stop(t.Context())

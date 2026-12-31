@@ -41,6 +41,7 @@ import (
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/sandboxid"
+	"github.com/openkruise/agents/pkg/sandboxresource"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -1530,8 +1531,8 @@ func TestInstallNetworkPolicyFailure(t *testing.T) {
 			err := sbx.installNetworkPolicy(ctx, infra.CreateSandboxOptions{
 				User:    "test-user",
 				Network: &infra.SandboxNetworkConfig{AllowOut: []string{"1.2.3.4"}},
-				Admission: &infra.SandboxAdmission{
-					Acquire: func(context.Context, string, infra.SandboxResource) error { return nil },
+				Admission: &sandboxresource.SandboxAdmission{
+					Acquire: func(context.Context, string, []sandboxresource.ResourceUnit) error { return nil },
 					Release: func(ctx context.Context, lock string) error {
 						require.NoError(t, ctx.Err())
 						released = append(released, lock)

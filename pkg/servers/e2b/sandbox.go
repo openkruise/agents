@@ -18,8 +18,10 @@ limitations under the License.
 package e2b
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"math"
 	"net/http"
 	"regexp"
 	"strings"
@@ -27,10 +29,10 @@ import (
 
 	"k8s.io/klog/v2"
 
-	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	sandboxmanager "github.com/openkruise/agents/pkg/sandbox-manager"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
+	"github.com/openkruise/agents/pkg/sandboxresource"
 	"github.com/openkruise/agents/pkg/sandboxstate"
 	"github.com/openkruise/agents/pkg/servers/e2b/keys"
 	"github.com/openkruise/agents/pkg/servers/e2b/models"
@@ -123,7 +125,7 @@ func (sc *Controller) convertToE2BSandbox(info infra.SandboxInfo, credentials in
 	}
 	if openKruise := info.OpenKruise; openKruise != nil {
 		if openKruise.ClaimMethod != "" {
-			sandbox.Metadata[agentsv1alpha1.LabelSandboxClaimMethod] = openKruise.ClaimMethod
+			sandbox.Metadata[models.MetadataKeyClaimMethod] = openKruise.ClaimMethod
 		}
 		if openKruise.ReturnSandboxIP && info.IP != "" {
 			sandbox.Metadata[models.MetadataKeyPodIP] = info.IP
@@ -138,7 +140,7 @@ func (sc *Controller) convertToE2BSandbox(info infra.SandboxInfo, credentials in
 	}
 	_, endAt := ParseTimeout(info)
 	sandbox.EndAt = endAt.Format(time.RFC3339)
-	sandbox.CPUCount, sandbox.MemoryMB, sandbox.DiskSizeMB = e2bResource(info.Resource)
+	sandbox.CPUCount, sandbox.MemoryMB, sandbox.DiskSizeMB = e2bResource(info.Resources)
 	return sandbox
 }
 
@@ -152,13 +154,23 @@ func e2bSandboxState(state string) string {
 	return models.SandboxStateRunning
 }
 
-// e2bResource renders a footprint as E2B display numbers. The limits-win /
-// requests-fill rule lives on infra.SandboxResource.Effective; the only lossy
-// step here is truncating milli-CPU to whole cores.
-func e2bResource(resource infra.SandboxResource) (int64, int64, int64) {
-	effective := resource.Effective()
-	// Instance responses retain the existing whole-core truncation.
-	return effective.CPUMilli / 1000, effective.MemoryMB, effective.DiskSizeMB
+// Instance responses round each unit to MiB before summing, then fall
+// back to requests only for dimensions with no aggregate limit.
+func e2bResource(resources []sandboxresource.ResourceUnit) (int64, int64, int64) {
+	const mib = 1 << 20
+	var requestCPU, requestMemory, requestDisk int64
+	var limitCPU, limitMemory, limitDisk int64
+	for _, unit := range resources {
+		requestCPU += min(unit.Requests.CPUMilli, math.MaxInt64-requestCPU)
+		requestMemory += unit.Requests.MemoryBytes / mib
+		requestDisk += unit.Requests.DiskBytes / mib
+		limitCPU += min(unit.Limits.CPUMilli, math.MaxInt64-limitCPU)
+		if n := unit.Limits.MemoryBytes; n > 0 {
+			limitMemory += 1 + (n-1)/mib
+		}
+		limitDisk += unit.Limits.DiskBytes / mib
+	}
+	return cmp.Or(limitCPU, requestCPU) / 1000, cmp.Or(limitMemory, requestMemory), cmp.Or(limitDisk, requestDisk)
 }
 
 func ValidateMetadataKey(key string) bool {

@@ -23,6 +23,7 @@ import (
 	"github.com/openkruise/agents/pkg/identity"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/sandboxobservation"
+	"github.com/openkruise/agents/pkg/sandboxresource/podresource"
 	annotationutils "github.com/openkruise/agents/pkg/utils/annotations"
 )
 
@@ -54,7 +55,7 @@ func (s *Sandbox) Describe() infra.SandboxInfo {
 		Reason:          reason,
 		IP:              s.GetIP(),
 		Template:        s.GetTemplate(),
-		Resource:        s.GetResource(),
+		Resources:       podresource.ResourceUnits(s.Spec.Template),
 		ShutdownTime:    timeout.ShutdownTime,
 		PauseTime:       timeout.PauseTime,
 		ClaimTime:       claimedAt,

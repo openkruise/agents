@@ -18,6 +18,7 @@ package sandbox_manager
 
 import (
 	"maps"
+	"slices"
 
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
@@ -44,6 +45,7 @@ func (m *SandboxManager) newSandboxView(sandbox infra.Sandbox) *SandboxView {
 // Info returns a copy of the observed business values.
 func (v *SandboxView) Info() infra.SandboxInfo {
 	info := v.info
+	info.Resources = slices.Clone(info.Resources)
 	info.Metadata = maps.Clone(info.Metadata)
 	if info.OpenKruise != nil {
 		openKruise := *info.OpenKruise

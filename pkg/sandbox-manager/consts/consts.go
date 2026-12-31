@@ -16,22 +16,13 @@ limitations under the License.
 
 package consts
 
-import (
-	"time"
-
-	"github.com/openkruise/agents/pkg/lifecycle/claim"
-)
+import "time"
 
 const (
-	// Neutral pool/claim defaults now live in pkg/lifecycle/claim (shared with
-	// the SandboxClaim controller); these aliases are kept for manager-internal
-	// callers during the transition.
-	DefaultPoolingCandidateCounts = claim.DefaultPoolingCandidateCounts
-	DefaultWaitReadyTimeout       = claim.DefaultWaitReadyTimeout
-	DefaultWaitCheckpointTimeout  = 60 * time.Second
-	DefaultWaitBoundPVCTimeout    = 60 * time.Second
-	DefaultClaimWorkers           = claim.DefaultClaimWorkers
-	DefaultCreateQPS              = claim.DefaultCreateQPS
+	DefaultWaitCheckpointTimeout = 60 * time.Second
+	DefaultWaitBoundPVCTimeout   = 60 * time.Second
+	DefaultClaimWorkers          = 500
+	DefaultCreateQPS             = 49
 )
 
 const (
@@ -46,15 +37,4 @@ const (
 	DefaultQuotaRedisBreakerD         = 30 * time.Second
 	DefaultQuotaAntiDriftInterval     = 5 * time.Minute
 	DefaultQuotaAntiDriftGrace        = 10 * time.Minute
-)
-
-// Sentinel values for ReserveFailedSandboxFor. The neutral definitions live in
-// pkg/lifecycle/claim; these aliases are kept for manager-internal callers.
-const (
-	// ReserveFailedSandboxNever instructs the backend to delete a failed
-	// sandbox immediately instead of keeping it around.
-	ReserveFailedSandboxNever = claim.ReserveFailedSandboxNever
-	// ReserveFailedSandboxForever instructs the backend to keep a failed
-	// sandbox indefinitely for debugging.
-	ReserveFailedSandboxForever = claim.ReserveFailedSandboxForever
 )

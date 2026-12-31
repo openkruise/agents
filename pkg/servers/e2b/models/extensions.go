@@ -25,8 +25,8 @@ import (
 	"time"
 
 	"github.com/distribution/reference"
+	"github.com/openkruise/agents/pkg/lifecycle"
 	"github.com/openkruise/agents/pkg/pausedretention"
-	"github.com/openkruise/agents/pkg/sandbox-manager/consts"
 	annotationutils "github.com/openkruise/agents/pkg/utils/annotations"
 	"github.com/openkruise/agents/pkg/utils/timeout"
 	"github.com/openkruise/agents/pkg/volumesize"
@@ -35,8 +35,6 @@ import (
 	apivalidation "k8s.io/apimachinery/pkg/api/validation"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/utils/ptr"
-
-	"github.com/openkruise/agents/api/v1alpha1"
 )
 
 // Sentinel string values accepted by the
@@ -46,34 +44,41 @@ const (
 	ReserveFailedSandboxValueForever = "forever"
 )
 
+const (
+	extensionPrefix = "e2b.agents.kruise.io/"
+	extensionTrue   = "true"
+	extensionFalse  = "false"
+)
+
 //goland:noinspection GoSnakeCaseUsage
 const (
-	ExtensionKeyClaimTimeout                  = v1alpha1.E2BPrefix + "claim-timeout-seconds"
-	ExtensionKeyWaitReadyTimeout              = v1alpha1.E2BPrefix + "wait-ready-timeout-seconds"
-	ExtensionKeyClaimWithCPURequest           = v1alpha1.E2BPrefix + "cpu-request"
-	ExtensionKeyClaimWithCPULimit             = v1alpha1.E2BPrefix + "cpu-limit"
-	ExtensionKeyClaimWithMemoryRequest        = v1alpha1.E2BPrefix + "memory-request"
-	ExtensionKeyClaimWithMemoryLimit          = v1alpha1.E2BPrefix + "memory-limit"
-	ExtensionKeyClaimWithImage                = v1alpha1.E2BPrefix + "image"
-	ExtensionKeyClaimWithCSIMount             = v1alpha1.E2BPrefix + "csi"
+	ExtensionKeyClaimTimeout                  = extensionPrefix + "claim-timeout-seconds"
+	ExtensionKeyWaitReadyTimeout              = extensionPrefix + "wait-ready-timeout-seconds"
+	ExtensionKeyClaimWithCPURequest           = extensionPrefix + "cpu-request"
+	ExtensionKeyClaimWithCPULimit             = extensionPrefix + "cpu-limit"
+	ExtensionKeyClaimWithMemoryRequest        = extensionPrefix + "memory-request"
+	ExtensionKeyClaimWithMemoryLimit          = extensionPrefix + "memory-limit"
+	ExtensionKeyClaimWithImage                = extensionPrefix + "image"
+	ExtensionKeyClaimWithCSIMount             = extensionPrefix + "csi"
 	ExtensionKeyClaimWithCSIMount_VolumeName  = ExtensionKeyClaimWithCSIMount + "-volume-name"
 	ExtensionKeyClaimWithCSIMount_SubPath     = ExtensionKeyClaimWithCSIMount + "-subpath"
 	ExtensionKeyClaimWithCSIMount_MountPoint  = ExtensionKeyClaimWithCSIMount + "-mount-point"
-	ExtensionKeyClaimWithCSIMount_MountConfig = v1alpha1.AnnotationCSIVolumeConfig
-	ExtensionKeySkipInitRuntime               = v1alpha1.E2BPrefix + "skip-init-runtime"
-	ExtensionKeyReserveFailedSandbox          = v1alpha1.E2BPrefix + "reserve-failed-sandbox"
-	ExtensionKeyReserveFailedSandboxFor       = v1alpha1.E2BPrefix + "reserve-failed-sandbox-for"
-	ExtensionKeyReservePausedSandboxDuration  = v1alpha1.E2BPrefix + "reserve-paused-sandbox-duration"
-	ExtensionKeyCreateOnNoStock               = v1alpha1.E2BPrefix + "create-on-no-stock"
-	ExtensionKeyNeverTimeout                  = v1alpha1.E2BPrefix + "never-timeout"
-	ExtensionKeyReturnPodIP                   = v1alpha1.AnnotationReturnSandboxIP
-	MetadataKeyPodIP                          = v1alpha1.E2BPrefix + "sandbox-ip"
-	MetadataKeySandboxResource                = v1alpha1.E2BPrefix + "sandbox-resource"
-	ExtensionKeySandboxName                   = v1alpha1.E2BPrefix + "sandbox-name"
-	ExtensionKeySandboxGenerateName           = v1alpha1.E2BPrefix + "sandbox-generate-name"
+	ExtensionKeyClaimWithCSIMount_MountConfig = ExtensionKeyClaimWithCSIMount + "-volume-config"
+	ExtensionKeySkipInitRuntime               = extensionPrefix + "skip-init-runtime"
+	ExtensionKeyReserveFailedSandbox          = extensionPrefix + "reserve-failed-sandbox"
+	ExtensionKeyReserveFailedSandboxFor       = extensionPrefix + "reserve-failed-sandbox-for"
+	ExtensionKeyReservePausedSandboxDuration  = extensionPrefix + "reserve-paused-sandbox-duration"
+	ExtensionKeyCreateOnNoStock               = extensionPrefix + "create-on-no-stock"
+	ExtensionKeyNeverTimeout                  = extensionPrefix + "never-timeout"
+	ExtensionKeyReturnPodIP                   = extensionPrefix + "return-sandbox-ip"
+	MetadataKeyClaimMethod                    = "agents.kruise.io/claim-method"
+	MetadataKeyPodIP                          = extensionPrefix + "sandbox-ip"
+	MetadataKeySandboxResource                = extensionPrefix + "sandbox-resource"
+	ExtensionKeySandboxName                   = extensionPrefix + "sandbox-name"
+	ExtensionKeySandboxGenerateName           = extensionPrefix + "sandbox-generate-name"
 	// ExtensionKeySecurityRules is the reserved metadata key carrying inline
 	// egress security rules as a JSON array of SecurityRule.
-	ExtensionKeySecurityRules = v1alpha1.MetadataKeySecurityRules
+	ExtensionKeySecurityRules = extensionPrefix + "security-rules"
 )
 
 const (
@@ -119,25 +124,25 @@ func (r *NewSandboxRequest) ParseExtensions() error {
 }
 
 func (r *NewSandboxRequest) parseCommonExtensions() error {
-	r.Extensions.SkipInitRuntime = r.Metadata[ExtensionKeySkipInitRuntime] == v1alpha1.True
+	r.Extensions.SkipInitRuntime = r.Metadata[ExtensionKeySkipInitRuntime] == extensionTrue
 	reserveFor, reserveForSet, err := r.parseAndRemoveReserveFailedSandboxFor()
 	if err != nil {
 		return err
 	}
 	if reserveForSet {
 		r.Extensions.ReserveFailedSandboxFor = reserveFor
-	} else if r.Metadata[ExtensionKeyReserveFailedSandbox] == v1alpha1.True {
-		r.Extensions.ReserveFailedSandboxFor = ptr.To(consts.ReserveFailedSandboxForever)
+	} else if r.Metadata[ExtensionKeyReserveFailedSandbox] == extensionTrue {
+		r.Extensions.ReserveFailedSandboxFor = ptr.To(lifecycle.ReserveFailedSandboxForever)
 	}
 	r.Extensions.ReservePausedSandboxDuration, err = r.parseAndRemoveReservePausedSandboxDuration()
 	if err != nil {
 		return err
 	}
 	if value, ok := r.Metadata[ExtensionKeyCreateOnNoStock]; ok {
-		r.Extensions.CreateOnNoStock = ptr.To(value != v1alpha1.False)
+		r.Extensions.CreateOnNoStock = ptr.To(value != extensionFalse)
 	}
-	r.Extensions.NeverTimeout = r.Metadata[ExtensionKeyNeverTimeout] == v1alpha1.True
-	r.Extensions.ReturnPodIP = r.Metadata[ExtensionKeyReturnPodIP] == v1alpha1.True
+	r.Extensions.NeverTimeout = r.Metadata[ExtensionKeyNeverTimeout] == extensionTrue
+	r.Extensions.ReturnPodIP = r.Metadata[ExtensionKeyReturnPodIP] == extensionTrue
 	delete(r.Metadata, ExtensionKeySkipInitRuntime)
 	delete(r.Metadata, ExtensionKeyReserveFailedSandbox)
 	delete(r.Metadata, ExtensionKeyCreateOnNoStock)
@@ -316,7 +321,7 @@ func (r *NewSandboxRequest) parseExtensionForMultiCSIMount() error {
 		return nil
 	}
 
-	var multiCsiMountConfig []v1alpha1.CSIMountConfig
+	var multiCsiMountConfig []CSIMountConfig
 	if err := json.Unmarshal([]byte(multiCsiMountConfigRaw), &multiCsiMountConfig); err != nil {
 		return fmt.Errorf("invalid multiCsiMountConfig [%s]: %s", ExtensionKeyClaimWithCSIMount_MountConfig, multiCsiMountConfigRaw)
 	}
@@ -358,14 +363,11 @@ func (r *NewSandboxRequest) parseExtensionsForSingleCSIMount() error {
 		return fmt.Errorf("invalid containerMountPoint [%s]", containerMountPoint)
 	}
 
-	r.Extensions.CSIMount = CSIMountExtension{
-		MountConfigs: make([]v1alpha1.CSIMountConfig, 0, 1),
-	}
-	r.Extensions.CSIMount.MountConfigs = append(r.Extensions.CSIMount.MountConfigs, v1alpha1.CSIMountConfig{
+	r.Extensions.CSIMount.MountConfigs = []CSIMountConfig{{
 		PvName:    persistentVolumeName,
 		MountPath: containerMountPoint,
 		SubPath:   subpath,
-	})
+	}}
 	delete(r.Metadata, ExtensionKeyClaimWithCSIMount_VolumeName)
 	delete(r.Metadata, ExtensionKeyClaimWithCSIMount_MountPoint)
 	delete(r.Metadata, ExtensionKeyClaimWithCSIMount_SubPath)
@@ -395,9 +397,9 @@ func (r *NewSandboxRequest) parseAndRemoveReserveFailedSandboxFor() (*time.Durat
 
 	switch raw {
 	case ReserveFailedSandboxValueNever:
-		return ptr.To(consts.ReserveFailedSandboxNever), true, nil
+		return ptr.To(lifecycle.ReserveFailedSandboxNever), true, nil
 	case ReserveFailedSandboxValueForever:
-		return ptr.To(consts.ReserveFailedSandboxForever), true, nil
+		return ptr.To(lifecycle.ReserveFailedSandboxForever), true, nil
 	}
 
 	duration, err := time.ParseDuration(raw)
@@ -440,9 +442,9 @@ func (r *NewSandboxRequest) parseAndRemoveQuantity(key string) (resource.Quantit
 func (s *NewSnapshotRequest) ParseExtensions(headers http.Header) error {
 	// KeepRunning
 	switch headers.Get(ExtensionHeaderSnapshotKeepRunning) {
-	case v1alpha1.True:
+	case extensionTrue:
 		s.Extensions.KeepRunning = ptr.To(true)
-	case v1alpha1.False:
+	case extensionFalse:
 		s.Extensions.KeepRunning = ptr.To(false)
 	}
 	// TTL

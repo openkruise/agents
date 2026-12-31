@@ -43,17 +43,19 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/rand"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/agent-runtime/storages"
 	"github.com/openkruise/agents/pkg/cache"
+	"github.com/openkruise/agents/pkg/cache/cachetest"
 	"github.com/openkruise/agents/pkg/identity"
-	"github.com/openkruise/agents/pkg/lifecycle/claim"
 	"github.com/openkruise/agents/pkg/proxy"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra/sandboxcr"
 	"github.com/openkruise/agents/pkg/sandbox-manager/quota"
 	quotaspec "github.com/openkruise/agents/pkg/sandbox-manager/quota/spec"
+	"github.com/openkruise/agents/pkg/sandboxresource"
 	crroute "github.com/openkruise/agents/pkg/sandboxroute/projection"
 	"github.com/openkruise/agents/pkg/sandboxstate"
 	"github.com/openkruise/agents/pkg/servers/e2b/keys"
@@ -69,14 +71,14 @@ import (
 func imageChecker(image string, controller *Controller) func(t *testing.T, resp *models.Sandbox) {
 	return func(t *testing.T, resp *models.Sandbox) {
 		sbx := GetSandbox(t, resp.SandboxID, getTestCRClient(controller))
-		assert.Equal(t, image, claim.GetImage(sbx))
+		assert.Equal(t, image, sbx.Spec.Template.Spec.Containers[0].Image)
 	}
 }
 
 func createTestCSIVolumes(t *testing.T, controller *Controller, names ...string) {
 	t.Helper()
 	const driver = "test-csi-driver"
-	controller.manager.GetInfra().(*sandboxcr.Infra).StorageRegistry.RegisterProvider(driver, &storages.MountProvider{})
+	getTestBackend(controller).StorageRegistry.RegisterProvider(driver, &storages.MountProvider{})
 	for _, name := range names {
 		require.NoError(t, getTestCRClient(controller).Create(t.Context(), &corev1.PersistentVolume{
 			ObjectMeta: metav1.ObjectMeta{Name: name},
@@ -428,7 +430,7 @@ func TestCreateSandbox(t *testing.T) {
 
 				assert.NotContains(t, sbx.Spec.Template.Labels, "regular-metadata-key")
 
-				podLabels := claim.GetPodLabels(sbx)
+				podLabels := sbx.Spec.Template.Labels
 				assert.Equal(t, "my-app", podLabels["app"])
 				assert.Equal(t, "test", podLabels["environment"])
 				assert.Equal(t, "backend", podLabels["team"])
@@ -592,21 +594,22 @@ func TestCreateSandboxReturnsImmediatelyWhenCreateOnNoStockHitsQuota(t *testing.
 	// being rejected by ResourceQuota. Forbidden create failures are classified
 	// as terminal platform errors, so CreateSandbox must return immediately
 	// instead of sleeping and retrying sandbox creation.
-	//
-	// Create-on-no-stock is a claim, so it creates through the neutral engine's
-	// hook (claim.DefaultCreateSandbox), not the sandboxcr clone hook.
 	quotaError := apierrors.NewForbidden(
 		schema.GroupResource{Group: "agents.kruise.io", Resource: "sandboxes"},
 		"quota-denied-sandbox",
 		fmt.Errorf("exceeded quota: cpu-quota, requested: cpu=2, used: cpu=10, limited: cpu=10"),
 	)
-	origCreateSandbox := claim.DefaultCreateSandbox
 	var createCalls atomic.Int32
-	claim.DefaultCreateSandbox = func(context.Context, *v1alpha1.Sandbox, ctrlclient.Client) (*v1alpha1.Sandbox, error) {
-		createCalls.Add(1)
-		return nil, quotaError
-	}
-	t.Cleanup(func() { claim.DefaultCreateSandbox = origCreateSandbox })
+	backend := getTestBackend(controller)
+	backend.Cache = cachetest.InterceptClient(backend.Cache, interceptor.Funcs{
+		Create: func(ctx context.Context, c ctrlclient.WithWatch, obj ctrlclient.Object, opts ...ctrlclient.CreateOption) error {
+			if _, ok := obj.(*v1alpha1.Sandbox); ok {
+				createCalls.Add(1)
+				return quotaError
+			}
+			return c.Create(ctx, obj, opts...)
+		},
+	})
 
 	user := &models.CreatedTeamAPIKey{
 		ID:   keys.AdminKeyID,
@@ -772,7 +775,7 @@ func TestCreateSandbox_UnlimitedKeyDoesNotCallQuota(t *testing.T) {
 	// Unlimited user (no QuotaSpec) must produce nil admission in the manager
 	// and generate zero quota acquire calls.
 	assert.Nil(t, user.QuotaSpec, "user must not have a QuotaSpec")
-	assert.NotNil(t, controller.manager.GetInfra(), "manager infra must be wired")
+	assert.NotNil(t, getTestBackend(controller), "manager infra must be wired")
 	assert.Equal(t, int64(0), fakeQuota.acquireCalls.Load())
 }
 
@@ -1853,17 +1856,12 @@ func TestDeleteSandbox(t *testing.T) {
 			assert.Equal(t, models.SandboxStateRunning, createResp.Body.State)
 
 			if tt.mockGetErr != nil {
-				infraInstance := controller.manager.GetInfra().(*sandboxcr.Infra)
+				infraInstance := getTestBackend(controller)
 				infraInstance.Cache = &fixedClaimedSandboxCache{Provider: infraInstance.Cache, err: tt.mockGetErr}
 			}
 
-			// Decorator: DefaultDeleteSandbox - control delete result (set after create)
 			if tt.mockDeleteErr != nil {
-				origDeleteSandbox := claim.DefaultDeleteSandbox
-				claim.DefaultDeleteSandbox = func(ctx context.Context, sbx *v1alpha1.Sandbox, client ctrlclient.Client) error {
-					return tt.mockDeleteErr
-				}
-				t.Cleanup(func() { claim.DefaultDeleteSandbox = origDeleteSandbox })
+				interceptSandboxDelete(controller, func() error { return tt.mockDeleteErr })
 			}
 
 			sandboxID := tt.sandboxID
@@ -2010,8 +2008,8 @@ func assertShortQuotaRequestReleaseDeadline(t *testing.T, ctx context.Context) {
 	require.True(t, ok, "release should use a bounded context")
 	remaining := time.Until(deadline)
 	require.Greater(t, remaining, time.Duration(0), "release deadline should not already be expired")
-	require.LessOrEqual(t, remaining, infra.SandboxAdmissionReleaseTimeout+50*time.Millisecond)
-	assert.Less(t, infra.SandboxAdmissionReleaseTimeout, time.Second)
+	require.LessOrEqual(t, remaining, sandboxresource.AdmissionReleaseTimeout+50*time.Millisecond)
+	assert.Less(t, sandboxresource.AdmissionReleaseTimeout, time.Second)
 }
 
 func TestDeleteSandbox_ReleaseErrorsStillReturnAcceptedDelete(t *testing.T) {
@@ -2162,11 +2160,7 @@ func TestDeleteSandbox_DeleteFailureDoesNotReleaseQuota(t *testing.T) {
 	require.Nil(t, apiErr)
 	require.NotNil(t, createResp.Body)
 
-	origDeleteSandbox := claim.DefaultDeleteSandbox
-	claim.DefaultDeleteSandbox = func(context.Context, *v1alpha1.Sandbox, ctrlclient.Client) error {
-		return fmt.Errorf("mock delete error")
-	}
-	t.Cleanup(func() { claim.DefaultDeleteSandbox = origDeleteSandbox })
+	interceptSandboxDelete(controller, func() error { return fmt.Errorf("mock delete error") })
 
 	_, apiErr = controller.DeleteSandbox(NewRequest(t, nil, nil, map[string]string{
 		"sandboxID": createResp.Body.SandboxID,
@@ -2198,7 +2192,7 @@ func TestDeleteSandbox_StalePendingCacheUsesRunningAPIObject(t *testing.T) {
 	stale.Status.Phase = v1alpha1.SandboxPending
 	stale.Status.Conditions = nil
 
-	infraInstance := controller.manager.GetInfra().(*sandboxcr.Infra)
+	infraInstance := getTestBackend(controller)
 	infraInstance.Cache = &fixedClaimedSandboxCache{Provider: infraInstance.Cache, sandbox: stale}
 	route, err := crroute.FromSandbox(fresh)
 	require.NoError(t, err)
@@ -2241,6 +2235,20 @@ func waitForSandboxState(t *testing.T, controller *Controller, sandboxID string,
 	}, time.Second, 10*time.Millisecond)
 }
 
+func interceptSandboxDelete(controller *Controller, beforeDelete func() error) {
+	backend := getTestBackend(controller)
+	backend.Cache = cachetest.InterceptClient(backend.Cache, interceptor.Funcs{
+		Delete: func(ctx context.Context, c ctrlclient.WithWatch, obj ctrlclient.Object, opts ...ctrlclient.DeleteOption) error {
+			if _, ok := obj.(*v1alpha1.Sandbox); ok {
+				if err := beforeDelete(); err != nil {
+					return err
+				}
+			}
+			return c.Delete(ctx, obj, opts...)
+		},
+	})
+}
+
 func TestDeleteSandboxProvisioningClaimedSandbox(t *testing.T) {
 	controller, fc, teardown := Setup(t)
 	defer teardown()
@@ -2257,12 +2265,10 @@ func TestDeleteSandboxProvisioningClaimedSandbox(t *testing.T) {
 	waitForSandboxState(t, controller, sandboxID, user, sandboxstate.Provisioning)
 
 	deleteCalls := 0
-	origDeleteSandbox := claim.DefaultDeleteSandbox
-	claim.DefaultDeleteSandbox = func(ctx context.Context, sbx *v1alpha1.Sandbox, client ctrlclient.Client) error {
+	interceptSandboxDelete(controller, func() error {
 		deleteCalls++
-		return origDeleteSandbox(ctx, sbx, client)
-	}
-	t.Cleanup(func() { claim.DefaultDeleteSandbox = origDeleteSandbox })
+		return nil
+	})
 
 	deleteResp, apiErr := controller.DeleteSandbox(NewRequest(t, nil, nil, map[string]string{
 		"sandboxID": sandboxID,
@@ -2295,12 +2301,10 @@ func TestDeleteSandboxTerminalDeadClaimedSandbox(t *testing.T) {
 	UpdateSandboxWhen(t, fc, sandboxID, Immediately, DoSetSandboxStatus(v1alpha1.SandboxTerminating, "", metav1.ConditionFalse))
 
 	deleteCalls := 0
-	origDeleteSandbox := claim.DefaultDeleteSandbox
-	claim.DefaultDeleteSandbox = func(ctx context.Context, sbx *v1alpha1.Sandbox, client ctrlclient.Client) error {
+	interceptSandboxDelete(controller, func() error {
 		deleteCalls++
-		return origDeleteSandbox(ctx, sbx, client)
-	}
-	t.Cleanup(func() { claim.DefaultDeleteSandbox = origDeleteSandbox })
+		return nil
+	})
 
 	deleteResp, apiErr := controller.DeleteSandbox(NewRequest(t, nil, nil, map[string]string{
 		"sandboxID": sandboxID,
@@ -2341,12 +2345,10 @@ func TestDeleteSandboxNonClaimedStateReturnsSuccessWithoutDelete(t *testing.T) {
 	assert.Equal(t, http.StatusNotFound, describeErr.Code)
 
 	deleteCalls := 0
-	origDeleteSandbox := claim.DefaultDeleteSandbox
-	claim.DefaultDeleteSandbox = func(ctx context.Context, sbx *v1alpha1.Sandbox, client ctrlclient.Client) error {
+	interceptSandboxDelete(controller, func() error {
 		deleteCalls++
-		return origDeleteSandbox(ctx, sbx, client)
-	}
-	t.Cleanup(func() { claim.DefaultDeleteSandbox = origDeleteSandbox })
+		return nil
+	})
 
 	deleteResp, apiErr := controller.DeleteSandbox(NewRequest(t, nil, nil, map[string]string{
 		"sandboxID": sandboxID,
@@ -2475,12 +2477,10 @@ func TestReservedFailedProvisioningSandboxKeepsNotFound(t *testing.T) {
 	}
 
 	deleteCalls := 0
-	origDeleteSandbox := claim.DefaultDeleteSandbox
-	claim.DefaultDeleteSandbox = func(ctx context.Context, sbx *v1alpha1.Sandbox, client ctrlclient.Client) error {
+	interceptSandboxDelete(controller, func() error {
 		deleteCalls++
-		return origDeleteSandbox(ctx, sbx, client)
-	}
-	t.Cleanup(func() { claim.DefaultDeleteSandbox = origDeleteSandbox })
+		return nil
+	})
 
 	deleteResp, apiErr := controller.DeleteSandbox(NewRequest(t, nil, nil, map[string]string{
 		"sandboxID": sandboxID,
@@ -3056,11 +3056,7 @@ func TestDeleteSandboxFailurePropagatesResourceContext(t *testing.T) {
 	}, nil, user))
 	require.Nil(t, err)
 
-	origDelete := claim.DefaultDeleteSandbox
-	claim.DefaultDeleteSandbox = func(context.Context, *v1alpha1.Sandbox, ctrlclient.Client) error {
-		return fmt.Errorf("delete backend unavailable")
-	}
-	t.Cleanup(func() { claim.DefaultDeleteSandbox = origDelete })
+	interceptSandboxDelete(controller, func() error { return fmt.Errorf("delete backend unavailable") })
 
 	_, apiErr := controller.DeleteSandbox(NewRequest(t, nil, nil, map[string]string{
 		"sandboxID": createResp.Body.SandboxID,

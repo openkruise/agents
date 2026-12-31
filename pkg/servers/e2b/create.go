@@ -30,7 +30,6 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/klog/v2"
 
-	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/pausedretention"
 	sandboxmanager "github.com/openkruise/agents/pkg/sandbox-manager"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
@@ -411,7 +410,7 @@ func (sc *Controller) mergeVolumeMounts(ctx context.Context, request *models.New
 		if apiErr != nil {
 			return apiErr
 		}
-		request.Extensions.CSIMount.MountConfigs = append(request.Extensions.CSIMount.MountConfigs, agentsv1alpha1.CSIMountConfig{
+		request.Extensions.CSIMount.MountConfigs = append(request.Extensions.CSIMount.MountConfigs, models.CSIMountConfig{
 			PvName:    id,
 			MountPath: vm.Path,
 		})

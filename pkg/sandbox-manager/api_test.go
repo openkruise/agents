@@ -48,11 +48,10 @@ import (
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	infracache "github.com/openkruise/agents/pkg/cache"
 	"github.com/openkruise/agents/pkg/cache/cachetest"
-	"github.com/openkruise/agents/pkg/lifecycle/claim"
+	"github.com/openkruise/agents/pkg/lifecycle"
 	"github.com/openkruise/agents/pkg/peers"
 	"github.com/openkruise/agents/pkg/proxy"
 	"github.com/openkruise/agents/pkg/sandbox-manager/config"
-	"github.com/openkruise/agents/pkg/sandbox-manager/consts"
 	"github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	infraid "github.com/openkruise/agents/pkg/sandbox-manager/infra/id"
@@ -576,30 +575,6 @@ func TestSandboxManager_ClaimSandbox(t *testing.T) {
 			if tt.failFirstCreation {
 				useFastCreationRetries(t)
 			}
-			if coldStart {
-				originalCreate := claim.DefaultCreateSandbox
-				claim.DefaultCreateSandbox = func(ctx context.Context, sbx *agentsv1alpha1.Sandbox, c ctrlclient.Client) (*agentsv1alpha1.Sandbox, error) {
-					sbx.Name = "cold-start-" + uuid.NewString()
-					sbx.UID = types.UID(uuid.NewString())
-					if tt.postReadyFailure {
-						sbx.Annotations[agentsv1alpha1.AnnotationRuntimeTLSPort] = "49984"
-					}
-					created, err := originalCreate(ctx, sbx, c)
-					if err != nil {
-						return nil, err
-					}
-					created.Status = agentsv1alpha1.SandboxStatus{Phase: agentsv1alpha1.SandboxRunning, PodInfo: agentsv1alpha1.PodInfo{PodIP: "1.2.3.4"}, Conditions: []metav1.Condition{{Type: string(agentsv1alpha1.SandboxConditionReady), Status: metav1.ConditionTrue}}}
-					if tt.postReadyFailure {
-						setCreationFailureFixture(created, tt.failFirstCreation && len(createdInstances) == 0)
-					}
-					createdInstances = append(createdInstances, created.DeepCopy())
-					if err := c.Status().Update(ctx, created); err != nil {
-						return nil, err
-					}
-					return created, nil
-				}
-				t.Cleanup(func() { claim.DefaultCreateSandbox = originalCreate })
-			}
 			testIP := "1.2.3.4"
 			createAt := metav1.Now()
 			for template, available := range tt.templateSetup {
@@ -714,17 +689,33 @@ func TestSandboxManager_ClaimSandbox(t *testing.T) {
 			if tt.networkFailure || tt.failTemplateRecheck {
 				recorder = recordManagerSpans(t)
 			}
-			if tt.networkFailure {
+			if coldStart || tt.networkFailure {
 				backend := manager.infra.(*sandboxcr.Infra)
-				wrapped := interceptor.NewClient(client.(ctrlclient.WithWatch), interceptor.Funcs{
+				backend.Cache = cachetest.InterceptClient(backend.Cache, interceptor.Funcs{
 					Create: func(ctx context.Context, c ctrlclient.WithWatch, obj ctrlclient.Object, opts ...ctrlclient.CreateOption) error {
-						if _, ok := obj.(*agentsv1alpha1.TrafficPolicy); ok {
+						if _, ok := obj.(*agentsv1alpha1.TrafficPolicy); ok && tt.networkFailure {
 							return assert.AnError
 						}
-						return c.Create(ctx, obj, opts...)
+						sbx, ok := obj.(*agentsv1alpha1.Sandbox)
+						if !ok || !coldStart {
+							return c.Create(ctx, obj, opts...)
+						}
+						sbx.Name = "cold-start-" + uuid.NewString()
+						sbx.UID = types.UID(uuid.NewString())
+						if tt.postReadyFailure {
+							sbx.Annotations[agentsv1alpha1.AnnotationRuntimeTLSPort] = "49984"
+						}
+						if err := c.Create(ctx, sbx, opts...); err != nil {
+							return err
+						}
+						sbx.Status = agentsv1alpha1.SandboxStatus{Phase: agentsv1alpha1.SandboxRunning, PodInfo: agentsv1alpha1.PodInfo{PodIP: "1.2.3.4"}, Conditions: []metav1.Condition{{Type: string(agentsv1alpha1.SandboxConditionReady), Status: metav1.ConditionTrue}}}
+						if tt.postReadyFailure {
+							setCreationFailureFixture(sbx, tt.failFirstCreation && len(createdInstances) == 0)
+						}
+						createdInstances = append(createdInstances, sbx.DeepCopy())
+						return c.Status().Update(ctx, sbx)
 					},
 				})
-				backend.Cache = deleteTestCache{Provider: backend.Cache, client: wrapped}
 			}
 			var claimed *SandboxView
 			var claimErr error
@@ -944,6 +935,7 @@ func TestSandboxManager_NamespaceAwareSandboxOptions(t *testing.T) {
 func TestSandboxViewKeepsOneObservation(t *testing.T) {
 	manager := &SandboxManager{}
 	backend := sandboxcr.AsSandbox(getSandboxForApiTest("view", func(sbx *agentsv1alpha1.Sandbox) {
+		sbx.Spec.Template = &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "app"}}}}
 		sbx.Annotations["app"] = "original"
 		sbx.Annotations[agentsv1alpha1.AnnotationRuntimeAccessToken] = "authorized"
 		sbx.Labels[agentsv1alpha1.LabelSandboxClaimMethod] = "original"
@@ -956,10 +948,13 @@ func TestSandboxViewKeepsOneObservation(t *testing.T) {
 	backend.Annotations[agentsv1alpha1.AnnotationRuntimeAccessToken] = "changed"
 	backend.Labels[agentsv1alpha1.LabelSandboxClaimMethod] = "replaced"
 	copy := view.Info()
+	require.Len(t, copy.Resources, 1)
+	copy.Resources[0].Name = "changed"
 	copy.Metadata["app"] = "changed"
 	copy.OpenKruise.ClaimMethod = "changed"
 
 	info := view.Info()
+	assert.Equal(t, "app", info.Resources[0].Name)
 	assert.Equal(t, "original", info.Metadata["app"])
 	assert.Equal(t, "authorized", view.Credentials().RuntimeAccessToken)
 	assert.NotContains(t, info.Metadata, agentsv1alpha1.AnnotationRuntimeAccessToken)
@@ -1643,7 +1638,7 @@ func TestSandboxManager_CloneSandbox(t *testing.T) {
 				Source:           checkpointID,
 				WaitReadyTimeout: 30 * time.Second,
 				OpenKruise: infra.OpenKruiseCreateOptions{
-					ReserveFailedSandboxFor: ptr.To(consts.ReserveFailedSandboxNever),
+					ReserveFailedSandboxFor: ptr.To(lifecycle.ReserveFailedSandboxNever),
 				},
 			},
 			generatorError:    fmt.Errorf("generate clone ID"),
@@ -2071,6 +2066,15 @@ func TestSandboxManager_DeleteSandbox(t *testing.T) {
 
 			CreateSandboxWithStatus(t, client, sandbox)
 
+			if tt.mockDeleteErr != nil {
+				backend := manager.infra.(*sandboxcr.Infra)
+				backend.Cache = cachetest.InterceptClient(backend.Cache, interceptor.Funcs{
+					Delete: func(context.Context, ctrlclient.WithWatch, ctrlclient.Object, ...ctrlclient.DeleteOption) error {
+						return tt.mockDeleteErr
+					},
+				})
+			}
+
 			// Get sandbox
 			sbx, err := manager.GetSandbox(t.Context(), testUser, []string{sandboxstate.Running, sandboxstate.Paused}, infra.GetSandboxOptions{
 				SandboxID: sandboxid.Resolve(sandbox),
@@ -2083,15 +2087,6 @@ func TestSandboxManager_DeleteSandbox(t *testing.T) {
 			initialRoute, err := sbx.handle.GetRoute(t.Context())
 			require.NoError(t, err)
 			manager.proxy.SetRoute(initialRoute)
-
-			// Decorator: DefaultDeleteSandbox - control delete result (set after getting sandbox)
-			if tt.mockDeleteErr != nil {
-				origDeleteSandbox := claim.DefaultDeleteSandbox
-				claim.DefaultDeleteSandbox = func(ctx context.Context, s *agentsv1alpha1.Sandbox, c ctrlclient.Client) error {
-					return tt.mockDeleteErr
-				}
-				t.Cleanup(func() { claim.DefaultDeleteSandbox = origDeleteSandbox })
-			}
 
 			// Delete sandbox
 			result := "success"
@@ -2626,7 +2621,7 @@ func TestSandboxManagerQuotaAdmission(t *testing.T) {
 			require.NotNil(t, admission)
 
 			// The admission's Acquire should call quota.Acquire with the correct user.
-			require.NoError(t, admission.Acquire(t.Context(), "lock-1", infra.SandboxResource{}))
+			require.NoError(t, admission.Acquire(t.Context(), "lock-1", nil))
 			assert.Equal(t, "user-1", quotaMgr.lastAcquire.User)
 			assert.Equal(t, "lock-1", quotaMgr.lastAcquire.LockString)
 			assert.Equal(t, []quotaspec.QuotaScope{quotaspec.ScopeRunning}, quotaMgr.lastAcquire.Scopes)
@@ -2910,7 +2905,7 @@ func TestSandboxManagerPauseResumeRouteConfirmation(t *testing.T) {
 				_, err := manager.ResumeSandbox(ctx, manager.newSandboxView(sbx), infra.ResumeOptions{})
 				return err
 			},
-			routeErr: claim.ErrSandboxIdentityChanged,
+			routeErr: assert.AnError,
 		},
 	}
 	for _, tt := range tests {
@@ -2958,7 +2953,7 @@ func TestSandboxManagerSyncRouteErrors(t *testing.T) {
 		sbx := sandboxcr.AsSandbox(getSandboxForApiTest("resume-route-unavailable"), nil)
 		_, err := manager.ResumeSandbox(t.Context(), manager.newSandboxView(&routeAfterPauseResumeSandbox{
 			Sandbox:  sbx,
-			routeErr: claim.ErrSandboxIdentityChanged,
+			routeErr: assert.AnError,
 		}), infra.ResumeOptions{})
 		require.NoError(t, err)
 		_, present := manager.proxy.LoadRoute(sbx.GetSandboxID())

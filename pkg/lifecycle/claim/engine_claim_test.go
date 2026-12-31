@@ -44,6 +44,7 @@ import (
 	"github.com/openkruise/agents/pkg/autopause"
 	infracache "github.com/openkruise/agents/pkg/cache"
 	"github.com/openkruise/agents/pkg/cache/cachetest"
+	"github.com/openkruise/agents/pkg/sandboxresource"
 	"github.com/openkruise/agents/pkg/sandboxstate"
 	"github.com/openkruise/agents/pkg/utils/expectations"
 	"github.com/openkruise/agents/pkg/utils/runtime"
@@ -155,8 +156,8 @@ func TestClearFailedSandboxDeletionOutcome(t *testing.T) {
 			}).Build()
 			sandbox := NewSandbox(obj, &apiReaderOverrideCache{client: fc})
 			var released []string
-			admission := &SandboxAdmission{
-				Acquire: func(context.Context, string, SandboxResource) error { return nil },
+			admission := &sandboxresource.SandboxAdmission{
+				Acquire: func(context.Context, string, []sandboxresource.ResourceUnit) error { return nil },
 				Release: func(_ context.Context, lock string) error {
 					released = append(released, lock)
 					return nil

@@ -86,7 +86,7 @@ func (s *Sandbox) GetOwner() string {
 }
 
 func (s *Sandbox) GetQuotaAllocationID() string {
-	return quotaLockStringOf(s.Sandbox)
+	return quotaAllocationIDOf(s.Sandbox)
 }
 
 func (s *Sandbox) GetRoute(ctx context.Context) (sandboxroute.Route, error) {
@@ -250,7 +250,7 @@ func (s *Sandbox) SaveTimeoutWithPolicy(ctx context.Context, opts infra.SaveTime
 		if state, _ := utils.GetSandboxState(sbx); state != sandboxstate.Running {
 			return false, managererrors.NewError(managererrors.ErrorConflict, "sandbox %s is not running", sandboxid.Resolve(sbx))
 		}
-		current := timeout.GetTimeoutFromSandbox(sbx)
+		current := sandboxobservation.Timeout(sbx)
 		log.Info("data fetched before saving timeout", "current", current)
 
 		shouldUpdate := false
@@ -281,11 +281,7 @@ func (s *Sandbox) SaveTimeoutWithPolicy(ctx context.Context, opts infra.SaveTime
 }
 
 func (s *Sandbox) GetTimeout() timeout.Options {
-	return timeout.GetTimeoutFromSandbox(s.Sandbox)
-}
-
-func (s *Sandbox) GetResource() infra.SandboxResource {
-	return claim.GetResource(s.Sandbox)
+	return sandboxobservation.Timeout(s.Sandbox)
 }
 
 func validatePause(sbx *agentsv1alpha1.Sandbox) error {
@@ -308,7 +304,7 @@ func (s *Sandbox) Pause(ctx context.Context, opts infra.PauseOptions) (err error
 		return err
 	}
 
-	cond := GetSandboxCondition(s.Sandbox, agentsv1alpha1.SandboxConditionPaused)
+	cond := claim.GetSandboxCondition(s.Sandbox, agentsv1alpha1.SandboxConditionPaused)
 	if s.Status.Phase == agentsv1alpha1.SandboxPaused {
 		if cond.Status == metav1.ConditionTrue {
 			log.Info("sandbox is already paused")
@@ -319,7 +315,7 @@ func (s *Sandbox) Pause(ctx context.Context, opts infra.PauseOptions) (err error
 
 	pauseTask, err := s.Cache.NewSandboxPauseTask(ctx, s.Sandbox)
 	if err != nil {
-		return err
+		return lifecycleTaskError(err)
 	}
 	defer pauseTask.Release()
 	updated, err := s.retryUpdate(ctx, func(sbx *agentsv1alpha1.Sandbox) (bool, error) {
@@ -333,7 +329,7 @@ func (s *Sandbox) Pause(ctx context.Context, opts infra.PauseOptions) (err error
 		}
 		sbx.Spec.Paused = true
 		if opts.Timeout != nil {
-			current := timeout.GetTimeoutFromSandbox(sbx)
+			current := sandboxobservation.Timeout(sbx)
 			if !timeout.Equal(current, *opts.Timeout) {
 				setTimeout(sbx, *opts.Timeout)
 			}
@@ -411,11 +407,11 @@ func (s *Sandbox) Resume(ctx context.Context, opts infra.ResumeOptions) (err err
 	}
 	resumeTask, err := s.Cache.NewSandboxResumeTask(ctx, s.Sandbox)
 	if err != nil {
-		return err
+		return lifecycleTaskError(err)
 	}
 	defer resumeTask.Release()
 
-	cond := GetSandboxCondition(s.Sandbox, agentsv1alpha1.SandboxConditionReady)
+	cond := claim.GetSandboxCondition(s.Sandbox, agentsv1alpha1.SandboxConditionReady)
 	if cond.Status == metav1.ConditionTrue {
 		log.Info("sandbox is already resumed")
 		s.routeNeedsRefresh = true

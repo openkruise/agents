@@ -33,6 +33,16 @@ linters:
       # dependency closure is checked by the "Verify controller dependency
       # boundary" step in .github/workflows/ci.yaml.
       rules:
+        native-claim:
+          files:
+            - "**/*.go"
+            - "!**/pkg/sandbox-manager/infra/sandboxcr/**"
+            - "!**/pkg/sandbox-gateway/wake/**"
+            - "!**/pkg/controller/**"
+            - "!**/cmd/agent-sandbox-controller/**"
+          deny:
+            - pkg: "github.com/openkruise/agents/pkg/lifecycle/claim$"
+              desc: "Only the OpenKruise backend, the independent controller and Gateway wake may import the native claim engine"
         sandbox-control-plane:
           files: ["**/pkg/servers/**", "**/pkg/sandbox-manager/**", "!$test"]
           deny:
@@ -81,6 +91,15 @@ linters:
               desc: "Keep Kubernetes clients in concrete Infra"
             - pkg: "sigs.k8s.io/controller-runtime"
               desc: "Keep Kubernetes clients and caches in concrete Infra"
+        sandbox-resource-neutral:
+          files: ["**/pkg/sandboxresource/*.go"]
+          deny:
+            - pkg: "k8s.io/"
+              desc: "Keep Kubernetes dependencies in backend-specific packages"
+            - pkg: "sigs.k8s.io/"
+              desc: "Keep Kubernetes dependencies in backend-specific packages"
+            - pkg: "github.com/openkruise/agents/api/v1alpha1"
+              desc: "Keep Sandbox CRD types out of the shared resource contract"
         controller-dependencies:
           files:
             - "**/cmd/agent-sandbox-controller/**"
@@ -126,7 +145,7 @@ linters:
           - lll
         path: internal/*
       # Keep test files excluded from the general linters, but let depguard
-      # enforce the controller dependency boundary in test files as well.
+      # enforce dependency boundaries in test files as well.
       # Add any newly enabled non-depguard linter to this list.
       - linters:
           - copyloopvar

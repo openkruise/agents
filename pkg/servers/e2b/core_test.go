@@ -29,6 +29,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -421,18 +422,19 @@ func setupWithInfraCache(t *testing.T, quotaEnforcer sandboxmanager.QuotaEnforce
 	require.NoError(t, fc.Create(t.Context(), secret))
 
 	proxyServer := proxy.NewServer(opts)
+	builder := sandboxcr.NewInfraBuilder(opts).WithCache(infraCache).WithAPIReader(fc).WithRouteReader(proxyServer)
 	sandboxManager, err := sandboxmanager.NewSandboxManagerBuilder(opts).
 		WithRequestAdapter(controller.adapter).
 		WithQuotaEnforcer(quotaEnforcer).
 		WithCustomInfra(func() (infra.Builder, error) {
-			return sandboxcr.NewInfraBuilder(opts).
-				WithCache(infraCache).
-				WithAPIReader(fc).
-				WithRouteReader(proxyServer), nil
+			return builder, nil
 		}).
 		Build()
 	require.NoError(t, err)
-	require.NoError(t, sandboxManager.GetInfra().Run(t.Context()))
+	backend := builder.Build().(*sandboxcr.Infra)
+	require.NoError(t, backend.Run(t.Context()))
+	testBackends.Store(controller, backend)
+	t.Cleanup(func() { testBackends.Delete(controller) })
 
 	controller.manager = sandboxManager
 	controller.registerRoutes()
@@ -955,12 +957,20 @@ func CreateCheckpointAndTemplateInNamespace(t *testing.T, controller *Controller
 	}
 }
 
+// Keep test access to the injected backend outside the production Manager API.
+var testBackends sync.Map
+
+func getTestBackend(controller *Controller) *sandboxcr.Infra {
+	backend, _ := testBackends.Load(controller)
+	return backend.(*sandboxcr.Infra)
+}
+
 func getTestCache(controller *Controller) infracache.Provider {
-	return controller.manager.GetInfra().GetCache()
+	return getTestBackend(controller).Cache
 }
 
 func getTestInfraRoutes(controller *Controller) *proxy.Server {
-	return controller.manager.GetInfra().(*sandboxcr.Infra).Routes.(*proxy.Server)
+	return getTestBackend(controller).Routes.(*proxy.Server)
 }
 
 func getTestCRClient(controller *Controller) ctrlclient.Client {

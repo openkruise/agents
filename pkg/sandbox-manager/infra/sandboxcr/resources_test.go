@@ -25,10 +25,10 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 
 	"github.com/openkruise/agents/api/v1alpha1"
-	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
+	"github.com/openkruise/agents/pkg/sandboxresource"
 )
 
-func TestTemplateResourceUnits(t *testing.T) {
+func TestResourceUnits(t *testing.T) {
 	i, c := NewTestInfra(t)
 	pod := &corev1.PodTemplateSpec{}
 	pod.Spec.Containers = []corev1.Container{
@@ -44,7 +44,7 @@ func TestTemplateResourceUnits(t *testing.T) {
 			Limits: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("512Mi")},
 		}},
 	}
-	check := func(units []infra.ResourceUnit) {
+	check := func(units []sandboxresource.ResourceUnit) {
 		t.Helper()
 		require.Len(t, units, 2)
 		app, worker := units[0], units[1]
@@ -58,6 +58,10 @@ func TestTemplateResourceUnits(t *testing.T) {
 		assert.Empty(t, worker.Requests)
 		assert.Equal(t, int64(512<<20), worker.Limits.MemoryBytes)
 	}
+	sandbox := &v1alpha1.Sandbox{}
+	sandbox.Spec.Template = pod
+	check(AsSandbox(sandbox, nil).Describe().Resources)
+
 	version := &v1alpha1.SandboxTemplate{}
 	version.Namespace, version.Name = "team-a", "version"
 	version.Spec.Template = pod

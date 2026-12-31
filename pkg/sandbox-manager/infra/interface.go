@@ -19,21 +19,12 @@ package infra
 import (
 	"context"
 	"errors"
+	"slices"
 	"time"
 
-	"github.com/openkruise/agents/pkg/cache"
-	claim "github.com/openkruise/agents/pkg/lifecycle/claim"
+	"github.com/openkruise/agents/pkg/sandboxresource"
 	"github.com/openkruise/agents/pkg/sandboxroute"
 	"github.com/openkruise/agents/pkg/utils/timeout"
-)
-
-// ResourceList and SandboxResource are neutral, backend-independent resource
-// summaries defined once in pkg/lifecycle/claim so the claim engine and the
-// independent Sandbox controller can share them. The infra aliases keep the
-// established infra.* names for sandbox-manager callers.
-type (
-	ResourceList    = claim.ResourceList
-	SandboxResource = claim.SandboxResource
 )
 
 type QuotaSandboxSourceProvider interface {
@@ -47,11 +38,18 @@ type QuotaSandboxSource interface {
 }
 
 type QuotaSandboxSnapshot struct {
-	Owner      string
-	LockString string
-	Resource   SandboxResource
-	Live       bool
-	Running    bool
+	Owner        string
+	AllocationID string
+	Resources    []sandboxresource.ResourceUnit
+	Live         bool
+	Running      bool
+}
+
+// Equal reports whether the snapshots have identical quota-relevant state.
+func (s QuotaSandboxSnapshot) Equal(other QuotaSandboxSnapshot) bool {
+	return s.Owner == other.Owner && s.AllocationID == other.AllocationID &&
+		s.Live == other.Live && s.Running == other.Running &&
+		slices.Equal(s.Resources, other.Resources)
 }
 
 type QuotaSandboxEvent struct {
@@ -257,7 +255,6 @@ type Infrastructure interface {
 	HasTemplate(ctx context.Context, opts HasTemplateOptions) (bool, error)
 	// HasCheckpoint may wait for backend visibility unless NoWait is set and must honor ctx cancellation.
 	HasCheckpoint(ctx context.Context, opts HasCheckpointOptions) (bool, error)
-	GetCache() cache.Provider // Get the CacheProvider for the infra
 	GetSandboxRouteSource() sandboxroute.Source
 	// SelectSandboxes returns sandboxes in the requested scope. If distinct
 	// instances in that scope share a public ID, return ErrSandboxIDAmbiguous

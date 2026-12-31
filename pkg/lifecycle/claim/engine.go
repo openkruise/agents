@@ -46,8 +46,12 @@ import (
 	cacheutils "github.com/openkruise/agents/pkg/cache/utils"
 	"github.com/openkruise/agents/pkg/externalhook"
 	"github.com/openkruise/agents/pkg/identity"
+	"github.com/openkruise/agents/pkg/lifecycle"
 	"github.com/openkruise/agents/pkg/lifecycle/pool"
 	"github.com/openkruise/agents/pkg/sandboxmetrics"
+	"github.com/openkruise/agents/pkg/sandboxobservation"
+	"github.com/openkruise/agents/pkg/sandboxresource"
+	"github.com/openkruise/agents/pkg/sandboxresource/podresource"
 	"github.com/openkruise/agents/pkg/sandboxstate"
 	"github.com/openkruise/agents/pkg/tracing"
 	"github.com/openkruise/agents/pkg/utils"
@@ -110,7 +114,7 @@ func ValidateAndInitClaimOptions(opts Options) (Options, error) {
 		opts.ClaimTimeout = DefaultClaimTimeout
 	}
 	if opts.WaitReadyTimeout <= 0 {
-		opts.WaitReadyTimeout = DefaultWaitReadyTimeout
+		opts.WaitReadyTimeout = lifecycle.DefaultWaitReadyTimeout
 	}
 	if opts.ReserveFailedSandboxFor == nil {
 		opts.ReserveFailedSandboxFor = ptr.To(DefaultReserveFailedSandboxFor)
@@ -189,11 +193,27 @@ func unsupportedResourceNames(requests, limits corev1.ResourceList) []corev1.Res
 	return names
 }
 
-func ReleaseAdmission(ctx context.Context, admission *SandboxAdmission, lockString string) {
+// AcquireAdmission reserves resources before persisting a claim or clone.
+// If the context is canceled after acquisition, it releases the reservation.
+func AcquireAdmission(ctx context.Context, admission *sandboxresource.SandboxAdmission, lockString string, template *corev1.PodTemplateSpec) error {
+	if admission != nil && admission.Acquire != nil {
+		if err := admission.Acquire(ctx, lockString, podresource.ResourceUnits(template)); err != nil {
+			klog.FromContext(ctx).Error(err, "failed to acquire sandbox admission", "lockString", lockString)
+			return err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		ReleaseAdmission(ctx, admission, lockString)
+		return err
+	}
+	return nil
+}
+
+func ReleaseAdmission(ctx context.Context, admission *sandboxresource.SandboxAdmission, lockString string) {
 	if admission == nil || admission.Acquire == nil || admission.Release == nil || lockString == "" {
 		return
 	}
-	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), quotaReleaseTimeout)
+	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sandboxresource.AdmissionReleaseTimeout)
 	defer cancel()
 	if err := admission.Release(releaseCtx, lockString); err != nil {
 		klog.FromContext(releaseCtx).Error(err, "failed to release sandbox admission", "lockString", lockString)
@@ -365,14 +385,7 @@ func acquireClaimWorker(ctx context.Context, claimLockChannel chan struct{}) (fu
 func lockPickedSandbox(ctx context.Context, sbx *Sandbox, lockType LockType, opts Options, lockString string,
 	cache infracache.Provider) error {
 	log := klog.FromContext(ctx)
-	if admission := opts.Admission; admission != nil && admission.Acquire != nil {
-		if err := admission.Acquire(ctx, lockString, sbx.GetResource()); err != nil {
-			log.Error(err, "failed to acquire sandbox admission", "lockString", lockString)
-			return err
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		ReleaseAdmission(ctx, opts.Admission, lockString)
+	if err := AcquireAdmission(ctx, opts.Admission, lockString, sbx.Spec.Template); err != nil {
 		return err
 	}
 
@@ -561,7 +574,7 @@ func RunClaimPostProcesses(ctx context.Context, sbx *Sandbox, lockType LockType,
 // reserveFor. A nil reserveFor falls back to DefaultReserveFailedSandboxFor.
 // It is exported so the sandbox-manager clone path reuses the same cleanup and
 // admission-release semantics as the claim engine.
-func ClearFailedSandbox(ctx context.Context, sbx *Sandbox, err error, reserveFor *time.Duration, admission *SandboxAdmission, lockString string) error {
+func ClearFailedSandbox(ctx context.Context, sbx *Sandbox, err error, reserveFor *time.Duration, admission *sandboxresource.SandboxAdmission, lockString string) error {
 	if err == nil || sbx == nil {
 		return err
 	}
@@ -605,7 +618,7 @@ func reserveFailedSandbox(ctx context.Context, sbx *Sandbox, opts timeoututils.O
 		labels[v1alpha1.LabelSandboxReservedFailed] = v1alpha1.True
 		s.SetLabels(labels)
 
-		if !opts.ShutdownTime.IsZero() && !timeoututils.Equal(timeoututils.GetTimeoutFromSandbox(s), opts) {
+		if !opts.ShutdownTime.IsZero() && !timeoututils.Equal(sandboxobservation.Timeout(s), opts) {
 			ApplyTimeout(s, opts)
 			changed = true
 		}

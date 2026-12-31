@@ -16,7 +16,11 @@ limitations under the License.
 
 package infra
 
-import "time"
+import (
+	"time"
+
+	"github.com/openkruise/agents/pkg/sandboxresource"
+)
 
 // SandboxInfo contains the business values of one backend observation.
 type SandboxInfo struct {
@@ -35,8 +39,8 @@ type SandboxInfo struct {
 	IP string
 	// Template is the name of the template used to deliver the instance.
 	Template string
-	// Resource describes the instance's CPU, memory, and disk.
-	Resource SandboxResource
+	// Resources describes each independently sized part of the instance.
+	Resources []sandboxresource.ResourceUnit
 	// ShutdownTime is the reclaim deadline. Zero means no shutdown deadline.
 	ShutdownTime time.Time
 	// PauseTime is the auto-pause deadline. Zero means no auto-pause deadline.

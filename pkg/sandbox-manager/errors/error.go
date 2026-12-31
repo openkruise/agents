@@ -24,14 +24,15 @@ import (
 type ErrorCode string
 
 const (
-	ErrorNotFound      = ErrorCode("NotFound")
-	ErrorNotAllowed    = ErrorCode("NotAllowed")
-	ErrorInternal      = ErrorCode("Internal")
-	ErrorConflict      = ErrorCode("Conflict")
-	ErrorUnknown       = ErrorCode("Unknown")
-	ErrorBadRequest    = ErrorCode("BadRequest")
-	ErrorQuotaExceeded = ErrorCode("QuotaExceeded")
-	ErrorUnavailable   = ErrorCode("Unavailable")
+	ErrorNotFound            = ErrorCode("NotFound")
+	ErrorNotAllowed          = ErrorCode("NotAllowed")
+	ErrorInternal            = ErrorCode("Internal")
+	ErrorConflict            = ErrorCode("Conflict")
+	ErrorOperationInProgress = ErrorCode("OperationInProgress")
+	ErrorUnknown             = ErrorCode("Unknown")
+	ErrorBadRequest          = ErrorCode("BadRequest")
+	ErrorQuotaExceeded       = ErrorCode("QuotaExceeded")
+	ErrorUnavailable         = ErrorCode("Unavailable")
 )
 
 // ErrTemplateCacheUnavailable identifies a missing template cache without exposing backend errors.

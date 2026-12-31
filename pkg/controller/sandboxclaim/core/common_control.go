@@ -43,6 +43,7 @@ import (
 	"github.com/openkruise/agents/pkg/controller/sandboxset"
 	"github.com/openkruise/agents/pkg/externalhook"
 	"github.com/openkruise/agents/pkg/features"
+	"github.com/openkruise/agents/pkg/lifecycle"
 	claimengine "github.com/openkruise/agents/pkg/lifecycle/claim"
 	"github.com/openkruise/agents/pkg/utils"
 	annotationutils "github.com/openkruise/agents/pkg/utils/annotations"
@@ -464,7 +465,7 @@ func (c *commonControl) buildClaimOptions(ctx context.Context, claim *agentsv1al
 	}
 	var reserveFailedSandboxFor *time.Duration
 	if claim.Spec.ReserveFailedSandbox {
-		reserveFailedSandboxFor = ptr.To(claimengine.ReserveFailedSandboxForever)
+		reserveFailedSandboxFor = ptr.To(lifecycle.ReserveFailedSandboxForever)
 	}
 	// known-limit: Recycled Sandboxes reset spec only; existing VKPod execution
 	// config may remain stale even when probe claims skip virtual-node candidates.

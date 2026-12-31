@@ -26,7 +26,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/openkruise/agents/pkg/sandbox-manager/consts"
+	"github.com/openkruise/agents/pkg/lifecycle"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
@@ -373,7 +373,7 @@ func TestInfra_CheckpointClaimBecomesVisibleOnDelivery(t *testing.T) {
 	quota, err = instance.ListLiveQuotaSandboxesByOwner(ctx, owner)
 	require.NoError(t, err)
 	require.Len(t, quota, 1)
-	assert.Equal(t, "checkpoint-lock", quota[0].LockString)
+	assert.Equal(t, "checkpoint-lock", quota[0].AllocationID)
 }
 
 func TestInfra_GetClaimedSandboxWithOptions_NamespaceScoped(t *testing.T) {
@@ -1079,7 +1079,7 @@ func TestInfra_CloneSandboxRetriesWaitReadyFailure(t *testing.T) {
 		// backoff initial wait, while the first attempt fails fast on
 		// WaitReady (20ms).
 		CreateTimeout: 5 * time.Second,
-		OpenKruise:    infra.OpenKruiseCreateOptions{ReserveFailedSandboxFor: ptr.To(consts.ReserveFailedSandboxNever)},
+		OpenKruise:    infra.OpenKruiseCreateOptions{ReserveFailedSandboxFor: ptr.To(lifecycle.ReserveFailedSandboxNever)},
 	}
 	sbx, metrics, err := infraInstance.cloneSandbox(t.Context(), createOptions{CreateSandboxOptions: opts})
 	require.NoError(t, err)
@@ -1137,7 +1137,7 @@ func TestInfra_CloneSandboxDoesNotRetryCreateFailure(t *testing.T) {
 				// transient retries succeed and the always-failing case
 				// still hits the deadline after multiple attempts.
 				CreateTimeout: 8 * time.Second,
-				OpenKruise:    infra.OpenKruiseCreateOptions{ReserveFailedSandboxFor: ptr.To(consts.ReserveFailedSandboxNever)},
+				OpenKruise:    infra.OpenKruiseCreateOptions{ReserveFailedSandboxFor: ptr.To(lifecycle.ReserveFailedSandboxNever)},
 			}
 			sbx, metrics, err := infraInstance.cloneSandbox(t.Context(), createOptions{CreateSandboxOptions: opts})
 			require.Error(t, err)
@@ -1890,7 +1890,7 @@ func TestBuildClaimError_PreservesTerminalError(t *testing.T) {
 		name            string
 		err             error
 		lastError       error
-		failures        []infra.PickSandboxFailure
+		failures        []claim.PickSandboxFailure
 		expectErrorCode managererrors.ErrorCode
 		expectCause     bool
 	}{

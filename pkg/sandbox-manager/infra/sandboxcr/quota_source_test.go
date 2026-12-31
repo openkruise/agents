@@ -33,23 +33,19 @@ import (
 
 func TestQuotaSnapshotFromSandbox(t *testing.T) {
 	tests := []struct {
-		name        string
-		mutate      func(*v1alpha1.Sandbox)
-		wantOwner   string
-		wantLock    string
-		wantLive    bool
-		wantRunning bool
-		wantCPU     int64
-		wantMemory  int64
+		name             string
+		mutate           func(*v1alpha1.Sandbox)
+		wantOwner        string
+		wantAllocationID string
+		wantLive         bool
+		wantRunning      bool
 	}{
 		{
-			name:        "running live sandbox",
-			wantOwner:   "owner-1",
-			wantLock:    "lock-1",
-			wantLive:    true,
-			wantRunning: true,
-			wantCPU:     1500,
-			wantMemory:  2,
+			name:             "running live sandbox",
+			wantOwner:        "owner-1",
+			wantAllocationID: "lock-1",
+			wantLive:         true,
+			wantRunning:      true,
 		},
 		{
 			name: "paused live sandbox",
@@ -57,32 +53,26 @@ func TestQuotaSnapshotFromSandbox(t *testing.T) {
 				sbx.Spec.Paused = true
 				sbx.Status.Phase = v1alpha1.SandboxPaused
 			},
-			wantOwner:  "owner-1",
-			wantLock:   "lock-1",
-			wantLive:   true,
-			wantCPU:    1500,
-			wantMemory: 2,
+			wantOwner:        "owner-1",
+			wantAllocationID: "lock-1",
+			wantLive:         true,
 		},
 		{
 			name: "terminating sandbox is not live",
 			mutate: func(sbx *v1alpha1.Sandbox) {
 				sbx.Status.Phase = v1alpha1.SandboxTerminating
 			},
-			wantOwner:  "owner-1",
-			wantLock:   "lock-1",
-			wantCPU:    1500,
-			wantMemory: 2,
+			wantOwner:        "owner-1",
+			wantAllocationID: "lock-1",
 		},
 		{
-			name: "empty owner and lock are preserved for quota skip",
+			name: "empty owner and allocation ID are preserved for quota skip",
 			mutate: func(sbx *v1alpha1.Sandbox) {
 				sbx.Annotations[v1alpha1.AnnotationOwner] = ""
 				sbx.Annotations[v1alpha1.AnnotationLock] = ""
 			},
 			wantLive:    true,
 			wantRunning: true,
-			wantCPU:     1500,
-			wantMemory:  2,
 		},
 	}
 
@@ -96,11 +86,12 @@ func TestQuotaSnapshotFromSandbox(t *testing.T) {
 			got, ok := quotaSnapshotFromSandbox(sbx)
 			require.True(t, ok)
 			assert.Equal(t, tt.wantOwner, got.Owner)
-			assert.Equal(t, tt.wantLock, got.LockString)
+			assert.Equal(t, tt.wantAllocationID, got.AllocationID)
 			assert.Equal(t, tt.wantLive, got.Live)
 			assert.Equal(t, tt.wantRunning, got.Running)
-			assert.Equal(t, tt.wantCPU, got.Resource.Limits.CPUMilli)
-			assert.Equal(t, tt.wantMemory, got.Resource.Limits.MemoryMB)
+			require.Len(t, got.Resources, 1)
+			assert.Equal(t, int64(1500), got.Resources[0].Limits.CPUMilli)
+			assert.Equal(t, int64(1<<20+1), got.Resources[0].Limits.MemoryBytes)
 		})
 	}
 }
@@ -114,7 +105,8 @@ func TestQuotaSnapshotFromSandboxIsValue(t *testing.T) {
 	sbx.Spec.Template.Spec.Containers[0].Resources.Limits[corev1.ResourceMemory] = resource.MustParse("64Mi")
 
 	assert.Equal(t, "owner-1", got.Owner)
-	assert.Equal(t, int64(2), got.Resource.Limits.MemoryMB)
+	require.Len(t, got.Resources, 1)
+	assert.Equal(t, int64(1<<20+1), got.Resources[0].Limits.MemoryBytes)
 }
 
 func TestQuotaEventFromObject(t *testing.T) {
@@ -157,7 +149,7 @@ func TestQuotaEventFromObject(t *testing.T) {
 			if tt.wantOK {
 				assert.Equal(t, tt.wantDeleted, got.Deleted)
 				assert.Equal(t, "owner-1", got.Snapshot.Owner)
-				assert.Equal(t, "lock-1", got.Snapshot.LockString)
+				assert.Equal(t, "lock-1", got.Snapshot.AllocationID)
 				return
 			}
 			assert.Equal(t, before+1, testutil.ToFloat64(quotaSourceEventDropTotal.WithLabelValues("invalid_tombstone")))
@@ -186,6 +178,16 @@ func TestQuotaEventFromUpdateObject(t *testing.T) {
 			wantOK: true,
 		},
 		{
+			name:   "changed resource limit emits event",
+			oldObj: quotaSourceSandbox(),
+			newObj: func() *v1alpha1.Sandbox {
+				sbx := quotaSourceSandbox()
+				sbx.Spec.Template.Spec.Containers[0].Resources.Limits[corev1.ResourceMemory] = resource.MustParse("4Mi")
+				return sbx
+			}(),
+			wantOK: true,
+		},
+		{
 			name:   "changed snapshot emits event",
 			oldObj: quotaSourceSandbox(),
 			newObj: func() *v1alpha1.Sandbox {
@@ -204,7 +206,7 @@ func TestQuotaEventFromUpdateObject(t *testing.T) {
 			assert.Equal(t, tt.wantOK, ok)
 			if tt.wantOK {
 				assert.Equal(t, "owner-1", got.Snapshot.Owner)
-				assert.Equal(t, "lock-1", got.Snapshot.LockString)
+				assert.Equal(t, "lock-1", got.Snapshot.AllocationID)
 				assert.False(t, got.Deleted)
 				assert.True(t, got.Snapshot.Live)
 			}
@@ -233,7 +235,7 @@ func TestQuotaSourceListLiveQuotaSandboxesByOwner(t *testing.T) {
 	got, err := source.ListLiveQuotaSandboxesByOwner(t.Context(), "owner-1")
 	require.NoError(t, err)
 	require.Len(t, got, 1)
-	assert.Equal(t, "lock-1", got[0].LockString)
+	assert.Equal(t, "lock-1", got[0].AllocationID)
 }
 
 func quotaSourceSandbox() *v1alpha1.Sandbox {

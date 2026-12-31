@@ -117,6 +117,13 @@ if enforce then
 	end
 end
 
+-- Lua rounds a saturated CPU footprint to 2^63. HINCRBY cannot store it
+-- so reject the reservation before any write. A script error would
+-- instead trigger fail-open admission and count against the breaker.
+if amount(newEntry, 'limits.cpu') >= 2^63 then
+	return 'REJECTED'
+end
+
 for _, dim in ipairs(dims) do
 	local scopes = {}
 	for scope, _ in pairs(oldScopes) do

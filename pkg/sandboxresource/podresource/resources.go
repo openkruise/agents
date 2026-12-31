@@ -14,7 +14,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package sandboxcr
+// Package podresource converts Pod templates to sandbox resource units.
+package podresource
 
 import (
 	"math"
@@ -22,35 +23,36 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 
-	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
+	"github.com/openkruise/agents/pkg/sandboxresource"
 )
 
-func templateResources(template *corev1.PodTemplateSpec) []infra.ResourceUnit {
+// ResourceUnits returns requests and limits for each regular container in pod order.
+func ResourceUnits(template *corev1.PodTemplateSpec) []sandboxresource.ResourceUnit {
 	if template == nil {
 		return nil
 	}
-	units := make([]infra.ResourceUnit, len(template.Spec.Containers))
+	units := make([]sandboxresource.ResourceUnit, len(template.Spec.Containers))
 	for i := range template.Spec.Containers {
 		container := &template.Spec.Containers[i]
-		units[i] = infra.ResourceUnit{
+		units[i] = sandboxresource.ResourceUnit{
 			Name:     container.Name,
-			Requests: templateAmounts(container.Resources.Requests),
-			Limits:   templateAmounts(container.Resources.Limits),
+			Requests: resourceAmounts(container.Resources.Requests),
+			Limits:   resourceAmounts(container.Resources.Limits),
 		}
 	}
 	return units
 }
 
-func templateAmounts(resources corev1.ResourceList) infra.ResourceAmounts {
-	return infra.ResourceAmounts{
-		CPUMilli:    templateAmount(resources.Cpu(), resource.Milli),
-		MemoryBytes: templateAmount(resources.Memory(), 0),
-		DiskBytes:   templateAmount(resources.StorageEphemeral(), 0),
+func resourceAmounts(resources corev1.ResourceList) sandboxresource.ResourceAmounts {
+	return sandboxresource.ResourceAmounts{
+		CPUMilli:    resourceAmount(resources.Cpu(), resource.Milli),
+		MemoryBytes: resourceAmount(resources.Memory(), 0),
+		DiskBytes:   resourceAmount(resources.StorageEphemeral(), 0),
 	}
 }
 
 // ScaledValue rounds up to the requested unit but can overflow int64.
-func templateAmount(q *resource.Quantity, scale resource.Scale) int64 {
+func resourceAmount(q *resource.Quantity, scale resource.Scale) int64 {
 	if q.Cmp(*resource.NewScaledQuantity(math.MaxInt64, scale)) >= 0 {
 		return math.MaxInt64
 	}

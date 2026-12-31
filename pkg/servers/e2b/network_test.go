@@ -569,7 +569,7 @@ func TestE2BNetworkWithCommonPolicyBackend(t *testing.T) {
 	defer CreateSandboxPool(t, fixture, template, 1)()
 	user := adminTestUser()
 	backend := &commonPolicyBackend{
-		Infrastructure: fixture.manager.GetInfra(),
+		Infrastructure: getTestBackend(fixture),
 		sandbox:        &commonPolicySandbox{},
 	}
 	manager, err := sandboxmanager.NewSandboxManagerBuilder(fixture.mgrOpts).

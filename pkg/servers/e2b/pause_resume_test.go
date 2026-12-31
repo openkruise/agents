@@ -403,6 +403,37 @@ func TestPauseSandboxConflict(t *testing.T) {
 	}
 }
 
+func TestResumeAndConnectDuringPause(t *testing.T) {
+	controller, fc, teardown := Setup(t)
+	defer teardown()
+	user := adminTestUser()
+	const template = "active-pause"
+	defer CreateSandboxPool(t, controller, template, 1)()
+	created, apiErr := controller.CreateSandbox(NewRequest(t, nil, models.NewSandboxRequest{
+		TemplateID: template,
+		Metadata:   map[string]string{models.ExtensionKeySkipInitRuntime: "true"},
+	}, nil, user))
+	require.Nil(t, apiErr)
+	id := created.Body.SandboxID
+	pauseSandboxHelper(t, controller, fc, id, false, false, user)
+	task, err := getTestCache(controller).NewSandboxPauseTask(t.Context(), GetSandbox(t, id, fc))
+	require.NoError(t, err)
+	defer task.Release()
+
+	request := func() *http.Request {
+		return NewRequest(t, nil, models.SetTimeoutRequest{TimeoutSeconds: 300}, map[string]string{"sandboxID": id}, user)
+	}
+	_, apiErr = controller.ResumeSandbox(request())
+	require.NotNil(t, apiErr)
+	assert.Equal(t, http.StatusConflict, apiErr.Code)
+	assert.Contains(t, apiErr.Message, "another action(Pause)'s wait task already exists")
+
+	_, apiErr = controller.ConnectSandbox(request())
+	require.NotNil(t, apiErr)
+	assert.Equal(t, http.StatusInternalServerError, apiErr.Code)
+	assert.Contains(t, apiErr.Message, "another action(Pause)'s wait task already exists")
+}
+
 func pauseSandboxHelper(t *testing.T, controller *Controller, client client.Client, sandboxID string, pausing, resuming bool, user *models.CreatedTeamAPIKey) {
 	req := NewRequest(t, nil, nil, map[string]string{
 		"sandboxID": sandboxID,
@@ -1033,7 +1064,7 @@ func TestResumeSandboxCustomRetentionPlaceholderDoesNotBackfillAnnotation(t *tes
 	assert.WithinDuration(t, after.Spec.PauseTime.Time.Add(30*time.Minute), after.Spec.ShutdownTime.Time, 5*time.Second)
 }
 
-func TestPauseSandboxErrorCode(t *testing.T) {
+func TestPauseResumeErrorCode(t *testing.T) {
 	tests := []struct {
 		name         string
 		err          error
@@ -1045,8 +1076,8 @@ func TestPauseSandboxErrorCode(t *testing.T) {
 			expectStatus: http.StatusConflict,
 		},
 		{
-			name:         "wait task conflict returns conflict",
-			err:          fmt.Errorf("pause failed: %w", cacheutils.ErrWaitTaskConflict),
+			name:         "competing operation returns conflict",
+			err:          fmt.Errorf("pause failed: %w", managererrors.NewError(managererrors.ErrorOperationInProgress, "resume in progress")),
 			expectStatus: http.StatusConflict,
 		},
 		{
@@ -1063,42 +1094,7 @@ func TestPauseSandboxErrorCode(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.expectStatus, pauseSandboxErrorCode(tt.err))
-		})
-	}
-}
-
-func TestResumeSandboxErrorCode(t *testing.T) {
-	tests := []struct {
-		name         string
-		err          error
-		expectStatus int
-	}{
-		{
-			name:         "manager conflict returns conflict",
-			err:          managererrors.NewError(managererrors.ErrorConflict, "resume conflict"),
-			expectStatus: http.StatusConflict,
-		},
-		{
-			name:         "wait task conflict returns conflict",
-			err:          fmt.Errorf("resume failed: %w", cacheutils.ErrWaitTaskConflict),
-			expectStatus: http.StatusConflict,
-		},
-		{
-			name:         "kubernetes not found returns not found",
-			err:          apierrors.NewNotFound(schema.GroupResource{Group: agentsv1alpha1.GroupVersion.Group, Resource: "sandboxes"}, "sandbox-id"),
-			expectStatus: http.StatusNotFound,
-		},
-		{
-			name:         "unknown error returns internal server error",
-			err:          errors.New("resume failed"),
-			expectStatus: http.StatusInternalServerError,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.expectStatus, resumeSandboxErrorCode(tt.err))
+			assert.Equal(t, tt.expectStatus, pauseResumeErrorCode(tt.err))
 		})
 	}
 }
@@ -1133,7 +1129,7 @@ func TestResumeSandbox(t *testing.T) {
 		},
 		{
 			// IsSandboxResumable rejects Paused+!Ready ("SandboxIsPausing") with
-			// ErrorConflict, which resumeSandboxErrorCode maps to 409.
+			// ErrorConflict, which pauseResumeErrorCode maps to 409.
 			name:         "resume sandbox: pausing",
 			paused:       true,
 			pausing:      true,

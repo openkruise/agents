@@ -18,11 +18,13 @@ package sandboxobservation
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/utils/timeout"
 )
 
 func TestCondition(t *testing.T) {
@@ -92,6 +94,37 @@ func TestCondition(t *testing.T) {
 			if result.Message != tt.expected.Message {
 				t.Errorf("Expected message %s, got %s", tt.expected.Message, result.Message)
 			}
+		})
+	}
+}
+
+func TestTimeout(t *testing.T) {
+	shutdown := time.Date(2026, time.January, 1, 0, 2, 0, 0, time.UTC)
+	pause := shutdown.Add(-time.Minute)
+	shutdownTime := metav1.NewTime(shutdown.Add(750 * time.Millisecond))
+	pauseTime := metav1.NewTime(pause.Add(500 * time.Millisecond))
+
+	for _, tt := range []struct {
+		name     string
+		shutdown *metav1.Time
+		pause    *metav1.Time
+		want     timeout.Options
+	}{
+		{name: "no deadlines"},
+		{name: "shutdown only", shutdown: &shutdownTime, want: timeout.Options{ShutdownTime: shutdown}},
+		{name: "pause only", pause: &pauseTime, want: timeout.Options{PauseTime: pause}},
+		{
+			name:     "both deadlines",
+			shutdown: &shutdownTime,
+			pause:    &pauseTime,
+			want:     timeout.Options{ShutdownTime: shutdown, PauseTime: pause},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			sandbox := &agentsv1alpha1.Sandbox{
+				Spec: agentsv1alpha1.SandboxSpec{ShutdownTime: tt.shutdown, PauseTime: tt.pause},
+			}
+			assert.Equal(t, tt.want, Timeout(sandbox))
 		})
 	}
 }

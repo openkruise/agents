@@ -163,13 +163,13 @@ func TestBuildLifecycleOptions(t *testing.T) {
 func TestBuildMountOptions(t *testing.T) {
 	for _, tt := range []struct {
 		name    string
-		configs []v1alpha1.CSIMountConfig
+		configs []models.CSIMountConfig
 		want    []infra.MountConfig
 	}{
-		{name: "no mounts", configs: []v1alpha1.CSIMountConfig{}},
+		{name: "no mounts", configs: []models.CSIMountConfig{}},
 		{
 			name: "mount identity and access options",
-			configs: []v1alpha1.CSIMountConfig{{
+			configs: []models.CSIMountConfig{{
 				MountID: "mount-a", PvName: "pv-a", MountPath: "/data", SubPath: "user", ReadOnly: true,
 			}},
 			want: []infra.MountConfig{{
@@ -178,7 +178,7 @@ func TestBuildMountOptions(t *testing.T) {
 		},
 		{
 			name: "preserve order and per-mount provider attributes",
-			configs: []v1alpha1.CSIMountConfig{
+			configs: []models.CSIMountConfig{
 				{PvName: "pv-oss", MountPath: "/models", Attributes: map[string]string{"credentialProviderName": "reader", "kmsKeyId": "key"}},
 				{PvName: "pv-nas", MountPath: "/workspace"},
 				{PvName: "pv-bucket", MountPath: "/output", Attributes: map[string]string{"bucketSpace": "results", "bucketSpacePrefix": "job", "region": "cn-hangzhou"}},
@@ -758,7 +758,7 @@ func TestMergeVolumeMounts(t *testing.T) {
 	tests := []struct {
 		name        string
 		body        string
-		wantConfigs []agentsv1alpha1.CSIMountConfig
+		wantConfigs []models.CSIMountConfig
 		expectError string
 		errorCode   int
 	}{
@@ -771,7 +771,7 @@ func TestMergeVolumeMounts(t *testing.T) {
 					{"name":"model-weights","path":"/models"}
 				]
 			}`,
-			wantConfigs: []agentsv1alpha1.CSIMountConfig{
+			wantConfigs: []models.CSIMountConfig{
 				{PvName: "pv-data-001", MountPath: "/data"},
 				{PvName: "pv-models-002", MountPath: "/models"},
 			},
@@ -789,7 +789,7 @@ func TestMergeVolumeMounts(t *testing.T) {
 					{"name":"model-weights","path":"/volume-path"}
 				]
 			}`,
-			wantConfigs: []agentsv1alpha1.CSIMountConfig{
+			wantConfigs: []models.CSIMountConfig{
 				{PvName: "oss-pv-sandbox-system", MountPath: "/data-oss", SubPath: "data-subPath"},
 				{PvName: "pv-models-002", MountPath: "/volume-path"},
 			},
@@ -804,7 +804,7 @@ func TestMergeVolumeMounts(t *testing.T) {
 					{"name":"model-weights","path":"/models"}
 				]
 			}`,
-			wantConfigs: []agentsv1alpha1.CSIMountConfig{
+			wantConfigs: []models.CSIMountConfig{
 				{PvName: "metadata-pv", MountPath: "/data", SubPath: "sub", ReadOnly: true},
 				{PvName: "pv-models-002", MountPath: "/models"},
 			},
@@ -818,7 +818,7 @@ func TestMergeVolumeMounts(t *testing.T) {
 					{"name":"harness-data","path":"/data"}
 				]
 			}`,
-			wantConfigs: []agentsv1alpha1.CSIMountConfig{
+			wantConfigs: []models.CSIMountConfig{
 				{PvName: "pv-data-001", MountPath: "/data", SubPath: "sub", ReadOnly: true},
 			},
 		},
@@ -832,7 +832,7 @@ func TestMergeVolumeMounts(t *testing.T) {
 					{"name":"model-weights","path":"/extra"}
 				]
 			}`,
-			wantConfigs: []agentsv1alpha1.CSIMountConfig{
+			wantConfigs: []models.CSIMountConfig{
 				{PvName: "pv-data-001", MountPath: "/data"},
 				{PvName: "metadata-pv", MountPath: "/models"},
 				{PvName: "pv-models-002", MountPath: "/extra"},
@@ -1115,7 +1115,7 @@ func TestCreateSandboxWaitsForEitherSource(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			controller, client, teardown := Setup(t)
 			defer teardown()
-			instance := controller.manager.GetInfra().(*sandboxcr.Infra)
+			instance := getTestBackend(controller)
 			// Exercise the real cache lookup with an indexed fake store.
 			instance.Cache = &templateLookupTestCache{
 				Provider: instance.Cache.(*cachetest.Cache).Cache, templateErr: tt.templateErr, checkpointErr: tt.checkpointErr,
@@ -1227,7 +1227,7 @@ func TestCreateSandbox_TopLevelLookupErrors(t *testing.T) {
 			fakeQuota := &fakeQuotaManager{}
 			controller, client, teardown := SetupWithQuota(t, fakeQuota)
 			defer teardown()
-			instance := controller.manager.GetInfra().(*sandboxcr.Infra)
+			instance := getTestBackend(controller)
 			original := instance.Cache
 			lookupCache := &templateLookupTestCache{
 				Provider: original, templateErr: tt.templateErr, checkpointErr: tt.checkpointErr,

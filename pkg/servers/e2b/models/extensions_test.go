@@ -17,11 +17,12 @@ limitations under the License.
 package models
 
 import (
+	"encoding/json"
 	"net/http"
 	"testing"
 	"time"
 
-	"github.com/openkruise/agents/pkg/sandbox-manager/consts"
+	"github.com/openkruise/agents/pkg/lifecycle"
 	"github.com/openkruise/agents/pkg/utils/timeout"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -31,6 +32,13 @@ import (
 
 	"github.com/openkruise/agents/api/v1alpha1"
 )
+
+func TestProtocolKeysMatchCRDConstants(t *testing.T) {
+	assert.Equal(t, v1alpha1.AnnotationCSIVolumeConfig, ExtensionKeyClaimWithCSIMount_MountConfig)
+	assert.Equal(t, v1alpha1.AnnotationReturnSandboxIP, ExtensionKeyReturnPodIP)
+	assert.Equal(t, v1alpha1.MetadataKeySecurityRules, ExtensionKeySecurityRules)
+	assert.Equal(t, v1alpha1.LabelSandboxClaimMethod, MetadataKeyClaimMethod)
+}
 
 func TestParseExtensions(t *testing.T) {
 	tests := []struct {
@@ -52,13 +60,6 @@ func TestParseExtensions(t *testing.T) {
 			name:     "empty metadata",
 			metadata: map[string]string{},
 			wantErr:  false,
-			expectExtension: NewSandboxRequestExtension{
-				ReservePausedSandboxDuration: timeout.ReservePausedSandboxDurationForeverValue,
-			},
-		},
-		{
-			name:     "reserve paused sandbox defaults when metadata absent",
-			metadata: map[string]string{},
 			expectExtension: NewSandboxRequestExtension{
 				ReservePausedSandboxDuration: timeout.ReservePausedSandboxDurationForeverValue,
 			},
@@ -131,7 +132,7 @@ func TestParseExtensions(t *testing.T) {
 			},
 			wantErr: false,
 			expectExtension: NewSandboxRequestExtension{
-				ReserveFailedSandboxFor:      ptr.To(consts.ReserveFailedSandboxNever),
+				ReserveFailedSandboxFor:      ptr.To(lifecycle.ReserveFailedSandboxNever),
 				ReservePausedSandboxDuration: timeout.ReservePausedSandboxDurationForeverValue,
 			},
 		},
@@ -142,7 +143,7 @@ func TestParseExtensions(t *testing.T) {
 			},
 			wantErr: false,
 			expectExtension: NewSandboxRequestExtension{
-				ReserveFailedSandboxFor:      ptr.To(consts.ReserveFailedSandboxForever),
+				ReserveFailedSandboxFor:      ptr.To(lifecycle.ReserveFailedSandboxForever),
 				ReservePausedSandboxDuration: timeout.ReservePausedSandboxDurationForeverValue,
 			},
 		},
@@ -164,7 +165,7 @@ func TestParseExtensions(t *testing.T) {
 			},
 			wantErr: false,
 			expectExtension: NewSandboxRequestExtension{
-				ReserveFailedSandboxFor:      ptr.To(consts.ReserveFailedSandboxNever),
+				ReserveFailedSandboxFor:      ptr.To(lifecycle.ReserveFailedSandboxNever),
 				ReservePausedSandboxDuration: timeout.ReservePausedSandboxDurationForeverValue,
 			},
 		},
@@ -191,7 +192,7 @@ func TestParseExtensions(t *testing.T) {
 			},
 			wantErr: false,
 			expectExtension: NewSandboxRequestExtension{
-				ReserveFailedSandboxFor:      ptr.To(consts.ReserveFailedSandboxForever),
+				ReserveFailedSandboxFor:      ptr.To(lifecycle.ReserveFailedSandboxForever),
 				ReservePausedSandboxDuration: timeout.ReservePausedSandboxDurationForeverValue,
 			},
 		},
@@ -203,7 +204,7 @@ func TestParseExtensions(t *testing.T) {
 			},
 			wantErr: false,
 			expectExtension: NewSandboxRequestExtension{
-				ReserveFailedSandboxFor:      ptr.To(consts.ReserveFailedSandboxNever),
+				ReserveFailedSandboxFor:      ptr.To(lifecycle.ReserveFailedSandboxNever),
 				ReservePausedSandboxDuration: timeout.ReservePausedSandboxDurationForeverValue,
 			},
 		},
@@ -319,7 +320,7 @@ func TestParseExtensions(t *testing.T) {
 			expectExtension: NewSandboxRequestExtension{
 				ReservePausedSandboxDuration: timeout.ReservePausedSandboxDurationForeverValue,
 				CSIMount: CSIMountExtension{
-					MountConfigs: []v1alpha1.CSIMountConfig{
+					MountConfigs: []CSIMountConfig{
 						{
 							PvName:    "test-volume",
 							MountPath: "/valid/path",
@@ -336,46 +337,11 @@ func TestParseExtensions(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			name: "invalid csi mount extension - missing mount point",
-			metadata: map[string]string{
-				ExtensionKeyClaimWithCSIMount_VolumeName: "test-volume",
-			},
-			wantErr: true,
-		},
-		{
-			name: "invalid csi mount extension - invalid mount point",
-			metadata: map[string]string{
-				ExtensionKeyClaimWithCSIMount_VolumeName: "test-volume",
-				ExtensionKeyClaimWithCSIMount_MountPoint: "/invalid/../path",
-			},
-			wantErr: true,
-		},
-		{
 			name: "invalid claim timeout",
 			metadata: map[string]string{
 				ExtensionKeyClaimTimeout: "invalid",
 			},
 			wantErr: true,
-		},
-		{
-			name: "valid csi mount extension",
-			metadata: map[string]string{
-				ExtensionKeyClaimWithCSIMount_VolumeName: "test-volume",
-				ExtensionKeyClaimWithCSIMount_MountPoint: "/valid/path",
-			},
-			wantErr: false,
-			expectExtension: NewSandboxRequestExtension{
-				ReservePausedSandboxDuration: timeout.ReservePausedSandboxDurationForeverValue,
-				CSIMount: CSIMountExtension{
-					MountConfigs: []v1alpha1.CSIMountConfig{
-						{
-							PvName:    "test-volume",
-							MountPath: "/valid/path",
-							SubPath:   "",
-						},
-					},
-				},
-			},
 		},
 		{
 			name: "valid csi mount extension with subpath",
@@ -388,7 +354,7 @@ func TestParseExtensions(t *testing.T) {
 			expectExtension: NewSandboxRequestExtension{
 				ReservePausedSandboxDuration: timeout.ReservePausedSandboxDurationForeverValue,
 				CSIMount: CSIMountExtension{
-					MountConfigs: []v1alpha1.CSIMountConfig{
+					MountConfigs: []CSIMountConfig{
 						{
 							PvName:    "test-volume",
 							MountPath: "/valid/path",
@@ -409,7 +375,7 @@ func TestParseExtensions(t *testing.T) {
 			expectExtension: NewSandboxRequestExtension{
 				ReservePausedSandboxDuration: timeout.ReservePausedSandboxDurationForeverValue,
 				CSIMount: CSIMountExtension{
-					MountConfigs: []v1alpha1.CSIMountConfig{
+					MountConfigs: []CSIMountConfig{
 						{
 							PvName:    "test-volume",
 							MountPath: "/valid/path",
@@ -418,28 +384,6 @@ func TestParseExtensions(t *testing.T) {
 					},
 				},
 			},
-		},
-		{
-			name: "invalid csi mount extension - missing volume name",
-			metadata: map[string]string{
-				ExtensionKeyClaimWithCSIMount_MountPoint: "/valid/path",
-			},
-			wantErr: true,
-		},
-		{
-			name: "invalid csi mount extension - missing mount point",
-			metadata: map[string]string{
-				ExtensionKeyClaimWithCSIMount_VolumeName: "test-volume",
-			},
-			wantErr: true,
-		},
-		{
-			name: "invalid csi mount extension - invalid mount point",
-			metadata: map[string]string{
-				ExtensionKeyClaimWithCSIMount_VolumeName: "test-volume",
-				ExtensionKeyClaimWithCSIMount_MountPoint: "/invalid/../path",
-			},
-			wantErr: true,
 		},
 	}
 
@@ -1031,274 +975,73 @@ func TestParseExtensionLabels(t *testing.T) {
 }
 
 func TestParseExtensionForMultiCSIMount(t *testing.T) {
-	tests := []struct {
-		name               string
-		metadata           map[string]string
-		expectError        bool
-		expectedErrorSub   string
-		expectedMountCount int
-		expectedMounts     []v1alpha1.CSIMountConfig
+	for _, tt := range []struct {
+		name    string
+		config  string
+		want    []CSIMountConfig
+		wantErr string
 	}{
+		{name: "config absent"},
 		{
-			name:               "no multi csi mount config",
-			metadata:           map[string]string{},
-			expectError:        false,
-			expectedMountCount: 0,
+			name:   "one mount with an empty subpath",
+			config: `[{"pvName":"vol1","mountPath":"/data","subPath":""}]`,
+			want:   []CSIMountConfig{{PvName: "vol1", MountPath: "/data"}},
 		},
 		{
-			name: "valid multi csi mount config with single mount",
-			metadata: map[string]string{
-				ExtensionKeyClaimWithCSIMount_MountConfig: `[{"pvName":"vol1","mountPath":"/data","subPath":"data"}]`,
-			},
-			expectError:        false,
-			expectedMountCount: 1,
-			expectedMounts: []v1alpha1.CSIMountConfig{
+			name: "preserves ordered mounts and per-mount options",
+			config: `[
+				{"mountID":"mount-1","pvName":"vol1","mountPath":"/var/lib/data","subPath":"user/projects/data","readOnly":true,"attributes":{"bucket":"data"}},
+				{"pvName":"vol2","mountPath":"/var/log/app","subPath":"logs/production","readOnly":false}
+			]`,
+			want: []CSIMountConfig{
 				{
-					PvName:    "vol1",
-					MountPath: "/data",
-					SubPath:   "data",
+					MountID:    "mount-1",
+					PvName:     "vol1",
+					MountPath:  "/var/lib/data",
+					SubPath:    "user/projects/data",
+					ReadOnly:   true,
+					Attributes: map[string]string{"bucket": "data"},
 				},
+				{PvName: "vol2", MountPath: "/var/log/app", SubPath: "logs/production"},
 			},
+		},
+		{name: "malformed JSON", config: `invalid-json`, wantErr: "invalid multiCsiMountConfig"},
+		{
+			name:    "relative mount path",
+			config:  `[{"pvName":"vol1","mountPath":"relative/path"}]`,
+			wantErr: "invalid containerMountPoint",
 		},
 		{
-			name: "valid multi csi mount config with multiple mounts",
-			metadata: map[string]string{
-				ExtensionKeyClaimWithCSIMount_MountConfig: `[{"pvName":"vol1","mountPath":"/data","subPath":"data"},{"pvName":"vol2","mountPath":"/logs","subPath":"logs"}]`,
-			},
-			expectError:        false,
-			expectedMountCount: 2,
-			expectedMounts: []v1alpha1.CSIMountConfig{
-				{
-					PvName:    "vol1",
-					MountPath: "/data",
-					SubPath:   "data",
-				},
-				{
-					PvName:    "vol2",
-					MountPath: "/logs",
-					SubPath:   "logs",
-				},
-			},
+			name:    "empty mount path",
+			config:  `[{"pvName":"vol1","mountPath":""}]`,
+			wantErr: "invalid containerMountPoint",
 		},
 		{
-			name: "valid multi csi mount config with mountID",
-			metadata: map[string]string{
-				ExtensionKeyClaimWithCSIMount_MountConfig: `[{"mountID":"mount-123","pvName":"vol1","mountPath":"/data"}]`,
-			},
-			expectError:        false,
-			expectedMountCount: 1,
-			expectedMounts: []v1alpha1.CSIMountConfig{
-				{
-					MountID:   "mount-123",
-					PvName:    "vol1",
-					MountPath: "/data",
-				},
-			},
+			name:    "traversal in a later mount is also rejected",
+			config:  `[{"pvName":"vol1","mountPath":"/data"},{"pvName":"vol2","mountPath":"/data/../logs"}]`,
+			wantErr: "invalid containerMountPoint",
 		},
-		{
-			name: "valid multi csi mount with readOnly true",
-			metadata: map[string]string{
-				ExtensionKeyClaimWithCSIMount_MountConfig: `[{"pvName":"vol1","mountPath":"/data","readOnly":true}]`,
-			},
-			expectError:        false,
-			expectedMountCount: 1,
-			expectedMounts: []v1alpha1.CSIMountConfig{
-				{
-					PvName:    "vol1",
-					MountPath: "/data",
-					ReadOnly:  true,
-				},
-			},
-		},
-		{
-			name: "valid multi csi mount with readOnly false",
-			metadata: map[string]string{
-				ExtensionKeyClaimWithCSIMount_MountConfig: `[{"pvName":"vol1","mountPath":"/data","readOnly":false}]`,
-			},
-			expectError:        false,
-			expectedMountCount: 1,
-			expectedMounts: []v1alpha1.CSIMountConfig{
-				{
-					PvName:    "vol1",
-					MountPath: "/data",
-					ReadOnly:  false,
-				},
-			},
-		},
-		{
-			name: "valid multi csi mount with mixed readOnly settings",
-			metadata: map[string]string{
-				ExtensionKeyClaimWithCSIMount_MountConfig: `[{"pvName":"vol1","mountPath":"/data","readOnly":true},{"pvName":"vol2","mountPath":"/logs","readOnly":false}]`,
-			},
-			expectError:        false,
-			expectedMountCount: 2,
-			expectedMounts: []v1alpha1.CSIMountConfig{
-				{
-					PvName:    "vol1",
-					MountPath: "/data",
-					ReadOnly:  true,
-				},
-				{
-					PvName:    "vol2",
-					MountPath: "/logs",
-					ReadOnly:  false,
-				},
-			},
-		},
-		{
-			name: "valid multi csi mount with readOnly and subpath",
-			metadata: map[string]string{
-				ExtensionKeyClaimWithCSIMount_MountConfig: `[{"pvName":"vol1","mountPath":"/data","subPath":"subdir","readOnly":true}]`,
-			},
-			expectError:        false,
-			expectedMountCount: 1,
-			expectedMounts: []v1alpha1.CSIMountConfig{
-				{
-					PvName:    "vol1",
-					MountPath: "/data",
-					SubPath:   "subdir",
-					ReadOnly:  true,
-				},
-			},
-		},
-		{
-			name: "valid multi csi mount with all fields including readOnly",
-			metadata: map[string]string{
-				ExtensionKeyClaimWithCSIMount_MountConfig: `[{"mountID":"mount-456","pvName":"vol1","mountPath":"/var/data","subPath":"data/2024","readOnly":true}]`,
-			},
-			expectError:        false,
-			expectedMountCount: 1,
-			expectedMounts: []v1alpha1.CSIMountConfig{
-				{
-					MountID:   "mount-456",
-					PvName:    "vol1",
-					MountPath: "/var/data",
-					SubPath:   "data/2024",
-					ReadOnly:  true,
-				},
-			},
-		},
-		{
-			name: "invalid json format",
-			metadata: map[string]string{
-				ExtensionKeyClaimWithCSIMount_MountConfig: `invalid-json`,
-			},
-			expectError:      true,
-			expectedErrorSub: "invalid multiCsiMountConfig",
-		},
-		{
-			name: "invalid mount point - not absolute path",
-			metadata: map[string]string{
-				ExtensionKeyClaimWithCSIMount_MountConfig: `[{"pvName":"vol1","mountPath":"relative/path"}]`,
-			},
-			expectError:      true,
-			expectedErrorSub: "invalid containerMountPoint",
-		},
-		{
-			name: "invalid mount point - path traversal",
-			metadata: map[string]string{
-				ExtensionKeyClaimWithCSIMount_MountConfig: `[{"pvName":"vol1","mountPath":"/data/../etc/passwd"}]`,
-			},
-			expectError:      true,
-			expectedErrorSub: "invalid containerMountPoint",
-		},
-		{
-			name: "invalid mount point - empty path",
-			metadata: map[string]string{
-				ExtensionKeyClaimWithCSIMount_MountConfig: `[{"pvName":"vol1","mountPath":""}]`,
-			},
-			expectError:      true,
-			expectedErrorSub: "invalid containerMountPoint",
-		},
-		{
-			name: "invalid mount point - does not start with slash",
-			metadata: map[string]string{
-				ExtensionKeyClaimWithCSIMount_MountConfig: `[{"pvName":"vol1","mountPath":"data"}]`,
-			},
-			expectError:      true,
-			expectedErrorSub: "invalid containerMountPoint",
-		},
-		{
-			name: "mixed valid and invalid mount points - first invalid",
-			metadata: map[string]string{
-				ExtensionKeyClaimWithCSIMount_MountConfig: `[{"pvName":"vol1","mountPath":"invalid"},{"pvName":"vol2","mountPath":"/valid"}]`,
-			},
-			expectError:      true,
-			expectedErrorSub: "invalid containerMountPoint",
-		},
-		{
-			name: "valid multi csi mount with empty subpath",
-			metadata: map[string]string{
-				ExtensionKeyClaimWithCSIMount_MountConfig: `[{"pvName":"vol1","mountPath":"/data","subPath":""}]`,
-			},
-			expectError:        false,
-			expectedMountCount: 1,
-			expectedMounts: []v1alpha1.CSIMountConfig{
-				{
-					PvName:    "vol1",
-					MountPath: "/data",
-					SubPath:   "",
-				},
-			},
-		},
-		{
-			name: "valid multi csi mount with complex nested paths",
-			metadata: map[string]string{
-				ExtensionKeyClaimWithCSIMount_MountConfig: `[{"pvName":"vol1","mountPath":"/var/lib/data","subPath":"user/projects/2024/data"},{"pvName":"vol2","mountPath":"/var/log/app","subPath":"logs/production"}]`,
-			},
-			expectError:        false,
-			expectedMountCount: 2,
-			expectedMounts: []v1alpha1.CSIMountConfig{
-				{
-					PvName:    "vol1",
-					MountPath: "/var/lib/data",
-					SubPath:   "user/projects/2024/data",
-				},
-				{
-					PvName:    "vol2",
-					MountPath: "/var/log/app",
-					SubPath:   "logs/production",
-				},
-			},
-		},
-	}
-
-	for _, tt := range tests {
+	} {
 		t.Run(tt.name, func(t *testing.T) {
-			req := &NewSandboxRequest{
-				Metadata: tt.metadata,
+			req := &NewSandboxRequest{Metadata: map[string]string{}}
+			if tt.config != "" {
+				req.Metadata[ExtensionKeyClaimWithCSIMount_MountConfig] = tt.config
 			}
 
 			err := req.parseExtensionForMultiCSIMount()
-
-			if tt.expectError {
-				require.Error(t, err)
-				if tt.expectedErrorSub != "" {
-					assert.Contains(t, err.Error(), tt.expectedErrorSub)
-				}
-			} else {
-				require.NoError(t, err)
-
-				// Verify metadata was cleaned up
-				_, exists := req.Metadata[ExtensionKeyClaimWithCSIMount_MountConfig]
-				assert.False(t, exists, "metadata should be deleted after parsing")
-
-				// Verify CSIMount extension
-				if tt.expectedMountCount == 0 {
-					assert.Empty(t, req.Extensions.CSIMount.MountConfigs)
-				} else {
-					require.Len(t, req.Extensions.CSIMount.MountConfigs, tt.expectedMountCount)
-
-					if tt.expectedMounts != nil {
-						for i, expected := range tt.expectedMounts {
-							actual := req.Extensions.CSIMount.MountConfigs[i]
-							assert.Equal(t, expected.PvName, actual.PvName, "PvName mismatch at index %d", i)
-							assert.Equal(t, expected.MountPath, actual.MountPath, "MountPath mismatch at index %d", i)
-							assert.Equal(t, expected.SubPath, actual.SubPath, "SubPath mismatch at index %d", i)
-							assert.Equal(t, expected.MountID, actual.MountID, "MountID mismatch at index %d", i)
-							assert.Equal(t, expected.ReadOnly, actual.ReadOnly, "ReadOnly mismatch at index %d", i)
-						}
-					}
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.NotContains(t, req.Metadata, ExtensionKeyClaimWithCSIMount_MountConfig)
+			assert.Equal(t, tt.want, req.Extensions.CSIMount.MountConfigs)
+			if tt.want != nil {
+				var mounts []v1alpha1.CSIMountConfig
+				require.NoError(t, json.Unmarshal([]byte(tt.config), &mounts))
+				require.Len(t, mounts, len(tt.want))
+				for i, want := range tt.want {
+					assert.Equal(t, v1alpha1.CSIMountConfig(want), mounts[i])
 				}
 			}
 		})
