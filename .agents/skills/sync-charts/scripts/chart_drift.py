@@ -17,6 +17,7 @@ import yaml
 CONTROLLER_OVERLAY = Path("config/sandbox-controller")
 MANAGER_OVERLAY = Path("config/sandbox-manager")
 GATEWAY_OVERLAY = Path("config/sandbox-gateway")
+IDENTITY_OVERLAY = Path("config/agent-identity-provider")
 
 CONTROLLER_CHART = "kruise-agents-sandbox-controller"
 MANAGER_CHART = "kruise-agents-sandbox-manager"
@@ -98,19 +99,28 @@ CHART_SPEC = {
         Path("versions/kruise-agents-sandbox-manager/next/files/agentio/crds/agentrolebindings.yaml"),
         wrapped=True,
     ),
+    "security.agents.kruise.io_agentidentities.yaml": Target(
+        "manager",
+        Path("versions/kruise-agents-sandbox-manager/next/files/agentio/crds/agentidentities.yaml"),
+        wrapped=True,
+    ),
+    "security.agents.kruise.io_agentauthenticationconfigs.yaml": Target(
+        "manager",
+        Path("versions/kruise-agents-sandbox-manager/next/files/agentio/crds/agentauthenticationconfigs.yaml"),
+        wrapped=True,
+    ),
+    "security.agents.kruise.io_credentialproviders.yaml": Target(
+        "manager",
+        Path("versions/kruise-agents-sandbox-manager/next/files/agentio/crds/credentialproviders.yaml"),
+        wrapped=True,
+    ),
 }
 
-# agentidentities/agentauthenticationconfigs: API-only types with no controller
-# or webhook consumer yet. credentialproviders: consumed only by the opt-in
-# agent-identity-provider component, which the charts do not ship (user decision
-# 2026-11-25). The charts deliberately do not ship these CRDs.
-EXCLUDED_CRDS = frozenset(
-    {
-        "security.agents.kruise.io_agentidentities.yaml",
-        "security.agents.kruise.io_agentauthenticationconfigs.yaml",
-        "security.agents.kruise.io_credentialproviders.yaml",
-    }
-)
+# The agentidentities, agentauthenticationconfigs and credentialproviders CRDs
+# are consumed by the opt-in agent-identity-provider component; the charts ship
+# them wrapped in the manager chart (user decision 2026-12-31, reversing the
+# earlier exclusion). No CRD is currently excluded from the charts.
+EXCLUDED_CRDS: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -131,12 +141,14 @@ MANIFEST_SPEC = (
     ManifestTarget("manager", MANAGER_OVERLAY, "Secret", "e2b-key-store", MANAGER_CHART, Path("templates/secret.yaml"), 0),
     ManifestTarget("gateway", GATEWAY_OVERLAY, "Service", "sandbox-gateway", MANAGER_CHART, Path("templates/service.yaml"), 1),
     ManifestTarget("gateway", GATEWAY_OVERLAY, "ConfigMap", "envoy-config", MANAGER_CHART, Path("templates/gateway-envoy-config.yaml"), 0),
+    ManifestTarget("identity", IDENTITY_OVERLAY, "Service", "agent-identity-provider", MANAGER_CHART, Path("templates/agent-identity-provider.yaml"), 3),
 )
 
 OVERLAY_COMPONENTS = {
     CONTROLLER_OVERLAY: "controller",
     MANAGER_OVERLAY: "manager",
     GATEWAY_OVERLAY: "gateway",
+    IDENTITY_OVERLAY: "identity",
 }
 
 MANAGED_KINDS = frozenset({"Service", "ConfigMap", "Ingress", "Secret"})
@@ -146,7 +158,9 @@ EXCLUDED_SOURCES = frozenset({("manager", "ConfigMap", "sandbox-manager-envoy-co
 
 CHART_RELEASES = {
     CONTROLLER_CHART: ("sandbox-controller", ()),
-    MANAGER_CHART: ("sandbox-manager", ("ingress.className=nginx", "e2b.adminApiKey=x")),
+    # agentIdentityProvider.enabled renders the opt-in agent-identity-provider
+    # component so the identity Service comparison sees its chart counterpart.
+    MANAGER_CHART: ("sandbox-manager", ("ingress.className=nginx", "e2b.adminApiKey=x", "agentIdentityProvider.enabled=true")),
 }
 
 CHART_MANAGED_LABELS = frozenset(
@@ -224,8 +238,8 @@ def expected_crd_bytes(source: Path, target: Target) -> bytes:
 
 
 def synchronize(args: argparse.Namespace) -> int:
-    if args.component == "gateway":
-        raise ConfigurationError("--component gateway is only valid with --aspect manifests")
+    if args.component in ("gateway", "identity"):
+        raise ConfigurationError(f"--component {args.component} is only valid with --aspect manifests")
     if not args.charts_repo.is_dir():
         raise ConfigurationError(f"missing charts checkout: {args.charts_repo}")
     if not (args.charts_repo / "versions").is_dir():
@@ -319,7 +333,7 @@ def check_manifests(args: argparse.Namespace) -> int:
         if not chart_dir.is_dir():
             raise ConfigurationError(f"missing chart directory: {chart_dir}")
 
-    components = {"controller", "manager", "gateway"} if args.component == "all" else {args.component}
+    components = {"controller", "manager", "gateway", "identity"} if args.component == "all" else {args.component}
     kinds = args.kinds
     targets = [
         target
@@ -715,7 +729,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--agents-repo", type=Path, default=Path.cwd())
     parser.add_argument("--charts-repo", type=Path, required=True)
-    parser.add_argument("--component", choices=("all", "controller", "manager", "gateway"), default="all")
+    parser.add_argument("--component", choices=("all", "controller", "manager", "gateway", "identity"), default="all")
     parser.add_argument("--aspect", choices=("crd", "manifests"), default="crd")
     parser.add_argument("--kinds", type=parse_kinds, default=None, help="comma-separated kinds to check (manifests aspect only)")
     parser.add_argument("--target", choices=("next",), default="next")

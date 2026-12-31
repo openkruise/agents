@@ -61,10 +61,11 @@ The checker follows only `config/crd/kustomization.yaml`. In check mode, it repo
 | `checkpoints`, `commits`, `poolautoscalers`, `sandboxclaims`, `sandboxes`, `sandboxsets`, `sandboxtemplates`, `sandboxupdateops`, `sessionservices` | `versions/kruise-agents-sandbox-controller/next/crds/agents.kruise.io_<name>.yaml` |
 | `trafficpolicies`, `globaltrafficpolicies`, `securityprofiles`, `globalsecurityprofiles` | `versions/kruise-agents-sandbox-manager/next/files/agentio/crds/<plural>.yaml` |
 | `security.agents.kruise.io_agentroles`, `security.agents.kruise.io_agentrolebindings` | `versions/kruise-agents-sandbox-manager/next/files/agentio/crds/<plural>.yaml` (wrapped) |
+| `security.agents.kruise.io_agentidentities`, `security.agents.kruise.io_agentauthenticationconfigs`, `security.agents.kruise.io_credentialproviders` | `versions/kruise-agents-sandbox-manager/next/files/agentio/crds/<plural>.yaml` (wrapped) |
 
 Controller CRDs are byte-for-byte copies. Manager CRDs live behind the manager chart's `templates/agentio/crds.yaml` glob template, so their chart files carry a chart-owned wrapper: no leading `---` document separator and `metadata.annotations['helm.sh/resource-policy: keep']` (the annotation is chart-managed, like `helm.sh/resource-policy` elsewhere). Both `--apply-crds` and check mode operate on this wrapped form; never write the raw source bytes to `files/agentio/crds/`.
 
-The `security.agents.kruise.io_agentidentities` and `security.agents.kruise.io_agentauthenticationconfigs` CRDs are excluded by policy: they are API-only types with no controller or webhook consumer yet, and the charts deliberately do not ship them. They are recorded in `EXCLUDED_CRDS`; revisit the exclusion once a consumer exists. `security.agents.kruise.io_credentialproviders` is also excluded by policy: its only consumer is the opt-in `agent-identity-provider` component, which the charts do not ship; revisit the exclusion if the charts ever ship that component. The `security.agents.kruise.io_agentroles` and `security.agents.kruise.io_agentrolebindings` CRDs ARE shipped in the manager chart's wrapped form.
+The `security.agents.kruise.io_agentidentities`, `security.agents.kruise.io_agentauthenticationconfigs`, and `security.agents.kruise.io_credentialproviders` CRDs ARE shipped in the manager chart's wrapped form alongside `agentroles`/`agentrolebindings` (user decision 2026-12-31): their consumer is the opt-in `agent-identity-provider` component, which the manager chart ships behind `agentIdentityProvider.enabled`. `EXCLUDED_CRDS` is currently empty; a CRD listed there is skipped silently and must carry a recorded policy decision.
 
 If a future resource in `config/crd/kustomization.yaml` has no chart mapping, the checker exits `3` and blocks every `--apply-crds` copy, including mapped resources. Never manually perform a partial copy while that block exists, and never treat it as a time-pressure fast path: ask the user whether the charts should ship the new resource. Add an explicit `CHART_SPEC` mapping and update its test coverage in a separate reviewed skill change before retrying; do not make that policy decision inside a chart-sync PR. `--component` does not bypass this safeguard.
 
@@ -86,7 +87,7 @@ python3 .agents/skills/sync-charts/scripts/chart_drift.py \
   --charts-repo "$CHARTS_REPO" --aspect manifests --component all
 ```
 
-Narrow the scope with `--component controller|manager|gateway` or with `--kinds`, a comma-separated subset of `Service,ConfigMap,Ingress,Secret`:
+Narrow the scope with `--component controller|manager|gateway|identity` or with `--kinds`, a comma-separated subset of `Service,ConfigMap,Ingress,Secret`:
 
 ```bash
 python3 .agents/skills/sync-charts/scripts/chart_drift.py \
@@ -95,7 +96,7 @@ python3 .agents/skills/sync-charts/scripts/chart_drift.py \
   --charts-repo "$CHARTS_REPO" --aspect manifests --kinds Service,ConfigMap
 ```
 
-The checker renders each source overlay with kustomize (`./bin/kustomize`, falling back to `kubectl kustomize` when the binary is absent) and each mapped chart template with `helm template <release> <chart-dir> --namespace sandbox-system -s templates/<file>.yaml`; the manager chart additionally renders with `--set ingress.className=nginx --set e2b.adminApiKey=x`. The manager chart hosts both manager and gateway resources, and its `templates/service.yaml` is multi-document: document 0 is the manager Service and document 1 is the gateway Service.
+The checker renders each source overlay with kustomize (`./bin/kustomize`, falling back to `kubectl kustomize` when the binary is absent) and each mapped chart template with `helm template <release> <chart-dir> --namespace sandbox-system -s templates/<file>.yaml`; the manager chart additionally renders with `--set ingress.className=nginx --set e2b.adminApiKey=x --set agentIdentityProvider.enabled=true` so the value-gated identity component renders. The manager chart hosts both manager and gateway resources, and its `templates/service.yaml` is multi-document: document 0 is the manager Service and document 1 is the gateway Service. The identity component lives in the manager chart's single gated `templates/agent-identity-provider.yaml`; Helm sorts its rendered documents by kind, so the Service is document 3 (after ServiceAccount, ClusterRole, ClusterRoleBinding).
 
 | Component | Source overlay | Kind | Source name | Chart template |
 | --- | --- | --- | --- | --- |
@@ -105,6 +106,7 @@ The checker renders each source overlay with kustomize (`./bin/kustomize`, falli
 | manager | `config/sandbox-manager` | Secret | `e2b-key-store` | manager `templates/secret.yaml` |
 | gateway | `config/sandbox-gateway` | Service | `sandbox-gateway` | manager `templates/service.yaml` (document 1) |
 | gateway | `config/sandbox-gateway` | ConfigMap | `envoy-config` | manager `templates/gateway-envoy-config.yaml` |
+| identity | `config/agent-identity-provider` | Service | `agent-identity-provider` | manager `templates/agent-identity-provider.yaml` (document 3) |
 
 The comparison never checks `metadata.name` or `metadata.namespace`, and it ignores chart-managed metadata (`helm.sh/chart`, `helm.sh/resource-policy`, and the `app.kubernetes.io/{managed-by,instance,version,part-of,component}` labels). For value differences the checker also reads the raw chart template file and reports the finding as `TEMPLATED` when the affected field is rendered through a `{{ ... }}` expression or a `{{- range ... }}` block. Deployment manifests and Namespace templates are out of scope by design: Deployments are not synchronized by this checker and namespaces belong to the deployment environment. The manager `sandbox-manager-envoy-config` ConfigMap is excluded by policy and never compared: the chart intentionally dropped the manager envoy-proxy sidecar and does not ship that ConfigMap, while `config/sandbox-manager` still defines it for E2E orchestration. The exclusion lives in `EXCLUDED_SOURCES`; remove it only if the chart ships the ConfigMap again. RBAC, ServiceAccount, and webhook documents from the same overlays are handled by the webhook, RBAC, and identity sections instead and are silently skipped here.
 
@@ -196,7 +198,7 @@ Compare source `rules:` blocks and add missing rules only:
 
 ## Identity Resources
 
-Synchronize ServiceAccounts and RoleBinding/ClusterRoleBinding resources by hand-splicing source-defined behavior into the existing Helm templates. ServiceAccounts live in each chart's dedicated `templates/serviceaccount.yaml` (the manager chart's file hosts both the manager and gateway ServiceAccounts); bindings stay in `templates/rbac.yaml`. Do not byte-copy these resources: preserve `{{ ... }}`, chart names, the chart's existing namespace helper, chart-only labels and annotations, conditional blocks, and source-independent resources. Do not compare literal chart names: Helm generates chart names for every target. For controller sources, `config/default/kustomization.yaml` also applies `namePrefix: sandbox-` and `namespace: sandbox-system`; raw `subjects[].namespace: system` is a pre-render input, so inspect subjects only in the rendered default overlay.
+Synchronize ServiceAccounts and RoleBinding/ClusterRoleBinding resources by hand-splicing source-defined behavior into the existing Helm templates. ServiceAccounts live in each chart's dedicated `templates/serviceaccount.yaml` (the manager chart's file hosts both the manager and gateway ServiceAccounts); bindings stay in `templates/rbac.yaml`. The opt-in identity component is the exception: all of its resources live in the manager chart's gated `templates/agent-identity-provider.yaml`. Do not byte-copy these resources: preserve `{{ ... }}`, chart names, the chart's existing namespace helper, chart-only labels and annotations, conditional blocks, and source-independent resources. Do not compare literal chart names: Helm generates chart names for every target. For controller sources, `config/default/kustomization.yaml` also applies `namePrefix: sandbox-` and `namespace: sandbox-system`; raw `subjects[].namespace: system` is a pre-render input, so inspect subjects only in the rendered default overlay.
 
 | Source | Helm target | Fields to synchronize |
 | --- | --- | --- |
@@ -207,6 +209,8 @@ Synchronize ServiceAccounts and RoleBinding/ClusterRoleBinding resources by hand
 | `config/sandbox-manager/rbac.yaml` | manager `templates/rbac.yaml` | manager ClusterRoleBinding and secrets RoleBinding `roleRef` and `subjects` |
 | `config/sandbox-gateway/serviceaccount.yaml` | manager `templates/serviceaccount.yaml` | gateway ServiceAccount presence and source-defined labels |
 | `config/sandbox-gateway/rbac.yaml` | manager `templates/rbac.yaml` | gateway ClusterRoleBinding `roleRef` and `subjects` |
+| `config/agent-identity-provider/serviceaccount.yaml` | manager `templates/agent-identity-provider.yaml` | identity ServiceAccount presence and source-defined labels |
+| `config/agent-identity-provider/rbac.yaml` | manager `templates/agent-identity-provider.yaml` | identity ClusterRole and ClusterRoleBinding rules, `roleRef`, and `subjects` |
 
 Merge source labels additively, excluding `app.kubernetes.io/managed-by: kustomize`; that Kustomize bookkeeping label must not enter a Helm template. Retain chart-managed labels and annotations, so do not require literal equality of complete label sets. On conflict, chart-managed standard `app.kubernetes.io/*` keys win; add only source labels that the chart does not already manage. Keep the chart's name and namespace helpers in ServiceAccount references.
 
@@ -218,6 +222,7 @@ Render the source resources and compare them against their chart output:
 ./bin/kustomize build config/default > /tmp/agents-default.yaml
 ./bin/kustomize build config/sandbox-manager > /tmp/agents-manager.yaml
 ./bin/kustomize build config/sandbox-gateway > /tmp/agents-gateway.yaml
+./bin/kustomize build config/agent-identity-provider > /tmp/agents-identity.yaml
 helm template sandbox-controller \
   "$CHARTS_REPO/versions/kruise-agents-sandbox-controller/next" \
   --namespace sandbox-system > /tmp/controller-chart.yaml
@@ -227,12 +232,13 @@ helm template sandbox-manager \
   --set ingress.className=nginx --set e2b.adminApiKey=x > /tmp/manager-chart.yaml
 ```
 
-Before accepting `/tmp/manager-chart.yaml`, inspect the manager templates for gateway conditionals. If a chart value gates gateway identity resources, render again with that value enabled and use that output for the gateway comparison; never treat a value-gated absence as parity.
+Before accepting `/tmp/manager-chart.yaml`, inspect the manager templates for gateway and identity conditionals. If a chart value gates gateway identity resources, render again with that value enabled and use that output for the gateway comparison; render the identity component with `--set agentIdentityProvider.enabled=true` for its comparison; never treat a value-gated absence as parity.
 
 ```bash
 yq 'select(.kind == "ServiceAccount" or .kind == "RoleBinding" or .kind == "ClusterRoleBinding")' /tmp/agents-default.yaml
 yq 'select(.kind == "ServiceAccount" or .kind == "RoleBinding" or .kind == "ClusterRoleBinding")' /tmp/agents-manager.yaml
 yq 'select(.kind == "ServiceAccount" or .kind == "RoleBinding" or .kind == "ClusterRoleBinding")' /tmp/agents-gateway.yaml
+yq 'select(.kind == "ServiceAccount" or .kind == "RoleBinding" or .kind == "ClusterRoleBinding")' /tmp/agents-identity.yaml
 yq 'select(.kind == "ServiceAccount" or .kind == "RoleBinding" or .kind == "ClusterRoleBinding")' /tmp/controller-chart.yaml
 yq 'select(.kind == "ServiceAccount" or .kind == "RoleBinding" or .kind == "ClusterRoleBinding")' /tmp/manager-chart.yaml
 ```

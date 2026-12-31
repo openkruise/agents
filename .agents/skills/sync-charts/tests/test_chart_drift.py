@@ -673,43 +673,36 @@ class ChartDriftTest(unittest.TestCase):
                 result.stdout,
             )
 
-    def test_skips_excluded_security_crds_silently(self) -> None:
+    def test_copies_agent_identity_security_crds_to_manager_chart_in_wrapped_form(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             agents_repo = root / "agents"
             charts_repo = root / "charts"
-            security_source = (
-                agents_repo
-                / "config"
-                / "crd"
-                / "bases"
-                / "security.agents.kruise.io_agentidentities.yaml"
-            )
-            mapped_source = (
-                agents_repo
-                / "config"
-                / "crd"
-                / "bases"
-                / "agents.kruise.io_checkpoints.yaml"
-            )
-            security_source.parent.mkdir(parents=True)
+            bases_dir = agents_repo / "config" / "crd" / "bases"
+            bases_dir.mkdir(parents=True)
             (charts_repo / "versions").mkdir(parents=True)
             (agents_repo / "config" / "crd" / "kustomization.yaml").write_text(
                 "resources:\n"
                 "- bases/security.agents.kruise.io_agentidentities.yaml\n"
                 "- bases/security.agents.kruise.io_agentauthenticationconfigs.yaml\n"
-                "- bases/security.agents.kruise.io_credentialproviders.yaml\n"
-                "- bases/agents.kruise.io_checkpoints.yaml\n",
+                "- bases/security.agents.kruise.io_credentialproviders.yaml\n",
                 encoding="utf-8",
             )
-            security_source.write_bytes(
-                b"apiVersion: apiextensions.k8s.io/v1\n"
-                b"kind: CustomResourceDefinition\n"
-            )
-            mapped_source.write_bytes(
-                b"apiVersion: apiextensions.k8s.io/v1\n"
-                b"kind: CustomResourceDefinition\n"
-            )
+            for name in (
+                "security.agents.kruise.io_agentidentities.yaml",
+                "security.agents.kruise.io_agentauthenticationconfigs.yaml",
+                "security.agents.kruise.io_credentialproviders.yaml",
+            ):
+                plural = name.rsplit("_", 1)[1].removesuffix(".yaml")
+                (bases_dir / name).write_bytes(
+                    b"---\n"
+                    b"apiVersion: apiextensions.k8s.io/v1\n"
+                    b"kind: CustomResourceDefinition\n"
+                    b"metadata:\n"
+                    b"  annotations:\n"
+                    b"    controller-gen.kubebuilder.io/version: v0.17.0\n"
+                    b"  name: " + f"{plural}.security.agents.kruise.io".encode() + b"\n"
+                )
 
             result = subprocess.run(
                 [
@@ -730,8 +723,24 @@ class ChartDriftTest(unittest.TestCase):
 
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertNotIn("UNMAPPED", result.stdout)
-            self.assertNotIn("security.agents.kruise.io", result.stdout)
-            self.assertIn("OK crd controller", result.stdout)
+            for plural in ("agentidentities", "agentauthenticationconfigs", "credentialproviders"):
+                destination = (
+                    charts_repo
+                    / "versions"
+                    / "kruise-agents-sandbox-manager"
+                    / "next"
+                    / "files"
+                    / "agentio"
+                    / "crds"
+                    / f"{plural}.yaml"
+                )
+                self.assertIn(
+                    f"SYNCED crd manager "
+                    f"versions/kruise-agents-sandbox-manager/next/files/agentio/crds/{plural}.yaml",
+                    result.stdout,
+                )
+                self.assertIn(b"helm.sh/resource-policy: keep", destination.read_bytes())
+                self.assertNotIn(b"---\n", destination.read_bytes()[:4])
 
     def test_reports_missing_annotations_block_for_wrapped_manager_crd(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -805,7 +814,8 @@ class ChartDriftTest(unittest.TestCase):
             "every non-excluded source CRD is mapped and matches its chart file",
             "excluded by policy",
             "`EXCLUDED_CRDS` are skipped silently and never block a copy",
-            "revisit the exclusion once a consumer exists",
+            "`EXCLUDED_CRDS` is currently empty",
+            "user decision 2026-12-31",
             "security.agents.kruise.io_agentidentities",
             "security.agents.kruise.io_agentauthenticationconfigs",
             "security.agents.kruise.io_credentialproviders",
@@ -863,6 +873,7 @@ class ChartDriftTest(unittest.TestCase):
             "config/sandbox-gateway/jwt-auth-rbac.yaml",
             "config/sandbox-gateway-runtime-mtls/rbac.yaml",
             "Identity resources require manual source-to-rendered review.",
+            "templates/agent-identity-provider.yaml",
         ):
             with self.subTest(requirement=requirement):
                 self.assertIn(requirement, content)
@@ -874,6 +885,8 @@ class ChartDriftTest(unittest.TestCase):
             "config/sandbox-manager/rbac.yaml",
             "config/sandbox-gateway/serviceaccount.yaml",
             "config/sandbox-gateway/rbac.yaml",
+            "config/agent-identity-provider/serviceaccount.yaml",
+            "config/agent-identity-provider/rbac.yaml",
         ):
             with self.subTest(source=source):
                 self.assertIn(source, content)
@@ -1025,11 +1038,52 @@ def gateway_source_docs() -> list[dict]:
     ]
 
 
+def identity_source_docs() -> list[dict]:
+    # Document order matches helm's by-kind sort of the rendered template.
+    return [
+        {
+            "apiVersion": "v1",
+            "kind": "ServiceAccount",
+            "metadata": {"name": "agent-identity-provider"},
+        },
+        {
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "ClusterRole",
+            "metadata": {"name": "agent-identity-provider"},
+        },
+        {
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "ClusterRoleBinding",
+            "metadata": {"name": "agent-identity-provider"},
+        },
+        {
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": {
+                "name": "agent-identity-provider",
+                "labels": {
+                    "component": "agent-identity-provider",
+                    "app.kubernetes.io/name": "agent-identity-provider",
+                },
+            },
+            "spec": {
+                "ports": [{"name": "issuer", "port": 8443, "protocol": "TCP", "targetPort": "issuer"}],
+            },
+        },
+        {
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": {"name": "agent-identity-provider"},
+        },
+    ]
+
+
 def default_source_docs() -> dict[str, list[dict]]:
     return {
         "sandbox-controller": controller_source_docs(),
         "sandbox-manager": manager_source_docs(),
         "sandbox-gateway": gateway_source_docs(),
+        "agent-identity-provider": identity_source_docs(),
     }
 
 
@@ -1050,6 +1104,7 @@ def default_chart_docs() -> dict[tuple[str, str], list[dict]]:
     controller = {doc["kind"]: doc for doc in controller_source_docs()}
     manager = {doc["kind"]: doc for doc in manager_source_docs()}
     gateway = {doc["kind"]: doc for doc in gateway_source_docs()}
+    identity = [chart_doc(doc) for doc in identity_source_docs()]
     return {
         (CONTROLLER_CHART_NAME, "service.yaml"): [chart_doc(controller["Service"])],
         (MANAGER_CHART_NAME, "service.yaml"): [
@@ -1059,6 +1114,7 @@ def default_chart_docs() -> dict[tuple[str, str], list[dict]]:
         (MANAGER_CHART_NAME, "ingress.yaml"): [chart_doc(manager["Ingress"])],
         (MANAGER_CHART_NAME, "secret.yaml"): [chart_doc(manager["Secret"])],
         (MANAGER_CHART_NAME, "gateway-envoy-config.yaml"): [chart_doc(gateway["ConfigMap"])],
+        (MANAGER_CHART_NAME, "agent-identity-provider.yaml"): identity,
     }
 
 
@@ -1142,12 +1198,25 @@ class ManifestDriftTest(unittest.TestCase):
             "OK manifests manager Secret/e2b-key-store",
             "OK manifests gateway Service/sandbox-gateway",
             "OK manifests gateway ConfigMap/envoy-config",
+            "OK manifests identity Service/agent-identity-provider",
         ):
             with self.subTest(line=line):
                 self.assertIn(line, result.stdout)
         self.assertNotIn("UNMAPPED", result.stdout)
         self.assertNotIn("Namespace", result.stdout)
         self.assertNotIn("sandbox-manager-envoy-config", result.stdout)
+
+    def test_component_identity_checks_only_identity(self) -> None:
+        self.write_source_fixtures(default_source_docs())
+        self.write_chart_fixtures(default_chart_docs())
+
+        result = self.run_manifests_checker("--component", "identity")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("OK manifests identity Service/agent-identity-provider", result.stdout)
+        self.assertNotIn(" manifests controller ", result.stdout)
+        self.assertNotIn(" manifests manager ", result.stdout)
+        self.assertNotIn(" manifests gateway ", result.stdout)
 
     def test_reports_missing_chart_template(self) -> None:
         chart_docs = default_chart_docs()
@@ -1378,6 +1447,10 @@ class ManifestDriftTest(unittest.TestCase):
                 ("--aspect", "crd", "--component", "gateway"),
                 "--component gateway is only valid with --aspect manifests",
             ),
+            (
+                ("--aspect", "crd", "--component", "identity"),
+                "--component identity is only valid with --aspect manifests",
+            ),
         ):
             with self.subTest(extra_args=extra_args):
                 result = self.run_checker(*extra_args)
@@ -1406,6 +1479,8 @@ class ManifestDriftTest(unittest.TestCase):
             "config/sandbox-controller",
             "config/sandbox-manager",
             "config/sandbox-gateway",
+            "config/agent-identity-provider",
+            "agentIdentityProvider.enabled=true",
             "read-only manifests checker",
             "`HELM_ONLY` — chart-only content",
             "`MISSING` — a mapped chart template file does not exist",
