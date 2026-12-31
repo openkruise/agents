@@ -9,6 +9,10 @@ on:
       kind_image:
         required: true
         type: string
+      suite:
+        description: Run all upgrade tests or one of the upgrade and inplace shards.
+        type: string
+        default: all
 
 # Declare default permissions as read only.
 permissions:
@@ -49,6 +53,16 @@ jobs:
           CONTROLLER_IMG=agent-sandbox-controller:latest make deploy-agent-sandbox-controller
           bash hack/wait-agent-sandbox-controller.sh
       - name: Run E2E Tests
+        env:
+          SUITE: ${{ inputs.suite }}
         run: |
           export KUBECONFIG=/home/runner/.kube/config
-          hack/run-agents-e2e-test.sh --print-info --focus 'Sandbox Upgrade Lifecycle|SandboxUpdateOps E2E|InplaceUpdate'
+          upgrade='Sandbox Upgrade Lifecycle|SandboxUpdateOps E2E'
+          # A spec matching both patterns belongs to the upgrade shard.
+          case "$SUITE" in
+            all)     args=(--focus "$upgrade|InplaceUpdate") ;;
+            upgrade) args=(--focus "$upgrade") ;;
+            inplace) args=(--focus InplaceUpdate --skip "$upgrade") ;;
+            *) echo "Unknown upgrade suite: $SUITE" >&2; exit 1 ;;
+          esac
+          hack/run-agents-e2e-test.sh --print-info "${args[@]}"
