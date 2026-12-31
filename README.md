@@ -34,6 +34,7 @@ To interact with the OpenKruise Agents programmatically, you can use the E2B SDK
 - [Running E2B Desktop Sandbox](examples/desktop/README.md)
 - [Running OpenClaw](examples/openclaw/README.md)
 - [Running Claude Code](examples/claude-code/README.md)
+- [Running Hermes Agent](examples/hermes/README.md)
 
 ## Roadmap
 
