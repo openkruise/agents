@@ -14,6 +14,7 @@ env:
   KIND_CLUSTER_NAME: 'ci-testing'
   CODE_INTERPRETER_IMG: registry-ap-southeast-1.ack.aliyuncs.com/acs/code-interpreter:v1.6
   INPLACE_UPDATE_IMG: registry-ap-southeast-1.ack.aliyuncs.com/acs/code-interpreter:v1.6-new
+  TEMPLATE_BUILD_PLACEHOLDER_IMAGE: lsiobase/alpine:3.24
 
 jobs:
   sandbox:
@@ -94,6 +95,12 @@ jobs:
       - name: Load shared images
         uses: $/.github/actions/load-e2e-images
 
+      - name: Load the Template Build placeholder into Kind
+        if: matrix.suite == 'other'
+        run: |
+          docker pull "$TEMPLATE_BUILD_PLACEHOLDER_IMAGE"
+          kind load docker-image --name "$KIND_CLUSTER_NAME" "$TEMPLATE_BUILD_PLACEHOLDER_IMAGE"
+
       - name: Install Kruise Agents
         run: |
           # Leave room for two 1-CPU Draft workers on the single kind node.
@@ -103,7 +110,7 @@ jobs:
             path: /spec/template/spec/containers/1/resources/requests/cpu
             value: 100m
           EOF
-          sed -i "s|code-interpreter:latest|${CODE_INTERPRETER_IMG}|" config/default/image_patch.yaml
+          sed -i "s|code-interpreter:latest|${TEMPLATE_BUILD_PLACEHOLDER_IMAGE}|" config/default/image_patch.yaml
           make deploy-agent-sandbox-controller
           make deploy-sandbox-manager
           bash hack/wait-agent-sandbox-controller.sh
@@ -119,7 +126,6 @@ jobs:
           export KUBECONFIG=/home/runner/.kube/config
           export E2B_DOMAIN=localhost
           export E2B_API_KEY=some-api-key
-          export TEMPLATE_BUILD_PLACEHOLDER_IMAGE="${CODE_INTERPRETER_IMG}"
           export INPLACE_UPDATE_IMAGE="${INPLACE_UPDATE_IMG}"
           # Keep default collection for the second shard so new files run automatically.
           sandbox_file=test/e2b/test_sandbox.py
