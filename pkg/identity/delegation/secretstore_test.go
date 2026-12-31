@@ -32,12 +32,14 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/validation"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	fake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/openkruise/agents/pkg/identity/aead"
+	"github.com/openkruise/agents/pkg/identity/authzcode"
 )
 
 const storeNamespace = "sandbox-system"
@@ -996,9 +998,9 @@ func TestTheIssuerIsNormalisedInTheKey(t *testing.T) {
 	})
 }
 
-// TestSafeLabelValue covers the function on its own: short names pass
-// through, long ones become a fixed-length digest that still satisfies a
-// label value's own rules.
+// TestSafeLabelValue covers the function on its own: valid label values pass
+// through, long or otherwise invalid values become a fixed-length digest that
+// still satisfies a label value's own rules.
 func TestSafeLabelValue(t *testing.T) {
 	t.Run("a name within the limit is unchanged", func(t *testing.T) {
 		name := "checkout-agent"
@@ -1041,6 +1043,46 @@ func TestSafeLabelValue(t *testing.T) {
 		}
 		if !isAlnum(first) || !isAlnum(last) {
 			t.Errorf("%q does not start and end with an alphanumeric character", got)
+		}
+	})
+
+	t.Run("a value that is not a valid label value is digested", func(t *testing.T) {
+		// A state digest is unpadded base64url, so it can start with '-' or
+		// '_'. The API server rejects a label value like that, whatever its
+		// length.
+		tests := []struct {
+			name  string
+			value string
+		}{
+			{name: "leading hyphen", value: "-23VVoNzFcBTAlMFaNxA3r40LGrdpeFR7IFawN2fdKM"},
+			{name: "leading underscore", value: "_o1wNEkmOEZtciI_1IgEzO3ErywXfNxuCCVxmFgTpl0"},
+			{name: "trailing hyphen", value: "ends-with-"},
+			{name: "slash", value: "has/slash"},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				got := safeLabelValue(tt.value)
+				if got == tt.value {
+					t.Errorf("safeLabelValue(%q) returned it unchanged", tt.value)
+				}
+				if errs := validation.IsValidLabelValue(got); len(errs) > 0 {
+					t.Errorf("safeLabelValue(%q) = %q, not a valid label value: %v", tt.value, got, errs)
+				}
+			})
+		}
+	})
+
+	t.Run("every state digest becomes a valid label value", func(t *testing.T) {
+		// About one digest in 32 starts with '-' or '_', so 2000 states cover
+		// that case many times over.
+		for range 2000 {
+			_, digest, err := authzcode.NewState()
+			if err != nil {
+				t.Fatalf("NewState: %v", err)
+			}
+			if errs := validation.IsValidLabelValue(safeLabelValue(string(digest))); len(errs) > 0 {
+				t.Fatalf("state digest %q gives an invalid label value: %v", digest, errs)
+			}
 		}
 	})
 
@@ -1093,6 +1135,47 @@ func TestCreateAndPutUseSafeLabelValues(t *testing.T) {
 		if len(stored.Labels[LabelCredentialProvider]) > labelValueLimit {
 			t.Errorf("the stored credential provider label is %d characters",
 				len(stored.Labels[LabelCredentialProvider]))
+		}
+	})
+
+	t.Run("session whose state digest is not a valid label value", func(t *testing.T) {
+		// The fake client does not validate label values the way the API
+		// server does, so check the stored label directly, then check that
+		// ResolveStateDigest still finds the session through it.
+		tests := []struct {
+			name   string
+			digest string
+		}{
+			{name: "leading underscore", digest: "_o1wNEkmOEZtciI_1IgEzO3ErywXfNxuCCVxmFgTpl0"},
+			{name: "leading hyphen", digest: "-23VVoNzFcBTAlMFaNxA3r40LGrdpeFR7IFawN2fdKM"},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				sessions, _, c := newStores(t)
+				session := testSession(time.Now())
+				session.Key.StateDigest = tt.digest
+				if err := sessions.Create(ctx, session); err != nil {
+					t.Fatalf("Create: %v", err)
+				}
+
+				stored := &corev1.Secret{}
+				key := client.ObjectKey{Namespace: storeNamespace, Name: SessionSecretName(session.Key)}
+				if err := c.Get(ctx, key, stored); err != nil {
+					t.Fatalf("read the stored secret: %v", err)
+				}
+				if errs := validation.IsValidLabelValue(stored.Labels[LabelStateDigest]); len(errs) > 0 {
+					t.Errorf("the stored state digest label %q is not a valid label value: %v",
+						stored.Labels[LabelStateDigest], errs)
+				}
+
+				resolved, err := sessions.ResolveStateDigest(ctx, session.Key.StateDigest)
+				if err != nil {
+					t.Fatalf("ResolveStateDigest: %v", err)
+				}
+				if resolved != session.Key {
+					t.Errorf("ResolveStateDigest: got %+v, want %+v", resolved, session.Key)
+				}
+			})
 		}
 	})
 

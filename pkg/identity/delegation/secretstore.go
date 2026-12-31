@@ -31,6 +31,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/openkruise/agents/pkg/identity/aead"
@@ -72,10 +73,11 @@ const (
 	// long for a label value in the first place.
 	LabelSessionNamespace = "identity.agents.kruise.io/session-namespace"
 	// LabelStateDigest is the session's own StateDigest, through
-	// safeLabelValue for the same reason every other label here is: a caller
-	// is not required to hand this store an authzcode.StateDigest specifically,
-	// only a string, and nothing stops a future caller from passing something
-	// longer.
+	// safeLabelValue. A real authzcode.StateDigest is unpadded base64url, so
+	// about one in 32 starts with '-' or '_', which a label value must not do,
+	// and a caller may pass any other string, including one longer than a
+	// label value allows. Create and ResolveStateDigest both use safeLabelValue
+	// so that the label and the selector agree.
 	LabelStateDigest = "identity.agents.kruise.io/state-digest"
 )
 
@@ -285,7 +287,7 @@ func toDNS(encoded string) string {
 // labelValueLimit is the length Kubernetes allows for a label value.
 const labelValueLimit = 63
 
-// safeLabelValue returns name if it fits a label value, or a fixed-length
+// safeLabelValue returns name if it is a valid label value, or a fixed-length
 // digest of it otherwise.
 //
 // AgentIdentity and CredentialProvider names come from a CR's metadata.name,
@@ -296,13 +298,15 @@ const labelValueLimit = 63
 // used in this package's tests does not enforce the limit, so nothing catches
 // it there.
 //
-// A name within the limit is returned unchanged rather than digested, because
-// CR names and label values already share the same character set; only the
-// length ever needs handling, not the syntax. The digest form is deliberately
-// fixed length and keeps hex and a literal hyphen, both legal in a label
-// value, so it never needs this same fallback recursively.
+// A session's StateDigest also goes through here. It is unpadded base64url,
+// so it can start with '-' or '_', which a label value must not do, and the
+// API server rejects the Secret for that as well. A valid label value is
+// returned unchanged rather than digested, so CR names within the limit keep
+// their readable form. The digest form is deliberately fixed length and keeps
+// hex and a literal hyphen, both legal in a label value, so it never needs
+// this same fallback recursively.
 func safeLabelValue(name string) string {
-	if len(name) <= labelValueLimit {
+	if len(validation.IsValidLabelValue(name)) == 0 {
 		return name
 	}
 	sum := sha256.Sum256([]byte(name))
