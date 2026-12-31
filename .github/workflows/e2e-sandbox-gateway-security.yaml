@@ -212,13 +212,17 @@ jobs:
             -n sandbox-system --timeout=2m
 
       - name: Deploy sandbox-gateway
+        env:
+          PROFILE: ${{ matrix.profile }}
+          JWT: ${{ matrix.jwt }}
+          ENABLE_AUTH: ${{ matrix.enable_auth }}
         run: |
-          if [ "${{ matrix.profile }}" = "runtime-mtls" ]; then
+          if [ "$PROFILE" = "runtime-mtls" ]; then
             make deploy-sandbox-gateway-runtime-mtls
           else
             make deploy-sandbox-gateway
           fi
-          if [ "${{ matrix.profile }}" = "uuid-auth" ]; then
+          if [ "$PROFILE" = "uuid-auth" ]; then
             kubectl get configmap envoy-config -n sandbox-system -o json \
               | jq '.data["envoy.yaml"] |= sub("enable-auth: false"; "enable-auth: true")' \
               | kubectl replace -f -
@@ -226,12 +230,12 @@ jobs:
             kubectl rollout status deployment/sandbox-gateway \
               -n sandbox-system --timeout=5m
           fi
-          if [ "${{ matrix.jwt }}" = "true" ]; then
+          if [ "$JWT" = "true" ]; then
             # enable-auth is patched independently of enable-jwt-auth so that both
             # upgrade paths get covered. Enabling the JWT capability must not change
             # how routes without the opt-in annotation are authenticated.
             kubectl get configmap envoy-config -n sandbox-system -o json \
-              | jq --arg auth '${{ matrix.enable_auth }}' '.data["envoy.yaml"] |= (sub("enable-auth: false"; "enable-auth: " + $auth) | sub("enable-jwt-auth: false"; "enable-jwt-auth: true"))' \
+              | jq --arg auth "$ENABLE_AUTH" '.data["envoy.yaml"] |= (sub("enable-auth: false"; "enable-auth: " + $auth) | sub("enable-jwt-auth: false"; "enable-jwt-auth: true"))' \
               | kubectl replace -f -
             kubectl set env deployment/sandbox-gateway -n sandbox-system \
               OIDC_DISCOVERY_URL=https://jwt-e2e-oidc-provider.sandbox-system.svc:8443/.well-known/openid-configuration \
@@ -244,12 +248,15 @@ jobs:
       - name: Run SessionService routing E2E Tests
         if: matrix.profile == 'uuid-auth'
         timeout-minutes: 30
+        env:
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
           set -euo pipefail
           export KUBECONFIG=/home/runner/.kube/config
           export SESSION_SERVICE_GATEWAY_URL=http://127.0.0.1:17788
           export SESSION_SERVICE_DOMAIN=example.test
-          export SESSION_SERVICE_ROUTING_RUN_ID="routing-${{ github.run_id }}-${{ github.run_attempt }}"
+          export SESSION_SERVICE_ROUTING_RUN_ID="routing-${RUN_ID}-${RUN_ATTEMPT}"
           report_dir="${RUNNER_TEMP}/sessionservice-routing"
           mkdir -p "${report_dir}"
           # The deploy step already enabled UUID auth for this profile; the
@@ -303,20 +310,25 @@ jobs:
           if-no-files-found: warn
 
       - name: Run focused gateway security test
+        env:
+          PROFILE: ${{ matrix.profile }}
+          JWT: ${{ matrix.jwt }}
+          TEST_FILE: ${{ matrix.test_file }}
+          MARKER: ${{ matrix.marker }}
         run: |
           export KUBECONFIG=/home/runner/.kube/config
           export E2B_DOMAIN=localhost
           export E2B_API_KEY=e2b_abc123
           export INPLACE_UPDATE_IMAGE="${INPLACE_UPDATE_IMG}"
-          if [ "${{ matrix.profile }}" = "runtime-mtls" ]; then
+          if [ "$PROFILE" = "runtime-mtls" ]; then
             export RUNTIME_MTLS_E2E=true
           fi
-          if [ "${{ matrix.jwt }}" = "true" ]; then
+          if [ "$JWT" = "true" ]; then
             export TRAFFIC_ACCESS_TOKEN_JWT_E2E=true
             export JWT_E2E_TOKEN_COMMAND="kubectl exec -n sandbox-system deployment/jwt-e2e-oidc-provider -- /jwt-oidc-provider issue"
           fi
           extra_test_args=()
-          if [ "${{ matrix.profile }}" = "uuid-auth" ]; then
+          if [ "$PROFILE" = "uuid-auth" ]; then
             extra_test_args+=(--test-file test/e2b/test_gateway_snapshot_auth.py)
           fi
           # Temporarily pinned: e2b 2.38.0 removed the http2 kwarg of
@@ -326,7 +338,7 @@ jobs:
             --with-gateway \
             --auth-disabled \
             --e2b-version 2.37.1 --sdk-version 2.9.0 \
-            --test-file "${{ matrix.test_file }}" \
+            --test-file "$TEST_FILE" \
             "${extra_test_args[@]}" \
-            -m "${{ matrix.marker }}" \
+            -m "$MARKER" \
             --pytest-extra-args "-s -x"
