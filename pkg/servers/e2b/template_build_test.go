@@ -33,6 +33,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/klog/v2"
@@ -45,6 +46,7 @@ import (
 	"github.com/openkruise/agents/pkg/lifecycle/pool"
 	"github.com/openkruise/agents/pkg/sandbox-manager/config"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
+	quotaspec "github.com/openkruise/agents/pkg/sandbox-manager/quota/spec"
 	crroute "github.com/openkruise/agents/pkg/sandboxroute/projection"
 	"github.com/openkruise/agents/pkg/servers/e2b/adapters"
 	"github.com/openkruise/agents/pkg/servers/e2b/models"
@@ -502,7 +504,8 @@ func TestTemplateBuildCreateDispatch(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			sc, c, cleanup := setupWithInfraCache(t, nil, false, func(p infracache.Provider) infracache.Provider {
+			quotaManager := &fakeQuotaManager{}
+			sc, c, cleanup := setupWithInfraCache(t, quotaManager, false, func(p infracache.Provider) infracache.Provider {
 				return cachetest.InterceptClient(p, interceptor.Funcs{
 					Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
 						sbx, ok := obj.(*v1alpha1.Sandbox)
@@ -534,12 +537,21 @@ func TestTemplateBuildCreateDispatch(t *testing.T) {
 				newCatalogFixture(t, c, "sandbox-system", "other", uuidName, v1alpha1.SandboxTemplatePhaseReady, 200, nil)
 			}
 			var v *v1alpha1.SandboxTemplate
+			user := adminTestUser()
 			if tt.custom {
+				user.QuotaSpec = quotaSpecForAPIKeyTest(2)
+				resources := corev1.ResourceRequirements{Limits: corev1.ResourceList{
+					corev1.ResourceCPU:    resource.MustParse("750m"),
+					corev1.ResourceMemory: resource.MustParse("256.5Mi"),
+				}}
 				response, apiErr := sc.createCustomTemplate(NewRequest(t, nil, map[string]any{
 					"name": "app", "backend": "k8s",
 					"metadata": map[string]any{"labels": map[string]string{"scope": "manager"}},
-					"spec":     corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: "app:v1"}, {Name: "side", Image: "side:v1"}}},
-				}, nil, adminTestUser()))
+					"spec": corev1.PodSpec{Containers: []corev1.Container{
+						{Name: "app", Image: "app:v1", Resources: resources},
+						{Name: "side", Image: "side:v1", Resources: resources},
+					}},
+				}, nil, user))
 				require.Nil(t, apiErr)
 				require.Equal(t, tt.ref, response.Body.TemplateID)
 				var versions v1alpha1.SandboxTemplateList
@@ -549,6 +561,14 @@ func TestTemplateBuildCreateDispatch(t *testing.T) {
 				v.Status.Phase = v1alpha1.SandboxTemplatePhaseReady
 				v.Status.ObservedGeneration = v.Generation
 				require.NoError(t, c.Status().Update(t.Context(), v))
+
+				// E2B rounds the total. Admission rounds memory per container.
+				list, apiErr := sc.ListTemplates(NewRequest(t, nil, nil, nil, user))
+				require.Nil(t, apiErr)
+				require.Len(t, list.Body, 1)
+				assert.Equal(t, 2, list.Body[0].CPUCount)
+				assert.Equal(t, 513, list.Body[0].MemoryMB)
+				assert.Zero(t, quotaManager.acquireCalls.Load())
 			} else {
 				v = newCatalogFixture(t, c, "sandbox-system", group, pinned, v1alpha1.SandboxTemplatePhaseReady, 100, func(v *v1alpha1.SandboxTemplate) {
 					v.Labels["scope"] = "manager"
@@ -587,7 +607,7 @@ func TestTemplateBuildCreateDispatch(t *testing.T) {
 				"envVars":               map[string]string{"NEW": "value"},
 				"metadata":              metadata,
 				"allow_internet_access": false,
-			}, nil, adminTestUser()))
+			}, nil, user))
 			if tt.pending {
 				assertTemplateError(t, e, http.StatusBadRequest)
 				return
@@ -604,6 +624,9 @@ func TestTemplateBuildCreateDispatch(t *testing.T) {
 			if tt.custom {
 				require.Len(t, stored.Spec.Template.Spec.Containers, 2)
 				assert.Equal(t, "side:v1", stored.Spec.Template.Spec.Containers[1].Image)
+				require.Equal(t, int64(1), quotaManager.acquireCalls.Load())
+				assert.Equal(t, int64(1500), quotaManager.lastAcquire.Footprint[quotaspec.DimLimitsCPU])
+				assert.Equal(t, int64(514), quotaManager.lastAcquire.Footprint[quotaspec.DimLimitsMemory])
 			} else {
 				assert.Equal(t, "python", stored.Labels["app"])
 				assert.Equal(t, "recipe", stored.Annotations["source"])

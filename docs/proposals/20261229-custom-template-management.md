@@ -258,6 +258,12 @@ deliverable default. Custom reports `Failed` if the latest Build reached
 `Ready` but the group has no deliverable Build. It only publishes safe
 failure descriptions.
 
+Template and Sandbox views use the same per-container resource units from
+`pkg/sandboxresource`. E2B rounds the aggregate for display. Manager applies
+quota at Sandbox admission using the effective container limits, rounding
+memory up per container. Creating or listing a template consumes no Sandbox
+quota.
+
 The [E2B response schemas](https://github.com/e2b-dev/E2B/blob/main/spec/openapi.yml)
 require Build fields on each list entry. E2B lists retain legacy pools
 and include templates with a Build catalog, including Kubernetes Versions
