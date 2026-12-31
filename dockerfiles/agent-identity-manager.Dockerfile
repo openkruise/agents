@@ -1,4 +1,4 @@
-# Build the agent-identity-provider binary
+# Build the agent-identity-manager binary
 FROM golang:1.26@sha256:32e4116251cf38ec753a68834050bf4c973d3fd6678ffc02a0d932d1bcd4b0f3 AS builder
 ARG TARGETOS
 ARG TARGETARCH
@@ -12,12 +12,12 @@ COPY ../go.sum go.sum
 RUN go mod download
 
 # Copy the go source
-# IMPORTANT: copy the whole cmd/agent-identity-provider/ directory and build by
+# IMPORTANT: copy the whole cmd/agent-identity-manager/ directory and build by
 # package path. A single-file build silently drops sibling files.
 #
 # Agent Token 投递通过 pkg/identity 依赖 runtime 和生成的 envd 客户端，
 # 因此需要复制 proto/；生产构建仍不需要 test/。
-COPY ../cmd/agent-identity-provider/ cmd/agent-identity-provider/
+COPY ../cmd/agent-identity-manager/ cmd/agent-identity-manager/
 COPY ../api api/
 COPY ../pkg pkg/
 COPY ../client client/
@@ -28,7 +28,7 @@ COPY ../proto proto/
 # was called. For example, if we call make docker-build in a local env which has the Apple Silicon M1 SO
 # the docker BUILDPLATFORM arg will be linux/arm64 when for Apple x86 it will be linux/amd64. Therefore,
 # by leaving it empty we can ensure that the container and binary shipped on it will have the same platform.
-RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -a -o agent-identity-provider ./cmd/agent-identity-provider/
+RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -a -o agent-identity-manager ./cmd/agent-identity-manager/
 
 FROM alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc AS runtime
 
@@ -51,11 +51,11 @@ RUN rm -rf /usr/local/sbin/* && \
     rm -rf /bin/*
 
 WORKDIR /
-COPY --from=builder /workspace/agent-identity-provider .
+COPY --from=builder /workspace/agent-identity-manager .
 # Matches runAsNonRoot in the Deployment. Nothing is written at runtime: the
 # signing key, the serving certificate and the encryption keys are all
 # read-only mounts, which is why no writable directory is prepared here and why
 # the Deployment can set readOnlyRootFilesystem.
 USER 65532:65532
 
-ENTRYPOINT ["/agent-identity-provider"]
+ENTRYPOINT ["/agent-identity-manager"]

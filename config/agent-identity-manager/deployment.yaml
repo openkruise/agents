@@ -1,33 +1,33 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: agent-identity-provider
+  name: agent-identity-manager
   namespace: sandbox-system
   labels:
-    component: agent-identity-provider
-    app.kubernetes.io/name: agent-identity-provider
+    component: agent-identity-manager
+    app.kubernetes.io/name: agent-identity-manager
     app.kubernetes.io/managed-by: kustomize
 spec:
   replicas: 1
   selector:
     matchLabels:
-      component: agent-identity-provider
-      app.kubernetes.io/name: agent-identity-provider
+      component: agent-identity-manager
+      app.kubernetes.io/name: agent-identity-manager
   template:
     metadata:
       annotations:
-        kubectl.kubernetes.io/default-container: identity-provider
+        kubectl.kubernetes.io/default-container: identity-manager
       labels:
-        component: agent-identity-provider
-        app.kubernetes.io/name: agent-identity-provider
+        component: agent-identity-manager
+        app.kubernetes.io/name: agent-identity-manager
     spec:
-      serviceAccountName: agent-identity-provider
+      serviceAccountName: agent-identity-manager
       containers:
-        - name: identity-provider
-          image: agent-identity-provider:latest
+        - name: identity-manager
+          image: agent-identity-manager:latest
           imagePullPolicy: IfNotPresent
           command:
-            - /agent-identity-provider
+            - /agent-identity-manager
           env:
             - name: POD_NAMESPACE
               valueFrom:

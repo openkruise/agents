@@ -1,6 +1,6 @@
-# Best Practice: Encryption Keys for the Agent Identity Provider
+# Best Practice: Encryption Keys for the Agent Identity Manager
 
-The identity provider uses one encryption keyring to seal the `userinfo` claim in Principal Tokens
+The Agent Identity Manager uses one encryption keyring to seal the `userinfo` claim in Principal Tokens
 and the OAuth session and user delegation records it persists in Kubernetes Secrets. The records
 contain sensitive data such as third-party access tokens, refresh tokens, and PKCE verifiers.
 Base64 encoding alone would not protect these values from readers of the Secret.
@@ -82,7 +82,7 @@ decrypting anything.
 
 ## Step 4: Rotate the key
 
-The Provider reads the directory at startup. Roll out each directory change to every replica
+The Agent Identity Manager reads the directory at startup. Roll out each directory change to every replica
 before proceeding to the next stage:
 
 1. **Add the new key file.** Keep `active` pointing at the old key until all replicas can decrypt
@@ -106,9 +106,9 @@ ceiling is a reason to rotate on a schedule rather than only after a suspected c
 
 | Symptom | Cause |
 |---|---|
-| Provider refuses to start, complaining the directory is empty | The mount did not arrive, or arrived empty |
-| Provider refuses to start, complaining about the `active` file | No `active` file, or it names a key with no file beside it |
-| Provider refuses to start, complaining a key is the wrong length | A key file is not exactly 32 bytes, often from `echo` adding a newline or from base64 text rather than raw bytes |
+| Agent Identity Manager refuses to start, complaining the directory is empty | The mount did not arrive, or arrived empty |
+| Agent Identity Manager refuses to start, complaining about the `active` file | No `active` file, or it names a key with no file beside it |
+| Agent Identity Manager refuses to start, complaining a key is the wrong length | A key file is not exactly 32 bytes, often from `echo` adding a newline or from base64 text rather than raw bytes |
 | Records fail to open after a rotation | The old key file was removed before everything sealed under it was re-sealed |
 | Records fail to open with no rotation involved | The record was moved between namespaces, principals, agents or providers; sealing binds a record to one address and moving it breaks authentication by design |
 | Principal Token exchange and GitHub delegation endpoints are unavailable | Check that `--encryption-key-dir` is set and the startup log reports the active key ID |

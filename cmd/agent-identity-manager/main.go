@@ -14,8 +14,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Command agent-identity-provider runs the controllers and, in later phases,
-// the services that own agent identity.
+// Command agent-identity-manager runs the controllers and services that own
+// agent identity and delegated credentials.
 //
 // It is a separate process from agent-sandbox-controller on purpose: identity is
 // a distinct failure domain with its own RBAC and its own release cadence, and a
@@ -86,7 +86,7 @@ func main() {
 	flag.StringVar(&issuerCfg.ControlPlaneClientCAFile, "controlplane-client-ca-file", "",
 		"Dedicated CA for control plane client certificates.")
 
-	// The Provider uses this shared keyring to encrypt:
+	// The manager uses this shared keyring to encrypt:
 	//   - Principal Token userinfo, including the verified user ID Token.
 	//   - Pending GitHub OAuth sessions, including the PKCE verifier, before writing them to Kubernetes Secrets.
 	//   - GitHub delegation records, including the access token and any refresh token, before writing them to Kubernetes Secrets.
@@ -169,7 +169,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	setupLog.Info("starting agent-identity-provider")
+	setupLog.Info("starting agent-identity-manager")
 	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
 		setupLog.Error(err, "problem running manager")
 		os.Exit(1)

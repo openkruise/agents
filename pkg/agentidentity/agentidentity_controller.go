@@ -122,9 +122,9 @@ func Add(mgr ctrl.Manager) error {
 	return (&Reconciler{Client: mgr.GetClient()}).SetupWithManager(mgr)
 }
 
-// This controller runs in agent-identity-provider, not in the shared
+// This controller runs in agent-identity-manager, not in the shared
 // agent-sandbox-controller, so its permissions are not part of controller-role.
-// They are declared with the component in config/agent-identity-provider/rbac.yaml,
+// They are declared with the component in config/agent-identity-manager/rbac.yaml,
 // the same way sandbox-manager declares its own.
 
 func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {

@@ -1,4 +1,4 @@
-# Permissions for agent-identity-provider.
+# Permissions for agent-identity-manager.
 #
 # Declared with the component rather than generated into controller-role,
 # because this process is a separate failure domain from
@@ -7,10 +7,10 @@
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: agent-identity-provider
+  name: agent-identity-manager
   labels:
-    component: agent-identity-provider
-    app.kubernetes.io/name: agent-identity-provider
+    component: agent-identity-manager
+    app.kubernetes.io/name: agent-identity-manager
 rules:
   # Agent Token issuance watches only Pod metadata.
   - apiGroups: [""]
@@ -61,17 +61,17 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
-  name: agent-identity-provider
+  name: agent-identity-manager
   labels:
-    component: agent-identity-provider
-    app.kubernetes.io/name: agent-identity-provider
+    component: agent-identity-manager
+    app.kubernetes.io/name: agent-identity-manager
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
-  name: agent-identity-provider
+  name: agent-identity-manager
 subjects:
   - kind: ServiceAccount
-    name: agent-identity-provider
+    name: agent-identity-manager
     namespace: sandbox-system
 ---
 # OAuth records are written in the provider's own namespace. Keep the root
@@ -97,5 +97,5 @@ roleRef:
   name: agent-identity-credential-writer
 subjects:
   - kind: ServiceAccount
-    name: agent-identity-provider
+    name: agent-identity-manager
     namespace: sandbox-system

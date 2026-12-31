@@ -37,9 +37,9 @@ The initial scope covers Keycloak user login, Agent Tokens, Principal Tokens, an
 | Participant | Responsibility |
 |---|---|
 | Keycloak | Authenticates end users and issues OIDC ID Tokens |
-| agent-sandbox-controller | Requests, propagates, and refreshes Agent Tokens based on Sandboxes and AgentIdentities when using the community Provider |
+| agent-sandbox-controller | Requests, propagates, and refreshes Agent Tokens based on Sandboxes and AgentIdentities when using the community identity manager |
 | Agent application | Maintains user sessions, calls the identity SDK, presents authorization pages, and retries in the background |
-| agent-identity-provider | Verifies identities, issues Principal Tokens, and enforces Agent RBAC |
+| agent-identity-manager | Verifies identities, issues Principal Tokens, and enforces Agent RBAC |
 | credential provider | Manages OAuth sessions, third-party delegations, token refresh, and invalidation |
 | GitHub | Presents the authorization page and issues Authorization Codes and resource tokens |
 
@@ -59,7 +59,7 @@ Dependencies remain explicit: APIs and SDKs consume identity and credential capa
 The complete interaction starts by establishing the Agent and user identities. The resulting Principal Token then authorizes the GitHub delegation flow.
 
 ```text
-Browser               Agent App                 Keycloak             identity provider          GitHub
+Browser               Agent App                 Keycloak             identity manager          GitHub
    |                       |                         |                         |                      |
 1. |                       |<---------- Agent Token -------------------------|                      |
    |                       |   via control plane and Agent Token Source       |                      |
@@ -111,13 +111,13 @@ The browser follows GitHub's redirect to the identity service, which claims the 
 
 | Credential | Issuer | Consumer | Purpose |
 |---|---|---|---|
-| Keycloak ID Token | Keycloak | Agent application, identity provider | Proves the end-user identity |
-| Agent Token | identity provider | Sandbox Agent | Proves the Agent or Sandbox workload identity |
-| Principal Token | identity provider | credential provider | Proves a user-to-Agent delegation bounded by its own expiry (72 hours by default) |
+| Keycloak ID Token | Keycloak | Agent application, identity manager | Proves the end-user identity |
+| Agent Token | identity manager | Sandbox Agent | Proves the Agent or Sandbox workload identity |
+| Principal Token | identity manager | credential provider | Proves a user-to-Agent delegation bounded by its own expiry (72 hours by default) |
 | GitHub Authorization Code | GitHub | credential provider callback | Exchanged once for GitHub tokens |
 | GitHub Access Token | GitHub | Agent tool | Calls the GitHub API |
 | GitHub Refresh Token | GitHub, optional | credential provider | Refreshes the GitHub Access Token |
-| Sandbox Gateway Access Token | identity provider | Sandbox caller | Accesses Sandbox Gateway; unrelated to GitHub tokens |
+| Sandbox Gateway Access Token | identity manager | Sandbox caller | Accesses Sandbox Gateway; unrelated to GitHub tokens |
 
 An Agent Token must bind trusted Sandbox information. The authenticated control-plane caller supplies the AgentIdentity reference and Sandbox identity. The issuer verifies the Pod owner, reads the Pod UID, and signs the workload claims. Sandbox applications cannot assert those values themselves.
 
@@ -163,7 +163,7 @@ Key fields:
 
 - `type` supports only `JWT` in the initial release.
 - `jwt.discoveryUrl` must be an absolute HTTPS URL for an OIDC Discovery document.
-- `jwt.certificateAuthority` optionally contains PEM-encoded CA certificates for this issuer's Discovery and JWKS HTTPS connections. If omitted, the system trust store is used; if set, only the supplied CAs are trusted for those connections. An edit takes effect through reconciliation without restarting the identity provider. This setting does not change the allowed network destinations or the trust store for other requests.
+- `jwt.certificateAuthority` optionally contains PEM-encoded CA certificates for this issuer's Discovery and JWKS HTTPS connections. If omitted, the system trust store is used; if set, only the supplied CAs are trusted for those connections. An edit takes effect through reconciliation without restarting the identity manager. This setting does not change the allowed network destinations or the trust store for other requests.
 - `jwt.allowedAudience` contains 1 to 32 unique values.
 - The controller obtains `issuer` and `jwks_uri` from Discovery. ID Token validation requires an exact `iss` match.
 
@@ -314,7 +314,7 @@ Admission validates structure, reference types, URLs, actions and resources, and
 
 ### 6.1 Agent Token
 
-When a Sandbox is created, claimed, resumed, cloned, or reconstructed at runtime, the control plane reads its namespace, AgentIdentity, and Sandbox UID from the trusted Sandbox object. It asks the identity provider to issue a short-lived Agent Token and propagates the token through a protected file, Container Storage Interface (CSI), or runtime RPC. The default read path is:
+When a Sandbox is created, claimed, resumed, cloned, or reconstructed at runtime, the control plane reads its namespace, AgentIdentity, and Sandbox UID from the trusted Sandbox object. It asks the identity manager to issue a short-lived Agent Token and propagates the token through a protected file, Container Storage Interface (CSI), or runtime RPC. The default read path is:
 
 ```text
 /var/opt/sandbox/agent-token
@@ -425,7 +425,7 @@ HTTP 200 returns `requestId`, `accessToken`, and `accessTokenExpiration`. Errors
 
 The Access Token is delivered through the TLS runtime API to `/var/opt/sandbox/agent-token`, and expiry is recorded only after a successful atomic replacement. Pod metadata is an informer snapshot, not an immediate revocation guarantee. Principal exchange, resource access, and the OAuth callback do not read or watch Sandbox CRs. They use the issued AgentIdentity and recheck current identity and authorization policy.
 
-Upgrade the community control-plane caller and Provider together. An older caller that expects a token pair cannot use the new response, and the new Provider does not serve `POST /` or `POST /agent-tokens/refresh`. Remove `--agent-envinfo-key-dir`, `--controlplane-mtls-only`, `--controlplane-service-account-audience`, and `--controlplane-admin-service-account` from existing community Provider arguments if present. Previously signed Agent Access Tokens can still be exchanged while valid; legacy environment claims are not needed.
+Upgrade the community control-plane caller and identity manager together. An older caller that expects a token pair cannot use the new response, and the identity manager does not serve `POST /` or `POST /agent-tokens/refresh`. Remove `--agent-envinfo-key-dir`, `--controlplane-mtls-only`, `--controlplane-service-account-audience`, and `--controlplane-admin-service-account` from existing community identity manager arguments if present. Previously signed Agent Access Tokens can still be exchanged while valid; legacy environment claims are not needed.
 
 ### 7.3 ExchangePrincipalToken
 
@@ -506,10 +506,10 @@ The initial implementation persists OAuth sessions and user delegations in Kuber
 
 - Sessions and delegations use separate Secrets with stable types and labels. Non-sensitive ownership annotations retain the exact Provider namespace, name, and immutable UID for cleanup, including names too long for a label. Pending sessions retain the attempt's Provider UID.
 - Tokens, PKCE verifiers, and external account identifiers are encrypted with authenticated encryption with associated data (AEAD) before storage.
-- A single `--encryption-key-dir` enables Principal Token exchange and GitHub delegation. The Provider loads one keyring from protected files to seal Principal Token `userinfo` and persisted OAuth sessions and delegations, separate from JWT signing. The keys must not be stored with the encrypted credential Secrets or mounted into Sandboxes.
+- A single `--encryption-key-dir` enables Principal Token exchange and GitHub delegation. The identity manager loads one keyring from protected files to seal Principal Token `userinfo` and persisted OAuth sessions and delegations, separate from JWT signing. The keys must not be stored with the encrypted credential Secrets or mounted into Sandboxes.
 - Ciphertext records include `key_id`, nonce, algorithm, and schema version.
 - `resourceVersion` and compare-and-swap (CAS) operations handle races among callbacks, refreshes, and invalidations.
-- RBAC grants access to these Secrets only to the identity provider ServiceAccount.
+- RBAC grants access to these Secrets only to the identity manager ServiceAccount.
 - Base64 is not encryption.
 
 Large-scale deployments may provide a database or Vault Store adapter but must preserve the same encryption, concurrency, and deletion semantics.
@@ -543,7 +543,7 @@ The implementation must satisfy these security requirements:
 Suggested modules:
 
 - `api/security/v1alpha1`: five CRDs.
-- `cmd/agent-identity-provider`: dependency assembly, process startup, and health checks.
+- `cmd/agent-identity-manager`: dependency assembly, process startup, and health checks.
 - identity: Agent Tokens, Principal Tokens, and JWKS.
 - authorization: AgentRole and AgentRoleBinding evaluation.
 - credential: Provider registry, user-defined OAuth endpoint configuration, OAuth sessions, callbacks, and delegations.
@@ -558,7 +558,7 @@ The identity path extends the repository's `IdentityProvider` abstraction and Sa
 
 ## 11. Release scope and implementation order
 
-This capability is disabled by default and does not add a global feature gate. Only Sandboxes that explicitly set `security.agents.kruise.io/agent-name` enter the secure identity path. Once selected, the path must fail closed and must not fall back to a random token when the identity provider is unavailable.
+This capability is disabled by default and does not add a global feature gate. Only Sandboxes that explicitly set `security.agents.kruise.io/agent-name` enter the secure identity path. Once selected, the path must fail closed and must not fall back to a random token when the identity manager is unavailable.
 
 Recommended implementation phases:
 
@@ -568,7 +568,7 @@ Recommended implementation phases:
 4. Production readiness: refresh, delegation invalidation, concurrency control, key rotation, auditing, and high availability.
 5. Extensions: GitLab, Google, and Slack support, plus external Store or Vault adapters.
 
-Recommended deployment order: install CRDs, webhooks, and RBAC; deploy the identity provider and its signing and encryption keys; create all five CR types and wait until they are Ready; configure the controller's mTLS client for Agent Token issuance; enable AgentIdentity for a small traffic slice; and finally enable the production callback for the GitHub OAuth App.
+Recommended deployment order: install CRDs, webhooks, and RBAC; deploy the identity manager and its signing and encryption keys; create all five CR types and wait until they are Ready; configure the controller's mTLS client for Agent Token issuance; enable AgentIdentity for a small traffic slice; and finally enable the production callback for the GitHub OAuth App.
 
 ## 12. Testing and acceptance
 

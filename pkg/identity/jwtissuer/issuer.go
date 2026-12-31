@@ -77,9 +77,9 @@ const (
 	AgentTokenType = "agent"
 
 	// AgentTokenAudience is the aud claim on an agent token. The identity
-	// provider is the only intended consumer: a sandbox presents this token to
+	// manager is the only intended consumer: a sandbox presents this token to
 	// exchange it for a principal token, and nothing else should accept it.
-	AgentTokenAudience = "agent-identity-provider"
+	AgentTokenAudience = "agent-identity-manager"
 
 	// PrincipalTokenType is the token_type claim on a principal token. It is
 	// what stops a principal token being presented where an agent token is

@@ -81,7 +81,7 @@ spec:
           - --webhook-cert-path=/home/nonroot/sandbox-controller-webhook-certs
           # Optional identity issuer. Use a dedicated client certificate with
           # URI SAN spiffe://agents.kruise.io/control-plane/agent-sandbox-controller.
-          # - --agent-token-issuer-url=https://agent-identity-provider-control-plane.sandbox-system.svc:9444
+          # - --agent-token-issuer-url=https://agent-identity-manager-control-plane.sandbox-system.svc:9444
           # - --agent-token-issuer-ca-file=/etc/agent-token-issuer/server-ca.crt
           # - --agent-token-issuer-client-cert-file=/etc/agent-token-issuer/tls.crt
           # - --agent-token-issuer-client-key-file=/etc/agent-token-issuer/tls.key

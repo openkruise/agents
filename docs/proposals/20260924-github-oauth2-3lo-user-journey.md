@@ -2,7 +2,7 @@
 
 This document is intended for developers who understand the basic concepts of OAuth2, OpenID Connect (OIDC), and JSON Web Tokens (JWTs). It follows a real user journey for Alice to explain how Agent Sandbox identifies a user, proves an Agent identity, and securely accesses the GitHub API after user authorization.
 
-Alice opens the Agent and signs in. The first time the Agent needs GitHub access, it offers a direct GitHub authorization link. After Alice authorizes, the popup follows GitHub's redirect to the credential provider, which exchanges the code and stores the delegation. The original Agent page stays open and resumes its pending request. Behind those actions, the system establishes three independent trust relationships. A Keycloak ID Token proves that the current user is Alice. An Agent Token in the Sandbox proves which Agent the current program represents. The identity provider exchanges both tokens for a lifetime-bounded Principal Token (72 hours by default) that proves Alice is delegating authority to that Agent. Finally, the credential provider uses the delegation proof to obtain Alice's GitHub Access Token so the tool can call the GitHub API.
+Alice opens the Agent and signs in. The first time the Agent needs GitHub access, it offers a direct GitHub authorization link. After Alice authorizes, the popup follows GitHub's redirect to the credential provider, which exchanges the code and stores the delegation. The original Agent page stays open and resumes its pending request. Behind those actions, the system establishes three independent trust relationships. A Keycloak ID Token proves that the current user is Alice. An Agent Token in the Sandbox proves which Agent the current program represents. The identity manager exchanges both tokens for a lifetime-bounded Principal Token (72 hours by default) that proves Alice is delegating authority to that Agent. Finally, the credential provider uses the delegation proof to obtain Alice's GitHub Access Token so the tool can call the GitHub API.
 
 ```text
 Alice signs in to Keycloak
@@ -11,7 +11,7 @@ Agent obtains Alice's ID Token
         +
 Sandbox already holds an Agent Token
         ↓
-identity provider verifies both identities
+identity manager verifies both identities
         ↓
 Issues a Principal Token
         ↓
@@ -47,7 +47,7 @@ On upgrade, remove `--authorization-completion-url` from the identity-service de
 | Keycloak | Authenticates Alice and issues an OIDC ID Token to the Agent | User account, ID Token, and optional login Refresh Token |
 | Sandbox Controller | Requests and injects an Agent Token when identity is enabled | Agent identity configuration and Agent Token |
 | Agent application | Maintains user sessions, selects and runs tools, and calls the identity SDK | Current user ID Token and Agent Token read source |
-| identity provider | Verifies user and Agent identities, enforces authorization, and issues Principal Tokens | Keycloak trust configuration, Agent identities, and RBAC rules |
+| identity manager | Verifies user and Agent identities, enforces authorization, and issues Principal Tokens | Keycloak trust configuration, Agent identities, and RBAC rules |
 | credential provider | Manages third-party OAuth sessions and delegated credentials and returns resource Access Tokens | GitHub Client Secret, Access Token, and Refresh Token |
 | GitHub Authorization Server | Presents authorization and exchanges an Authorization Code for tokens | GitHub user authorization, Authorization Code, Access Token, and Refresh Token |
 | GitHub API | Returns GitHub resources that Alice can access | GitHub Access Token |
@@ -63,9 +63,9 @@ Create or claim Sandbox
         ↓
 Controller determines logical Agent and Sandbox metadata
         ↓
-Controller requests an Agent Token from the identity provider
+Controller requests an Agent Token from the identity manager
         ↓
-identity provider returns a short-lived Agent Token
+identity manager returns a short-lived Agent Token
         ↓
 Controller propagates the token to the Sandbox runtime
         ↓
@@ -185,7 +185,7 @@ identity and credential services
   → Determine whether Alice has authorized GitHub and manage third-party tokens
 ```
 
-The LLM does not determine whether a token exists, access Client Secrets, or construct identity provider protocol requests.
+The LLM does not determine whether a token exists, access Client Secrets, or construct identity manager protocol requests.
 
 The mapping between a tool and `CredentialProvider/github-3lo` must be explicit in code or configuration. `AgentRole` only determines whether the Agent may use the CredentialProvider. It does not tell an arbitrary tool which Provider to select.
 
@@ -205,7 +205,7 @@ ID Token + Agent Token
   → Principal Token
 ```
 
-The identity provider performs two sets of validation during the exchange.
+The identity manager performs two sets of validation during the exchange.
 
 For the ID Token:
 
@@ -220,7 +220,7 @@ For the Agent Token:
 3. Find the bound `AgentRole` through `AgentRoleBinding`.
 4. Confirm that a rule permits `ExchangePrincipalToken`.
 
-After validation, the identity provider issues a Principal Token with a default lifetime of 72 hours. Conceptually, it states:
+After validation, the identity manager issues a Principal Token with a default lifetime of 72 hours. Conceptually, it states:
 
 ```text
 Alice delegates authority to sample-agent
@@ -262,11 +262,11 @@ Submitting both original tokens to every downstream service could express the sa
 
 1. The Keycloak ID Token has the Agent application as its `aud` and is unsuitable for broad propagation across internal services.
 2. Downstream services do not need separate integrations with Keycloak and the Agent Token issuer.
-3. The identity provider validates the original identities once and centralizes delegation and RBAC decisions.
-4. Downstream services trust only the identity provider and validate a lifetime-bounded JWT issued for them; every credential request still checks current workload, permissions, and delegation.
+3. The identity manager validates the original identities once and centralizes delegation and RBAC decisions.
+4. Downstream services trust only the identity manager and validate a lifetime-bounded JWT issued for them; every credential request still checks current workload, permissions, and delegation.
 5. A fixed `aud=credential-provider` prevents a Principal Token from being reused by another service.
 
-In the initial release, the identity provider sets `aud` to `credential-provider`; the caller cannot select another audience.
+In the initial release, the identity manager sets `aud` to `credential-provider`; the caller cannot select another audience.
 
 A Principal Token is not a token type mandated by OAuth2 or OIDC. It is the platform's internal security envelope for a user delegation to an Agent.
 
@@ -302,7 +302,7 @@ Principal Token: Alice delegates authority to sample-agent
 CredentialProvider: github-3lo
 ```
 
-At this stage, Alice's original ID Token and Agent Token are normally no longer sent to the credential provider. They are sent only to the identity provider when a Principal Token is missing or must be renewed.
+At this stage, Alice's original ID Token and Agent Token are normally no longer sent to the credential provider. They are sent only to the identity manager when a Principal Token is missing or must be renewed.
 
 The method signature above is illustrative SDK usage. The normative headers, request fields, and response structure are defined in [Agent identity and user-delegated credentials](./20260924-agent-identity-and-user-delegated-credentials.md#7-service-api-contract) and must not be inferred from the pseudocode.
 
@@ -551,7 +551,7 @@ sequenceDiagram
     participant Browser as Alice Browser
     participant Agent as Web Agent App
     participant Keycloak
-    participant Identity as identity provider
+    participant Identity as identity manager
     participant Credential as credential provider
     participant GitHubAuth as GitHub OAuth
     participant GitHubAPI as GitHub API
@@ -607,7 +607,7 @@ sequenceDiagram
 ## Trust boundaries and security requirements
 
 1. The Agent handles its own Keycloak login and keeps resource polling in the original application session. The identity service verifies the login ID Token at Principal exchange. GitHub and tool calls do not receive the Keycloak ID Token.
-2. The identity provider is the sole issuer of internal Principal Tokens. Downstream services validate signatures against its fixed issuer and JWKS.
+2. The identity manager is the sole issuer of internal Principal Tokens. Downstream services validate signatures against its fixed issuer and JWKS.
 3. The credential provider must require `aud=credential-provider`; signature and expiration validation alone are insufficient.
 4. ID Tokens, Agent Tokens, Principal Tokens, and GitHub tokens must travel over Transport Layer Security (TLS).
 5. Client Secrets, Access Tokens, and Refresh Tokens must not appear in logs, events, or ordinary CR fields.
