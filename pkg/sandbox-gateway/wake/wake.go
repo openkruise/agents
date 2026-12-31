@@ -209,11 +209,15 @@ func (w *Waker) getRouteAfterResume(ctx context.Context, resumed *agentsv1alpha1
 		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
 	}
+	// Reconciliation can clear the expectation after the informer returns an older snapshot.
+	expected := expectations.ExpectedResourceVersion(resumed)
 	box, err := claim.RefreshFromInformer(ctx, w.cache, resumed)
 	if err != nil {
 		return sandboxroute.Route{}, err
 	}
-	if box.DeletionTimestamp != nil || !expectations.ResourceVersionExpectationSatisfied(box) {
+	if box.DeletionTimestamp != nil ||
+		!expectations.IsResourceVersionNewerOrEqual(expected, box.ResourceVersion) ||
+		!expectations.ResourceVersionExpectationSatisfied(box) {
 		return sandboxroute.Route{}, ErrRouteNotReady
 	}
 	return crroute.OrdinaryRoute(box)

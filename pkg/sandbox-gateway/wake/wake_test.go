@@ -433,12 +433,14 @@ func TestWakeDeadlines(t *testing.T) {
 
 func TestWakeRouteConfirmationAfterResume(t *testing.T) {
 	tests := []struct {
-		name            string
-		replaceIdentity bool
-		wantErr         error
-		wantIP          string
+		name             string
+		clearExpectation bool
+		replaceIdentity  bool
+		wantErr          error
+		wantIP           string
 	}{
 		{name: "deadline expired uses bounded confirmation", wantIP: "10.0.0.2"},
+		{name: "newer observation clears expectation during confirmation", clearExpectation: true, wantErr: ErrRouteNotReady},
 		{name: "replaced instance stops route publication", replaceIdentity: true, wantErr: claim.ErrSandboxIdentityChanged},
 	}
 	for _, tt := range tests {
@@ -453,12 +455,20 @@ func TestWakeRouteConfirmationAfterResume(t *testing.T) {
 				require.NoError(t, err)
 				stored := fake.NewClientBuilder().WithScheme(builder.Build().GetScheme()).
 					WithStatusSubresource(paused).WithObjects(paused).Build()
+				var newer *agentsv1alpha1.Sandbox
 				deadlineAware := interceptor.NewClient(stored, interceptor.Funcs{
 					Get: func(ctx context.Context, c ctrl.WithWatch, key ctrl.ObjectKey, obj ctrl.Object, opts ...ctrl.GetOption) error {
 						if err := ctx.Err(); err != nil {
 							return err
 						}
-						return c.Get(ctx, key, obj, opts...)
+						if err := c.Get(ctx, key, obj, opts...); err != nil {
+							return err
+						}
+						if newer != nil {
+							// Reconciliation advances after the read captured the older Ready object.
+							expectations.ResourceVersionExpectationObserve(newer)
+						}
+						return nil
 					},
 				})
 
@@ -506,7 +516,12 @@ func TestWakeRouteConfirmationAfterResume(t *testing.T) {
 				entry.Observe(latest.DeepCopy())
 				require.NoError(t, requestCtx.Err())
 
-				if tt.replaceIdentity {
+				if tt.clearExpectation {
+					newer = latest.DeepCopy()
+					newer.ResourceVersion = "1000"
+					expectations.ResourceVersionExpectationExpect(newer)
+					t.Cleanup(func() { expectations.ResourceVersionExpectationDelete(newer) })
+				} else if tt.replaceIdentity {
 					require.NoError(t, stored.Delete(t.Context(), &latest))
 					replacement := latest.DeepCopy()
 					replacement.UID = "replacement-uid"
