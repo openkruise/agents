@@ -3221,7 +3221,6 @@ func TestPodControl_CreatePod_WithSidecarInjection(t *testing.T) {
 		name                    string
 		sandbox                 *agentsv1alpha1.Sandbox
 		configMap               *corev1.ConfigMap
-		featureGateEnabled      bool
 		expectInitContainers    int
 		expectContainers        int
 		expectMainContainerEnvs int
@@ -3250,7 +3249,6 @@ func TestPodControl_CreatePod_WithSidecarInjection(t *testing.T) {
 				},
 			},
 			configMap:               nil,
-			featureGateEnabled:      true,
 			expectInitContainers:    0,
 			expectContainers:        1,
 			expectMainContainerEnvs: 0,
@@ -3306,7 +3304,6 @@ func TestPodControl_CreatePod_WithSidecarInjection(t *testing.T) {
 					}`,
 				},
 			},
-			featureGateEnabled:      true,
 			expectInitContainers:    1,
 			expectContainers:        1,
 			expectMainContainerEnvs: 2,
@@ -3365,7 +3362,6 @@ func TestPodControl_CreatePod_WithSidecarInjection(t *testing.T) {
 					}`,
 				},
 			},
-			featureGateEnabled:      true,
 			expectInitContainers:    1, // CSI sidecar is injected to InitContainers
 			expectContainers:        1, // only main container
 			expectMainContainerEnvs: 0,
@@ -3433,7 +3429,6 @@ func TestPodControl_CreatePod_WithSidecarInjection(t *testing.T) {
 					}`,
 				},
 			},
-			featureGateEnabled:      true,
 			expectInitContainers:    2, // runtime-sidecar + csi-sidecar both injected to InitContainers
 			expectContainers:        1, // only main container
 			expectMainContainerEnvs: 1,
@@ -3446,16 +3441,6 @@ func TestPodControl_CreatePod_WithSidecarInjection(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			// Feature gate setup
-			if tt.featureGateEnabled {
-				_ = utilfeature.DefaultMutableFeatureGate.Set("SandboxCreatePodInjectConfigGate=true")
-				t.Cleanup(func() {
-					_ = utilfeature.DefaultMutableFeatureGate.Set("SandboxCreatePodInjectConfigGate=false")
-				})
-			} else {
-				_ = utilfeature.DefaultMutableFeatureGate.Set("SandboxCreatePodInjectConfigGate=false")
-			}
-
 			// Build client with configmap if needed
 			objs := []client.Object{tt.sandbox}
 			if tt.configMap != nil {
