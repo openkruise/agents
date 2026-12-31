@@ -451,12 +451,28 @@ func (c *commonControl) validateExternalWebhookMetadata(claim *agentsv1alpha1.Sa
 	return nil
 }
 
+// validateClaimOptions rejects option combinations that no pool can satisfy. A
+// pool without an agent runtime is not checked here, because the SandboxSet can
+// still change.
+func validateClaimOptions(claim *agentsv1alpha1.SandboxClaim) error {
+	if update := claim.Spec.InplaceUpdate; update != nil && update.Image == "" && update.Resources == nil {
+		return fmt.Errorf("%w: spec.inplaceUpdate requires image or resources", ErrInvalidClaimSpec)
+	}
+	if claim.Spec.SkipInitRuntime && len(claim.Spec.DynamicVolumesMount) > 0 {
+		return fmt.Errorf("%w: spec.dynamicVolumesMount cannot be used with spec.skipInitRuntime", ErrInvalidClaimSpec)
+	}
+	return nil
+}
+
 // buildClaimOptions constructs claim.Options for TryClaimSandbox
 func (c *commonControl) buildClaimOptions(ctx context.Context, claim *agentsv1alpha1.SandboxClaim, sandboxSet *agentsv1alpha1.SandboxSet) (claimengine.Options, error) {
 	if err := validateClaimReservedKeys(claim); err != nil {
 		return claimengine.Options{}, err
 	}
 	if err := c.validateExternalWebhookMetadata(claim); err != nil {
+		return claimengine.Options{}, err
+	}
+	if err := validateClaimOptions(claim); err != nil {
 		return claimengine.Options{}, err
 	}
 	// finalProbes is the effective probe set the policy is validated against:
