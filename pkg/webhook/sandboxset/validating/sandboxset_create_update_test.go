@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/onsi/gomega"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	admissionv1 "k8s.io/api/admission/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -975,6 +976,9 @@ func TestSandboxSetValidatingHandler_Handle(t *testing.T) {
 }
 
 func TestSandboxSetManagedTemplateAdmission(t *testing.T) {
+	emptyRef := func(pool *v1alpha1.SandboxSet) {
+		pool.Spec.TemplateRef = &v1alpha1.SandboxTemplateRef{}
+	}
 	withPVC := func(v *v1alpha1.SandboxTemplate) {
 		v.Spec.Template = &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Volumes: []corev1.Volume{{
 			Name: "data", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "existing"}},
@@ -985,6 +989,8 @@ func TestSandboxSetManagedTemplateAdmission(t *testing.T) {
 	for _, tt := range []struct {
 		name         string
 		mutate       func(*v1alpha1.SandboxTemplate)
+		mutatePool   func(*v1alpha1.SandboxSet)
+		noLookup     bool
 		missingBuild bool
 		getError     bool
 		malformed    bool
@@ -1011,6 +1017,16 @@ func TestSandboxSetManagedTemplateAdmission(t *testing.T) {
 			mutate: func(v *v1alpha1.SandboxTemplate) { v.Status.Phase = v1alpha1.SandboxTemplatePhasePending }},
 		{name: "an unrelated Reclaim update skips the template read", operation: admissionv1.Update, strategy: reclaim, oldStrategy: reclaim, getError: true},
 		{name: "malformed request", malformed: true, code: 400, message: "unexpected"},
+		{name: "reject empty templateRef name on create", mutatePool: emptyRef, noLookup: true, code: 422, message: "spec.templateRef.name"},
+		{name: "reject clearing the templateRef name", operation: admissionv1.Update, mutatePool: emptyRef, noLookup: true, code: 422, message: "spec.templateRef.name"},
+		{name: "allow relabeling a pool with an unchanged empty reference", operation: admissionv1.Update,
+			oldRef: &v1alpha1.SandboxTemplateRef{}, noLookup: true, mutatePool: func(pool *v1alpha1.SandboxSet) {
+				emptyRef(pool)
+				pool.Labels = map[string]string{"team": "demo"}
+			}},
+		{name: "missing template takes precedence over occupied name", noLookup: true, code: 422, message: "either spec.template or spec.templateRef is required",
+			mutate:     func(v *v1alpha1.SandboxTemplate) { v.Labels[v1alpha1.LabelTemplateName] = "pool" },
+			mutatePool: func(pool *v1alpha1.SandboxSet) { pool.Spec.TemplateRef = nil }},
 		{name: "name occupied by template group", code: 409, message: "occupied", mutate: func(v *v1alpha1.SandboxTemplate) { v.Labels[v1alpha1.LabelTemplateName] = "pool" }},
 		{name: "name lookup unavailable", listError: apierrors.NewServiceUnavailable("cache unavailable"), code: 503, message: "check pool name"},
 		{name: "unsupported template kind does not occupy name", missingBuild: true, listError: &meta.NoKindMatchError{GroupKind: schema.GroupKind{Group: v1alpha1.GroupVersion.Group, Kind: "SandboxTemplate"}}},
@@ -1076,12 +1092,14 @@ func TestSandboxSetManagedTemplateAdmission(t *testing.T) {
 			}
 			builder = builder.WithInterceptorFuncs(interceptor.Funcs{
 				List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+					assert.False(t, tt.noLookup, "unexpected pool name lookup")
 					if tt.listError != nil {
 						return tt.listError
 					}
 					return c.List(ctx, list, opts...)
 				},
 				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, object client.Object, opts ...client.GetOption) error {
+					assert.False(t, tt.noLookup, "unexpected template lookup")
 					if tt.getError && key.Name == version.Name {
 						return apierrors.NewServiceUnavailable("cache unavailable")
 					}
@@ -1090,6 +1108,10 @@ func TestSandboxSetManagedTemplateAdmission(t *testing.T) {
 			})
 			pool := &v1alpha1.SandboxSet{ObjectMeta: metav1.ObjectMeta{Name: "pool", Namespace: version.Namespace}, Spec: v1alpha1.SandboxSetSpec{TemplateRef: &v1alpha1.SandboxTemplateRef{Name: version.Name}}}
 			pool.Spec.PauseStrategy = tt.strategy
+			oldPool := pool.DeepCopy()
+			if tt.mutatePool != nil {
+				tt.mutatePool(pool)
+			}
 			raw, err := json.Marshal(pool)
 			require.NoError(t, err)
 			if tt.malformed {
@@ -1097,7 +1119,6 @@ func TestSandboxSetManagedTemplateAdmission(t *testing.T) {
 			}
 			oldRaw := raw
 			if tt.operation == admissionv1.Update {
-				oldPool := pool.DeepCopy()
 				oldPool.Spec.PauseStrategy = tt.oldStrategy
 				if tt.oldRef != nil {
 					oldPool.Spec.TemplateRef = tt.oldRef
