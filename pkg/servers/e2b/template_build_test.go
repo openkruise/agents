@@ -413,6 +413,8 @@ func createWarmBuildSandbox(t *testing.T, c client.Client, version *v1alpha1.San
 		ref.Spec.Runtimes = nil
 	case "deferred":
 		ref.Spec.StartupMode = v1alpha1.StartupModeDeferred
+	case "immediate":
+		ref.Spec.StartupMode = v1alpha1.StartupModeImmediate
 	}
 	set := &v1alpha1.SandboxSet{
 		ObjectMeta: metav1.ObjectMeta{Namespace: version.Namespace, Name: "warm-app", UID: "pool-uid"},
@@ -466,9 +468,10 @@ func TestTemplateBuildCreateDispatch(t *testing.T) {
 	runtimeURL, snapshotInit := testutils.NewInitRecorder(t, nil)
 	pinned, uuidName := testutils.TemplateBuildID(7), testutils.TemplateBuildID(8)
 	tests := []struct {
-		name, ref, group, warm            string
-		captured, pending, withPool, skip bool
-		wantHot                           bool
+		name, ref, group, warm, wantVersion string
+		captured, pending, withPool, skip   bool
+		mode                                v1alpha1.StartupMode
+		wantHot                             bool
 	}{
 		{name: "static latest", ref: "app"},
 		{name: "static pinned", ref: "app:" + pinned},
@@ -478,7 +481,7 @@ func TestTemplateBuildCreateDispatch(t *testing.T) {
 		{name: "capture skip init", ref: "app", captured: true, skip: true},
 		{name: "not ready", ref: "app", pending: true},
 		{name: "static build with existing pool", ref: "app", withPool: true},
-		{name: "tag takes warm build", ref: " APP : PrOd ", warm: "tagged", wantHot: true},
+		{name: "tag takes warm build", ref: " APP : PrOd ", warm: "tagged", wantHot: true, wantVersion: "st-" + testutils.TemplateBuildID(1)},
 		{name: "default skips the older tagged image", ref: "app: DeFaUlT ", warm: "tagged"},
 		{name: "pinned takes warm build", ref: "app:" + pinned, warm: "ready", wantHot: true},
 		{name: "locked stock falls back to build", ref: "app", warm: "locked"},
@@ -492,7 +495,9 @@ func TestTemplateBuildCreateDispatch(t *testing.T) {
 		{name: "pinned build shares stock with a sibling", ref: "app:" + pinned, warm: "sibling", wantHot: true},
 		{name: "pool switched to equivalent build before status sync", ref: "app", warm: "switched", wantHot: true},
 		{name: "different group falls back", ref: "app", warm: "group"},
-		{name: "deferred startup falls back", ref: "app", warm: "deferred"},
+		{name: "immediate skips deferred stock", ref: "app", warm: "deferred"},
+		{name: "deferred skips immediate stock", ref: "app", mode: v1alpha1.StartupModeDeferred, warm: "immediate"},
+		{name: "deferred takes deferred stock", ref: "app", mode: v1alpha1.StartupModeDeferred, warm: "ready", wantHot: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -530,7 +535,9 @@ func TestTemplateBuildCreateDispatch(t *testing.T) {
 			v := newCatalogFixture(t, c, "sandbox-system", group, pinned, v1alpha1.SandboxTemplatePhaseReady, 100, func(v *v1alpha1.SandboxTemplate) {
 				v.Labels["scope"] = "manager"
 				v.Spec.Backend = v1alpha1.SandboxTemplateBackendKubernetes
-				v.Spec.StartupMode = v1alpha1.StartupModeImmediate
+				v.Spec.StartupMode = cmp.Or(tt.mode, v1alpha1.StartupModeImmediate)
+				v.Spec.Template.Labels = map[string]string{"app": "python", "scope": "pod"}
+				v.Spec.Template.Annotations = map[string]string{"source": "recipe"}
 				v.Spec.Runtimes = []v1alpha1.RuntimeConfig{{Name: "agent-runtime"}}
 				if tt.pending {
 					v.Status.Phase = v1alpha1.SandboxTemplatePhasePending
@@ -573,7 +580,12 @@ func TestTemplateBuildCreateDispatch(t *testing.T) {
 			assert.Equal(t, "sandbox-system", stored.Namespace)
 			assert.Equal(t, group, stored.Labels[v1alpha1.LabelSandboxTemplate])
 			assert.Equal(t, v1alpha1.False, stored.Labels[v1alpha1.LabelAllowInternetAccess])
+			assert.Equal(t, v.Spec.StartupMode, stored.Spec.StartupMode)
 			assert.Equal(t, "manager", stored.Labels["scope"])
+			assert.Equal(t, "python", stored.Labels["app"])
+			assert.Equal(t, "recipe", stored.Annotations["source"])
+			assert.Equal(t, group, stored.Annotations[v1alpha1.AnnotationTemplateName])
+			assert.Equal(t, cmp.Or(tt.wantVersion, v.Name), stored.Annotations[v1alpha1.AnnotationSandboxTemplate])
 			assert.Equal(t, v1alpha1.SandboxSourceE2B, stored.Labels[v1alpha1.LabelSandboxSource])
 			assert.Equal(t, "test", stored.Annotations["project"])
 			assert.Equal(t, "dev", stored.Labels["team"])
@@ -582,11 +594,12 @@ func TestTemplateBuildCreateDispatch(t *testing.T) {
 			assert.NotContains(t, stored.Labels, v1alpha1.LabelTemplateName)
 			if tt.wantHot {
 				assert.Equal(t, warm.UID, stored.UID)
-				assert.Equal(t, group, stored.Annotations[v1alpha1.AnnotationTemplateName])
-				assert.Equal(t, warm.Labels[v1alpha1.LabelSandboxTemplate], stored.Annotations[v1alpha1.AnnotationSandboxTemplate])
+				assert.Equal(t, warm.Labels[v1alpha1.LabelSandboxTemplate], stored.Spec.Template.Labels[v1alpha1.LabelSandboxTemplate])
 				assert.Equal(t, v1alpha1.ClaimMethodHotStart, stored.Labels[v1alpha1.LabelSandboxClaimMethod])
 			} else {
-				assert.Equal(t, v.Name, stored.Annotations[v1alpha1.AnnotationSandboxTemplate])
+				assert.Equal(t, v.Name, stored.Spec.Template.Labels[v1alpha1.LabelSandboxTemplate])
+				assert.NotContains(t, stored.Labels, v1alpha1.LabelSandboxPool)
+				assert.NotContains(t, stored.Spec.Template.Labels, v1alpha1.LabelSandboxPool)
 				assert.True(t, strings.HasPrefix(stored.Name, "sbx-00000007000040008000-"))
 				assert.LessOrEqual(t, len("49983-"+stored.Namespace+"--"+stored.Name), 63)
 				if !tt.captured {

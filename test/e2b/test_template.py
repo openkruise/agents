@@ -166,6 +166,7 @@ def test_template_static_warm_pool(template_image, template, sandbox_context, te
     assert build.build_id != first.build_id
     namespace = version["metadata"]["namespace"]
     source = version["metadata"]["name"]
+    new_source = f"st-{build.build_id}"
     assert source == f"st-{first.build_id}"
     pool = f"warm-{first.build_id[:8]}"
     manifest = {
@@ -183,7 +184,6 @@ def test_template_static_warm_pool(template_image, template, sandbox_context, te
         assert warm["metadata"]["annotations"]["agents.kruise.io/template-name"] == name
         if switch_pool:
             # The old Pod still matches the workload hash after the pool changes templates.
-            new_source = f"st-{build.build_id}"
             _kubectl("patch", "sandboxset", pool, "-n", namespace, "--type=merge", "-p",
                      json.dumps({"spec": {"templateRef": {"name": new_source}}}))
             switched = _kubectl("wait", "sandboxset", pool, "-n", namespace, "-o", "json",
@@ -195,7 +195,10 @@ def test_template_static_warm_pool(template_image, template, sandbox_context, te
         sandbox = sandbox_context.add(Sandbox.create(template=ref, timeout=300, **opts))
         cr = get_sandbox_cr(sandbox)
         meta = cr["metadata"]
-        assert meta["annotations"]["agents.kruise.io/sandbox-template"] == source
+        selected = source if switch_pool else new_source
+        assert meta["annotations"]["agents.kruise.io/sandbox-template"] == selected
+        assert meta["annotations"]["agents.kruise.io/template-name"] == name
+        assert cr["spec"]["template"]["metadata"]["labels"]["agents.kruise.io/sandbox-template"] == source
         assert not meta.get("ownerReferences")
         if switch_pool:
             assert meta["uid"] != warm["metadata"]["uid"]

@@ -889,6 +889,7 @@ func TestCache_ListSandboxesInPool(t *testing.T) {
 
 	warm := sbx.DeepCopy()
 	warm.Name = "build-stock"
+	warm.Spec.StartupMode = agentsv1alpha1.StartupModeImmediate
 	warm.Labels[agentsv1alpha1.LabelSandboxTemplate] = "st-11111111111111111111"
 	warm.Labels[agentsv1alpha1.LabelTemplateHash] = "rev1"
 	warm.Annotations = map[string]string{agentsv1alpha1.AnnotationTemplateName: "tmpl-a"}
@@ -900,9 +901,9 @@ func TestCache_ListSandboxesInPool(t *testing.T) {
 	for key, want := range map[string]string{
 		"tmpl-a": sbx.Name,
 		warm.Labels[agentsv1alpha1.LabelSandboxTemplate]: warm.Name,
-		cache.BuildPoolKey("tmpl-a", "rev1"):             warm.Name,
-		cache.BuildPoolKey("tmpl-a", "rev2"):             "",
-		cache.BuildPoolKey("tmpl-b", "rev1"):             "",
+		cache.BuildPoolKey("tmpl-a", "rev1", ""):         warm.Name,
+		cache.BuildPoolKey("tmpl-a", "rev2", ""):         "",
+		cache.BuildPoolKey("tmpl-b", "rev1", ""):         "",
 		"tmpl-nonexistent":                               "",
 	} {
 		list, err := c.ListSandboxesInPool(t.Context(), cache.ListSandboxesInPoolOptions{Namespace: sbx.Namespace, Pool: key})

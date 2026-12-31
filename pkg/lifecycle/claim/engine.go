@@ -292,11 +292,13 @@ func TryClaimSandbox(ctx context.Context, opts Options, pickCache *sync.Map, cac
 	}()
 	log.Info("sandbox picked", "sandbox", klog.KObj(sbx.Sandbox), "lockType", lockType)
 
-	// Apply the pinned template's labels on a private copy before webhook validation.
+	// Apply the selected Version on a private copy before webhook validation.
+	// The Pod template retains the Version that supplied the warm instance.
 	if lockType != LockTypeCreate {
 		sbx.Sandbox = sbx.Sandbox.DeepCopy()
-		if opts.PinnedBuild != nil {
-			maps.Copy(sbx.Labels, opts.PinnedBuild.Metadata.Labels)
+		if pin := opts.PinnedBuild; pin != nil {
+			maps.Copy(sbx.Labels, pin.Metadata.Labels)
+			maps.Copy(sbx.Annotations, pin.Metadata.Annotations)
 		}
 	}
 
@@ -668,7 +670,7 @@ func listClaimCandidates(ctx context.Context, opts Options, cache infracache.Pro
 	key := opts.Template
 	pin := opts.PinnedBuild
 	if pin != nil {
-		key = infracache.BuildPoolKey(pin.Version.Labels[v1alpha1.LabelTemplateName], pin.Revision)
+		key = infracache.BuildPoolKey(pin.Version.Labels[v1alpha1.LabelTemplateName], pin.Revision, pin.Version.Spec.StartupMode)
 	}
 	objects, err := cache.ListSandboxesInPool(ctx, infracache.ListSandboxesInPoolOptions{Namespace: opts.Namespace, Pool: key})
 	if pin != nil {
@@ -1052,19 +1054,16 @@ func pickFromCandidates(ctx context.Context, candidates []*v1alpha1.Sandbox, pic
 	return nil, errors.New("all candidates are picked")
 }
 
-func newSandboxForClaim(ctx context.Context, opts Options, cache infracache.Provider) (*Sandbox, LockType, error) {
+func materializeColdStart(ctx context.Context, opts Options, cache infracache.Provider) (*v1alpha1.Sandbox, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, "", err
+		return nil, err
 	}
 	if pin := opts.PinnedBuild; pin != nil {
-		sbx := pool.NewSandboxFromTemplate(pin.Version, pin.Metadata)
-		sbx.Annotations[v1alpha1.SandboxAnnotationPriority] = "100"
-		return NewSandbox(sbx, cache), LockTypeCreate, nil
+		return pool.NewSandboxFromTemplate(pin.Version, pin.Metadata), nil
 	}
-
 	sbs, err := cache.PickSandboxSet(ctx, infracache.PickSandboxSetOptions{Namespace: opts.Namespace, Name: opts.Template})
 	if err != nil {
-		return nil, "", NoAvailableError(opts.Template, "cannot create new sandbox: "+err.Error())
+		return nil, NoAvailableError(opts.Template, "cannot create new sandbox: "+err.Error())
 	}
 	var refTemplate *v1alpha1.SandboxTemplate
 	if sbs.Spec.Template == nil && sbs.Spec.TemplateRef != nil {
@@ -1073,10 +1072,10 @@ func newSandboxForClaim(ctx context.Context, opts Options, cache infracache.Prov
 			Namespace: sbs.Namespace,
 			Name:      sbs.Spec.TemplateRef.Name,
 		}, refTemplate); err != nil {
-			return nil, "", NoAvailableError(opts.Template, "cannot resolve sandbox template: "+err.Error())
+			return nil, NoAvailableError(opts.Template, "cannot resolve sandbox template: "+err.Error())
 		}
 		if err := pool.ValidateResolvedTemplate(sbs, refTemplate); err != nil {
-			return nil, "", NoAvailableError(opts.Template, err.Error())
+			return nil, NoAvailableError(opts.Template, err.Error())
 		}
 	}
 	sbx := pool.NewSandboxFromSandboxSet(sbs, refTemplate)
@@ -1085,6 +1084,14 @@ func newSandboxForClaim(ctx context.Context, opts Options, cache infracache.Prov
 	if sbs.Spec.Template != nil && sbs.Status.CurrentRevision != "" {
 		sbx.Annotations[v1alpha1.AnnotationSandboxTemplate] = sbs.Status.CurrentRevision
 	}
+	return sbx, nil
+}
+
+func newSandboxForClaim(ctx context.Context, opts Options, cache infracache.Provider) (*Sandbox, LockType, error) {
+	sbx, err := materializeColdStart(ctx, opts, cache)
+	if err != nil {
+		return nil, "", err
+	}
 	if mergedCount := len(autopause.MergeProbes(sbx.Spec.Probes, opts.Probes)); mergedCount > autopause.MaxSandboxProbes {
 		return nil, "", NoAvailableError(opts.Template,
 			fmt.Sprintf("new sandbox merged probes exceed the Sandbox limit of %d (%d probes)", autopause.MaxSandboxProbes, mergedCount))
@@ -1092,7 +1099,7 @@ func newSandboxForClaim(ctx context.Context, opts Options, cache infracache.Prov
 	if missing := missingRequiredProbeNames(sbx.Spec.Probes, autopause.RequiredProbeNames(opts.AutoPausePolicy, opts.Probes)); len(missing) > 0 {
 		return nil, "", NoAvailableError(opts.Template, fmt.Sprintf("new sandbox does not declare required probes %v", missing))
 	}
-	// sandbox manager creates high-priority sandbox
+	// User requests take priority over pool replenishment.
 	sbx.Annotations[v1alpha1.SandboxAnnotationPriority] = "100"
 	return NewSandbox(sbx, cache), LockTypeCreate, nil
 }

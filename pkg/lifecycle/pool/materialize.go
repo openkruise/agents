@@ -132,32 +132,17 @@ func NewSandboxFromSandboxSet(sbs *agentsv1alpha1.SandboxSet, refTemplate *agent
 	// Callers may mutate the new Sandbox before writing it to the API server.
 	// None of its spec can share mutable state with the cached SandboxSet.
 	spec := sbs.Spec.DeepCopy()
-	generateName := utils.GenerateSandboxName(sbs.Name)
-	templateName := sbs.Name
-	var template *corev1.PodTemplateSpec
-	var inheritedLabels, inheritedAnnotations map[string]string
-	// spec.template takes precedence over spec.templateRef. The inline pod
-	// template comes from the copy above; copy a referenced template as well.
-	// The metadata maps are cloned (not shared) so metadata-only internal labels
-	// do not leak into the Pod template. Pool and template identity labels are
-	// added to the materialized Pod template explicitly below.
-	if spec.Template != nil {
-		template = spec.Template
-		inheritedLabels = maps.Clone(template.Labels)
-		inheritedAnnotations = maps.Clone(template.Annotations)
-	} else if refTemplate != nil && refTemplate.Spec.Template != nil {
+	// A reference supplies only the Pod template. The pool owns runtime policy.
+	template, templateName := spec.Template, sbs.Name
+	if template == nil && refTemplate != nil {
 		template = refTemplate.Spec.Template.DeepCopy()
 		templateName = refTemplate.Name
-		inheritedLabels = maps.Clone(template.Labels)
-		inheritedAnnotations = maps.Clone(template.Annotations)
 	}
 
 	sbx := &agentsv1alpha1.Sandbox{
 		ObjectMeta: metav1.ObjectMeta{
-			GenerateName: generateName,
+			GenerateName: utils.GenerateSandboxName(sbs.Name),
 			Namespace:    sbs.Namespace,
-			Labels:       inheritedLabels,
-			Annotations:  inheritedAnnotations,
 		},
 		Spec: agentsv1alpha1.SandboxSpec{
 			PersistentContents: spec.PersistentContents,
@@ -173,30 +158,37 @@ func NewSandboxFromSandboxSet(sbs *agentsv1alpha1.SandboxSet, refTemplate *agent
 			},
 		},
 	}
-	sbx.Annotations = clearAndInitInnerKeys(sbx.Annotations)
-	sbx.Labels = clearAndInitInnerKeys(sbx.Labels)
+	inheritPodMetadata(sbx, templateName)
 	sbx.Labels[agentsv1alpha1.LabelSandboxPool] = sbs.Name
 	sbx.Labels[agentsv1alpha1.LabelSandboxTemplate] = templateName
 	sbx.Labels[agentsv1alpha1.LabelSandboxIsClaimed] = "false"
 	// The caller sets the inline template's baseline name from the existing template record.
 	if spec.Template == nil && refTemplate != nil {
-		// Keep the exact source Version for diagnostics. The pool index pairs
-		// the shared template name with the revision to find equivalent Builds.
 		sbx.Annotations[agentsv1alpha1.AnnotationSandboxTemplate] = refTemplate.Name
 		if name := refTemplate.Labels[agentsv1alpha1.LabelTemplateName]; name != "" {
 			sbx.Annotations[agentsv1alpha1.AnnotationTemplateName] = name
 		}
 	}
-	if sbx.Spec.Template != nil {
-		delete(sbx.Spec.Template.Annotations, agentsv1alpha1.AnnotationSandboxTemplate)
-		if sbx.Spec.Template.Labels == nil {
-			sbx.Spec.Template.Labels = map[string]string{}
-		}
-		sbx.Spec.Template.Labels[agentsv1alpha1.LabelSandboxTemplate] = sbx.Labels[agentsv1alpha1.LabelSandboxTemplate]
-		sbx.Spec.Template.Labels[agentsv1alpha1.LabelSandboxPool] = sbx.Labels[agentsv1alpha1.LabelSandboxPool]
+	if template != nil {
+		template.Labels[agentsv1alpha1.LabelSandboxPool] = sbs.Name
 	}
-
 	return sbx
+}
+
+// Keep the two sets of maps independent. Delivery identity and scope take
+// precedence over metadata inherited from the Pod template.
+func inheritPodMetadata(sbx *agentsv1alpha1.Sandbox, source string) {
+	var labels, annotations map[string]string
+	if pod := sbx.Spec.Template; pod != nil {
+		labels, annotations = maps.Clone(pod.Labels), maps.Clone(pod.Annotations)
+		delete(pod.Annotations, agentsv1alpha1.AnnotationSandboxTemplate)
+		delete(pod.Labels, agentsv1alpha1.LabelSandboxPool)
+		metav1.SetMetaDataLabel(&pod.ObjectMeta, agentsv1alpha1.LabelSandboxTemplate, source)
+	}
+	labels, annotations = clearAndInitInnerKeys(labels), clearAndInitInnerKeys(annotations)
+	maps.Copy(labels, sbx.Labels)
+	maps.Copy(annotations, sbx.Annotations)
+	sbx.Labels, sbx.Annotations = labels, annotations
 }
 
 func clearAndInitInnerKeys(m map[string]string) map[string]string {
@@ -219,11 +211,12 @@ func NewSandboxFromTemplate(tmpl *agentsv1alpha1.SandboxTemplate, meta metav1.Ob
 	spec := tmpl.Spec.DeepCopy()
 	// The Sandbox controller stamps the new Pod's identity at creation.
 	StripPodIdentityLabels(spec.Template)
-	return &agentsv1alpha1.Sandbox{
+	sbx := &agentsv1alpha1.Sandbox{
 		ObjectMeta: meta,
 		Spec: agentsv1alpha1.SandboxSpec{
 			PersistentContents: spec.PersistentContents,
 			Runtimes:           spec.Runtimes,
+			StartupMode:        spec.StartupMode,
 			// Pause behavior travels with the template. A clone that dropped these
 			// would keep running forever while its source sandbox auto-pauses, so
 			// every field the template carries about pausing is copied here.
@@ -237,6 +230,12 @@ func NewSandboxFromTemplate(tmpl *agentsv1alpha1.SandboxTemplate, meta metav1.Ob
 			},
 		},
 	}
+	// Ordinary snapshot clones retain their own metadata and credential handling.
+	if name := tmpl.Labels[agentsv1alpha1.LabelTemplateName]; name != "" {
+		inheritPodMetadata(sbx, tmpl.Name)
+		sbx.Annotations[agentsv1alpha1.AnnotationTemplateName] = name
+	}
+	return sbx
 }
 
 // StripPodIdentityLabels drops controller-owned pod identity labels from a pod

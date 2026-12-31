@@ -17,6 +17,7 @@ limitations under the License.
 package cache
 
 import (
+	"cmp"
 	"context"
 
 	corev1 "k8s.io/api/core/v1"
@@ -73,10 +74,10 @@ func SandboxManagerTemplateIndex() IndexFunc {
 	}
 }
 
-// BuildPoolKey uses a slash to keep build inventory separate from ordinary
-// pool names. The caller scopes the lookup to the build namespace.
-func BuildPoolKey(templateName, revision string) string {
-	return templateName + "/" + revision
+// BuildPoolKey keeps startup modes separate without changing the SandboxSet
+// revision hash. Ordinary pool names cannot contain a slash.
+func BuildPoolKey(templateName, revision string, mode agentsv1alpha1.StartupMode) string {
+	return templateName + "/" + revision + "/" + string(cmp.Or(mode, agentsv1alpha1.StartupModeImmediate))
 }
 
 // GetIndexFuncs defines the shared indexes for AddIndexesToCache and NewTestCache.
@@ -97,9 +98,8 @@ func GetIndexFuncs() []IndexFunc {
 					if tmpl != "" {
 						name := sbx.Annotations[agentsv1alpha1.AnnotationTemplateName]
 						revision := sbx.Labels[agentsv1alpha1.LabelTemplateHash]
-						// StartupMode is not part of the revision. Deferred stock is only for pool claims.
-						if name != "" && revision != "" && sbx.Spec.StartupMode != agentsv1alpha1.StartupModeDeferred {
-							return []string{tmpl, BuildPoolKey(name, revision)}
+						if name != "" && revision != "" {
+							return []string{tmpl, BuildPoolKey(name, revision, sbx.Spec.StartupMode)}
 						}
 						return []string{tmpl}
 					}
