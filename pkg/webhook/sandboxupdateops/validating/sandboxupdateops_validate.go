@@ -73,13 +73,16 @@ func (h *SandboxUpdateOpsValidatingHandler) handleCreate(ctx context.Context, ob
 	var errList field.ErrorList
 	specPath := field.NewPath("spec")
 
-	// 1. Validate Selector is non-empty and valid
+	// 1. Validate Selector is non-empty and valid. An empty selector matches
+	// every Sandbox in the namespace, and the selector is immutable, so it is
+	// rejected rather than treated as a deliberate namespace-wide update.
 	if obj.Spec.Selector == nil {
 		errList = append(errList, field.Required(specPath.Child("selector"), "selector is required"))
-	} else {
-		if _, err := metav1.LabelSelectorAsSelector(obj.Spec.Selector); err != nil {
-			errList = append(errList, field.Invalid(specPath.Child("selector"), obj.Spec.Selector, err.Error()))
-		}
+	} else if selector, err := metav1.LabelSelectorAsSelector(obj.Spec.Selector); err != nil {
+		errList = append(errList, field.Invalid(specPath.Child("selector"), obj.Spec.Selector, err.Error()))
+	} else if selector.Empty() {
+		errList = append(errList, field.Invalid(specPath.Child("selector"), obj.Spec.Selector,
+			"selector must not be empty; an empty selector matches every Sandbox in the namespace"))
 	}
 
 	// 2. Validate MaxUnavailable if specified

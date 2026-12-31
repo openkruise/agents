@@ -54,6 +54,20 @@ func TestCreateSuo(t *testing.T) {
 			expectError: "--selector (-l) is required",
 		},
 		{
+			name:        "whitespace-only selector",
+			selector:    " ",
+			imageArgs:   []string{"main=nginx:2.0"},
+			expectError: "--selector (-l) is required",
+			seedSandbox: true,
+		},
+		{
+			name:        "tab-only selector",
+			selector:    "\t",
+			imageArgs:   []string{"main=nginx:2.0"},
+			expectError: "--selector (-l) is required",
+			seedSandbox: true,
+		},
+		{
 			name:        "invalid image argument format",
 			selector:    "app=my-app",
 			imageArgs:   []string{"bad-format"},
