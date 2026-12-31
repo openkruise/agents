@@ -1045,6 +1045,65 @@ func TestCalculateMaxUnavailable(t *testing.T) {
 	}
 }
 
+func TestReconcile_EmptySelector(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		phase    agentsv1alpha1.SandboxUpdateOpsPhase
+		selector *metav1.LabelSelector
+	}{
+		{name: "missing selector", phase: agentsv1alpha1.SandboxUpdateOpsPending},
+		{name: "empty selector", phase: agentsv1alpha1.SandboxUpdateOpsPending, selector: &metav1.LabelSelector{}},
+		{
+			name:  "empty requirements on an existing rollout",
+			phase: agentsv1alpha1.SandboxUpdateOpsUpdating,
+			selector: &metav1.LabelSelector{
+				MatchLabels:      map[string]string{},
+				MatchExpressions: []metav1.LabelSelectorRequirement{},
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			ops := newSandboxUpdateOps("test-ops", "default", tt.phase, false, nil)
+			ops.Generation = 2
+			ops.Spec.Selector = tt.selector
+			if tt.phase == agentsv1alpha1.SandboxUpdateOpsUpdating {
+				ops.Status.Replicas = 2
+				ops.Status.UpdatedReplicas = 1
+				ops.Status.UpdatingReplicas = 1
+			}
+			fakeClient := fake.NewClientBuilder().
+				WithScheme(testScheme).
+				WithStatusSubresource(ops).
+				WithObjects(ops).
+				WithInterceptorFuncs(interceptor.Funcs{
+					List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+						if _, ok := list.(*agentsv1alpha1.SandboxList); ok {
+							t.Fatal("empty selector must fail before listing Sandboxes")
+						}
+						return c.List(ctx, list, opts...)
+					},
+				}).Build()
+			recorder := record.NewFakeRecorder(10)
+			r := &Reconciler{Client: fakeClient, Scheme: testScheme, Recorder: recorder}
+			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ops)}
+
+			result, err := r.Reconcile(ctx, req)
+			require.NoError(t, err)
+			assert.Equal(t, ctrl.Result{}, result)
+
+			got := &agentsv1alpha1.SandboxUpdateOps{}
+			require.NoError(t, r.Get(ctx, req.NamespacedName, got))
+			want := ops.Status
+			want.Phase = agentsv1alpha1.SandboxUpdateOpsFailed
+			want.ObservedGeneration = ops.Generation
+			assert.Equal(t, want, got.Status)
+			assertUpdateOpsRecorderEvent(t, recorder, corev1.EventTypeWarning, eventReasonSandboxUpdateOpsPhaseChanged)
+			assertUpdateOpsRecorderEvent(t, recorder, corev1.EventTypeWarning+" InvalidSelector", "spec.selector")
+		})
+	}
+}
+
 func TestReconcile_InvalidLabelSelector(t *testing.T) {
 	ops := &agentsv1alpha1.SandboxUpdateOps{
 		ObjectMeta: metav1.ObjectMeta{

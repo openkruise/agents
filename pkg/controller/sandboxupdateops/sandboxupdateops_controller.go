@@ -134,7 +134,19 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		return ctrl.Result{}, nil
 	}
 
-	// 3. Convert selector to labels.Selector
+	// Stored operations can predate admission validation. An empty selector
+	// would match every Sandbox in the namespace.
+	if isEmptySelector(ops.Spec.Selector) {
+		newStatus := ops.Status.DeepCopy()
+		newStatus.ObservedGeneration = ops.Generation
+		newStatus.Phase = agentsv1alpha1.SandboxUpdateOpsFailed
+		if err := r.updateStatus(ctx, ops, newStatus); err != nil {
+			return ctrl.Result{}, err
+		}
+		r.Recorder.Event(ops, v1.EventTypeWarning, "InvalidSelector",
+			"spec.selector must not be empty. Create a new operation with an explicit selector.")
+		return ctrl.Result{}, nil
+	}
 	selector, err := metav1.LabelSelectorAsSelector(ops.Spec.Selector)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -638,6 +650,10 @@ func calculateMaxUnavailable(maxUnavailable *intstrutil.IntOrString, total int32
 		return 1
 	}
 	return int32(val) // #nosec G115 -- val derived from int32 total
+}
+
+func isEmptySelector(selector *metav1.LabelSelector) bool {
+	return selector == nil || (len(selector.MatchLabels) == 0 && len(selector.MatchExpressions) == 0)
 }
 
 func (r *Reconciler) handleDeletion(ctx context.Context, ops *agentsv1alpha1.SandboxUpdateOps) (ctrl.Result, error) {
