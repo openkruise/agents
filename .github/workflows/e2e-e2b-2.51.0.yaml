@@ -129,6 +129,11 @@ jobs:
             args+=(--test-file "$sandbox_file")
           else
             pytest_args+=" --ignore=$sandbox_file"
+            # The Custom Template listener is separate from the E2B gateway.
+            kubectl -n sandbox-system port-forward svc/sandbox-manager 18081:8081 &
+            forward_pid=$!
+            trap 'kill "$forward_pid"' EXIT
+            export CUSTOM_TEMPLATE_API_URL=http://127.0.0.1:18081
           fi
           bash hack/run-e2b-e2e-test.sh --e2b-version 2.51.0 --sdk-version 2.10.0 \
             --with-gateway "${args[@]}" --pytest-extra-args "$pytest_args"

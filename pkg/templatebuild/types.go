@@ -118,3 +118,17 @@ func ValidCopySource(src string) bool {
 func BlobPath(filesHash string) string {
 	return "/blobs/" + filesHash + ".tar.gz"
 }
+
+// ReservedMetadataKey returns a system-owned key in user-supplied template
+// metadata, including metadata on embedded resources, or an empty string.
+func ReservedMetadataKey(labels, annotations map[string]string) string {
+	for _, fields := range []map[string]string{labels, annotations} {
+		for key := range fields {
+			domain, _, qualified := strings.Cut(key, "/")
+			if qualified && (domain == "agents.kruise.io" || strings.HasSuffix(domain, ".agents.kruise.io")) {
+				return key
+			}
+		}
+	}
+	return ""
+}

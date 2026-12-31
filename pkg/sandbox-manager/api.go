@@ -248,16 +248,28 @@ func (m *SandboxManager) DeleteCheckpoint(ctx context.Context, user string, opts
 	return nil
 }
 
-func (m *SandboxManager) ListTemplates(ctx context.Context, namespace string) ([]infra.TemplateInfo, error) {
-	return m.infra.ListTemplates(ctx, namespace)
+func (m *SandboxManager) ListPools(ctx context.Context, namespace string) ([]infra.TemplateInfo, error) {
+	provider, ok := m.infra.(infra.PoolProvider)
+	if !ok {
+		return nil, nil
+	}
+	return provider.ListPools(ctx, namespace)
 }
 
-func (m *SandboxManager) GetTemplate(ctx context.Context, namespace, name string) (infra.TemplateInfo, error) {
-	return m.infra.GetTemplate(ctx, namespace, name)
+func (m *SandboxManager) GetPool(ctx context.Context, namespace, name string) (infra.TemplateInfo, error) {
+	provider, ok := m.infra.(infra.PoolProvider)
+	if !ok {
+		return infra.TemplateInfo{}, managererrors.NewError(managererrors.ErrorNotFound, "template %s not found", name)
+	}
+	return provider.GetPool(ctx, namespace, name)
 }
 
-func (m *SandboxManager) HasTemplate(ctx context.Context, opts infra.HasTemplateOptions) (bool, error) {
-	return m.infra.HasTemplate(ctx, opts)
+func (m *SandboxManager) HasPool(ctx context.Context, opts infra.HasPoolOptions) (bool, error) {
+	provider, ok := m.infra.(infra.PoolProvider)
+	if !ok {
+		return false, nil
+	}
+	return provider.HasPool(ctx, opts)
 }
 
 func (m *SandboxManager) HasCheckpoint(ctx context.Context, opts infra.HasCheckpointOptions) (bool, error) {

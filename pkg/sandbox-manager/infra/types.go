@@ -94,6 +94,19 @@ type TemplateBuildGroup struct {
 	Builds []TemplateBuild
 }
 
+// TemplateDefinition contains business metadata and a Pod-style v1 workload
+// document (including claims and Sandbox policies). Adapters validate the
+// document against their supported fields before writing anything.
+type TemplateDefinition struct {
+	Labels, Annotations map[string]string
+	PodWorkloadV1       []byte
+}
+
+type CreateTemplateOptions struct {
+	Namespace, Name, BuildID string
+	Definition               TemplateDefinition
+}
+
 // TemplateInfo describes a template without exposing the backend workload.
 type TemplateInfo struct {
 	Namespace   string
@@ -101,6 +114,24 @@ type TemplateInfo struct {
 	Resources   []sandboxresource.ResourceUnit
 	CreatedAt   time.Time
 	Terminating bool
+	// State tracks the latest attempt. An older definition may remain deliverable.
+	State       templatebuild.State
+	Deliverable bool
+	// Catalog is present for backends with independent Build versions.
+	Catalog *TemplateBuildGroup
+	// Revisions maps opaque backend IDs to deletion preconditions on detail reads only.
+	Revisions map[string]string
+}
+
+type GetTemplateOptions struct {
+	Namespace, Name string
+	// NoWait selects only currently visible revisions, even on an empty lookup.
+	NoWait bool
+}
+
+type DeleteTemplateOptions struct {
+	Namespace, Name string
+	Revisions       map[string]string
 }
 
 type SaveTimeoutOptions struct {

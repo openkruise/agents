@@ -88,7 +88,8 @@ func (sc *Controller) ReserveTemplate(r *http.Request) (web.ApiResponse[models.T
 	if memory < 128 {
 		return response, badRequest("memoryMB must be at least 128 MiB")
 	}
-	buildID, err := sc.manager.CreateTemplateBuild(r.Context(), infra.CreateTemplateBuildOptions{
+	poolNamespace := sc.getNamespaceOfUser(GetUserFromContext(r.Context()))
+	buildID, err := sc.manager.CreateTemplateBuild(r.Context(), poolNamespace, infra.CreateTemplateBuildOptions{
 		Namespace: namespace, Name: name, CPUCount: int64(cpu), MemoryMB: int64(memory), Tags: tags,
 		OpenKruise: infra.OpenKruiseTemplateBuildOptions{Runtimes: runtimes},
 	})

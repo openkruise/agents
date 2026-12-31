@@ -52,11 +52,25 @@ func TestValidateListenerPorts(t *testing.T) {
 	cases := []struct {
 		name                string
 		metricsPort         int
+		customPort          int
 		controlPort         int
 		memberlistBindPort  int
 		disableEnvoyExtProc bool
+		disableAuth         bool
 		expectError         string
 	}{
+		{name: "auth disabled releases custom port", disableAuth: true, customPort: 8081, controlPort: 8081},
+		{name: "auth disabled preserves range check", disableAuth: true, customPort: 65536, expectError: "--custom-template-port"},
+		{name: "auth disabled preserves other conflicts", disableAuth: true, customPort: 8081, controlPort: 7946, expectError: "--memberlist-bind-port"},
+		{name: "custom templates", customPort: 8081, controlPort: 8080},
+		{name: "negative template port", customPort: -1, expectError: "--custom-template-port"},
+		{name: "template port too large", customPort: 65536, expectError: "--custom-template-port"},
+		{name: "template overlaps control API", customPort: 8080, controlPort: 8080, expectError: "--port"},
+		{name: "template overlaps metrics", customPort: 9090, metricsPort: 9090, expectError: "--metrics-port"},
+		{name: "template overlaps memberlist", customPort: 7946, expectError: "--memberlist-bind-port"},
+		{name: "template overlaps route refresh", customPort: 7789, expectError: "route refresh"},
+		{name: "template overlaps ext-proc", customPort: 9002, expectError: "ext-proc"},
+		{name: "template uses disabled ext-proc port", customPort: 9002, disableEnvoyExtProc: true},
 		{name: "shared-zero", controlPort: 8080, memberlistBindPort: 7946},
 		{name: "shared-control-listener", metricsPort: 8080, controlPort: 8080, memberlistBindPort: 7946},
 		{name: "min-valid", metricsPort: 1, controlPort: 8080, memberlistBindPort: 7946},
@@ -76,7 +90,7 @@ func TestValidateListenerPorts(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			err := validateListenerPorts(tc.metricsPort, tc.controlPort, tc.memberlistBindPort, tc.disableEnvoyExtProc)
+			err := validateListenerPorts(tc.metricsPort, tc.customPort, tc.controlPort, tc.memberlistBindPort, tc.disableEnvoyExtProc, !tc.disableAuth)
 			if tc.expectError == "" {
 				require.NoError(t, err)
 				return

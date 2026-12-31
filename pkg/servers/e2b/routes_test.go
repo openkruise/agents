@@ -473,12 +473,17 @@ func TestCheckApiKeyOnlyAuthenticates(t *testing.T) {
 
 func resourceRequest(t *testing.T, sc *Controller, method, path, key string, status int) string {
 	t.Helper()
+	return resourceRequestOn(t, sc.mux, method, path, key, status)
+}
+
+func resourceRequestOn(t *testing.T, handler http.Handler, method, path, key string, status int) string {
+	t.Helper()
 	req := httptest.NewRequest(method, path, nil)
 	req.Header.Set(models.HeaderApiKey, key)
 	// Error bodies include the request ID. Hold it fixed for comparisons.
 	req.Header.Set("X-Request-ID", "0123456789abcdef0123456789abcdef")
 	rec := httptest.NewRecorder()
-	sc.mux.ServeHTTP(rec, req)
+	handler.ServeHTTP(rec, req)
 	require.Equal(t, status, rec.Code, rec.Body.String())
 	return rec.Body.String()
 }
@@ -664,4 +669,122 @@ func TestVolumeResourceAuthorization(t *testing.T) {
 	require.NoError(t, fc.Update(t.Context(), pvc))
 	assert.Equal(t, missingDelete, resourceRequest(t, sc, http.MethodDelete, path, other.Key, http.StatusNotFound))
 	resourceRequest(t, sc, http.MethodGet, path, other.Key, http.StatusOK)
+}
+
+func TestCustomTemplateRoutes(t *testing.T) {
+	base, c := setupTemplateAPI(t)
+	const path = "/v1/templates"
+	require.Nil(t, base.customServer)
+	require.Nil(t, NewController(ControllerOptions{CustomPort: 8081}).customServer)
+
+	sc := NewController(ControllerOptions{CustomPort: 8081, KeyConfig: base.keyCfg, Manager: base.mgrOpts})
+	sc.manager, sc.keys = base.manager, base.keys
+	sc.registerRoutes()
+	require.NotNil(t, sc.customServer)
+	templates := sc.customServer.Handler
+	for _, prefix := range []string{"", adapters.CustomPrefix + "/api"} {
+		resourceRequest(t, sc, http.MethodGet, prefix+path, InitKey, http.StatusNotFound)
+	}
+	resourceRequestOn(t, templates, http.MethodGet, adapters.CustomPrefix+"/api"+path, InitKey, http.StatusNotFound)
+	resourceRequestOn(t, templates, http.MethodGet, "/templates", InitKey, http.StatusNotFound)
+	resourceRequestOn(t, templates, http.MethodGet, path, "", http.StatusUnauthorized)
+	newKey := func(name, team string) string {
+		t.Helper()
+		user, err := sc.keys.CreateKey(t.Context(), adminTestUser(), keys.CreateKeyOptions{Name: name, TeamName: team})
+		require.NoError(t, err)
+		return user.Key
+	}
+	creator := newKey("creator", "team-a")
+	member := newKey("member", "team-a")
+	other := newKey("other", "team-b")
+	refreshKeyStorageForTest(t, base)
+	create := func(body string, code int) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+		req.Header.Set(models.HeaderApiKey, creator)
+		rec := httptest.NewRecorder()
+		templates.ServeHTTP(rec, req)
+		require.Equal(t, code, rec.Code, rec.Body.String())
+		return rec
+	}
+	for _, tt := range []struct{ body, field string }{
+		{`{"name":"app:default","spec":{}}`, "tag"},
+		{`{"name":"aliases","spec":{}}`, "name"},
+		{`{"name":"app.dev","spec":{}}`, "name"},
+		{`{"name":"app","namespace":"team-b"}`, "namespace"},
+		{`{"name":"app","spec":{"containers":[{"name":"app"}]}}`, "image"},
+		{`{"name":"app","options":{"runCommands":[]}}`, "runCommands"},
+		{`{"name":"app","options":{"checkpoint":true}}`, "checkpoint"},
+		{`{"name":"app","backend":"unavailable"}`, "backend"},
+		{`{"name":"blank","backend":"","spec":{"containers":[{"name":"app","image":"app"}]}}`, "backend"},
+		{`{"name":"null","backend":null,"spec":{"containers":[{"name":"app","image":"app"}]}}`, "backend"},
+		{`{"name":"invalid","backend":1,"spec":{"containers":[{"name":"app","image":"app"}]}}`, "backend"},
+		{`{"name":"repeated","backend":"k8s","backend":"k8s","spec":{"containers":[{"name":"app","image":"app"}]}}`, "backend"},
+		{`{"name":"conflict","backend":"substrate","backend":"k8s","spec":{"containers":[{"name":"app","image":"app"}]}}`, "backend"},
+	} {
+		rec := create(tt.body, http.StatusBadRequest)
+		assert.Contains(t, rec.Body.String(), tt.field)
+	}
+	const body = `{"name":"My_App","metadata":{"labels":{"env":"test"}},"spec":{"containers":[{"name":"app","image":"app:v1"},{"name":"side","image":"side:v1"}]}}`
+	rec := create(body, http.StatusCreated)
+	const detail = path + "/my_app"
+	assert.Equal(t, detail, rec.Header().Get("Location"))
+	const pending = `{"name":"my_app","templateId":"my_app","status":"Pending","backend":"k8s"}`
+	assert.JSONEq(t, pending, rec.Body.String())
+	create(body, http.StatusConflict)
+	assert.JSONEq(t, pending, resourceRequestOn(t, templates, http.MethodGet, detail+"?backend=k8s", member, http.StatusOK))
+	assert.JSONEq(t, "[]", resourceRequestOn(t, templates, http.MethodGet, path, other, http.StatusOK))
+	resourceRequestOn(t, templates, http.MethodGet, detail, other, http.StatusNotFound)
+	resourceRequestOn(t, templates, http.MethodDelete, detail, other, http.StatusNoContent)
+	for _, query := range []string{"?backend=", "?backend=other", "?backend=k8s&backend=other", "?namespace=team-b", "?backend=%zz"} {
+		resourceRequestOn(t, templates, http.MethodDelete, detail+query, member, http.StatusBadRequest)
+	}
+	var versions v1alpha1.SandboxTemplateList
+	require.NoError(t, c.List(t.Context(), &versions))
+	require.Len(t, versions.Items, 1)
+	v := &versions.Items[0]
+	assert.Equal(t, "team-a", v.Namespace)
+	assert.Equal(t, "test", v.Labels["env"])
+	assert.Len(t, v.Spec.Template.Spec.Containers, 2)
+	v.Status.ObservedGeneration = v.Generation
+	v.Status.Conditions = []metav1.Condition{{Type: v1alpha1.SandboxTemplateConditionBuildReady, Message: "private registry diagnostic"}}
+	for _, tt := range []struct {
+		phase     v1alpha1.SandboxTemplateBuildPhase
+		artifacts []v1alpha1.SandboxTemplateArtifact
+		want      string
+	}{
+		{
+			phase: v1alpha1.SandboxTemplatePhaseReady,
+			want:  `{"name":"my_app","templateId":"my_app","status":"Ready","backend":"k8s"}`,
+		},
+		{
+			phase:     v1alpha1.SandboxTemplatePhaseReady,
+			artifacts: []v1alpha1.SandboxTemplateArtifact{{Type: v1alpha1.SandboxTemplateArtifactCheckpoint}},
+			want:      `{"name":"my_app","templateId":"my_app","status":"Failed","backend":"k8s","message":"Template has no deliverable build."}`,
+		},
+		{
+			phase: v1alpha1.SandboxTemplatePhaseFailed,
+			want:  `{"name":"my_app","templateId":"my_app","status":"Failed","backend":"k8s","message":"Template build failed."}`,
+		},
+	} {
+		v.Status.Phase, v.Status.Artifacts = tt.phase, tt.artifacts
+		require.NoError(t, c.Status().Update(t.Context(), v))
+		assert.JSONEq(t, tt.want, resourceRequestOn(t, templates, http.MethodGet, detail, member, http.StatusOK))
+		assert.JSONEq(t, "["+tt.want+"]", resourceRequestOn(t, templates, http.MethodGet, path, member, http.StatusOK))
+	}
+	assert.Contains(t, resourceRequest(t, sc, http.MethodGet, "/templates", member, http.StatusOK), `"templateID":"my_app"`)
+	// Keep the Version in storage after deletion so reads must filter it out.
+	v.Finalizers = append(v.Finalizers, "test.example.com/hold")
+	require.NoError(t, c.Update(t.Context(), v))
+	for range 2 {
+		assert.Empty(t, resourceRequestOn(t, templates, http.MethodDelete, detail, member, http.StatusNoContent))
+	}
+	require.NoError(t, c.List(t.Context(), &versions))
+	require.Len(t, versions.Items, 1)
+	require.NotNil(t, versions.Items[0].DeletionTimestamp)
+	// Deleting Versions remain reserved until the name index no longer contains them.
+	create(body, http.StatusConflict)
+	resourceRequestOn(t, templates, http.MethodGet, detail, creator, http.StatusNotFound)
+	assert.JSONEq(t, "[]", resourceRequestOn(t, templates, http.MethodGet, path, creator, http.StatusOK))
+	assert.NotContains(t, resourceRequest(t, sc, http.MethodGet, "/templates", member, http.StatusOK), `"templateID":"my_app"`)
 }

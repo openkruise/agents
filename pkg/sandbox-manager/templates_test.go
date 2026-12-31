@@ -39,6 +39,19 @@ import (
 	testutils "github.com/openkruise/agents/test/utils"
 )
 
+func TestManagerWithoutPools(t *testing.T) {
+	m, _ := setupTestManager(t)
+	m.infra = struct{ infra.Infrastructure }{m.infra}
+	pools, err := m.ListPools(t.Context(), "default")
+	require.NoError(t, err)
+	assert.Empty(t, pools)
+	exists, err := m.HasPool(t.Context(), infra.HasPoolOptions{Namespace: "default", Name: "app", NoWait: true})
+	require.NoError(t, err)
+	assert.False(t, exists)
+	_, err = m.GetPool(t.Context(), "default", "app")
+	assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(err))
+}
+
 func TestTemplatesWithoutBuildSupport(t *testing.T) {
 	m, c := setupTestManager(t)
 	ctx := t.Context()
@@ -51,9 +64,10 @@ func TestTemplatesWithoutBuildSupport(t *testing.T) {
 		require.NoError(t, err)
 		assert.Nil(t, build)
 	}
-	entries, err := m.ListTemplateCatalog(ctx, "default")
+	templates, err := m.ListTemplates(ctx, "default")
 	require.NoError(t, err)
-	assert.Empty(t, entries)
+	require.Len(t, templates, 1, "template listing does not require the optional build provider")
+	assert.Equal(t, "app", templates[0].Name)
 	entry, err := m.GetTemplateBuildGroup(ctx, "default", "default", "app")
 	require.NoError(t, err)
 	assert.Nil(t, entry)
@@ -64,7 +78,7 @@ func TestTemplatesWithoutBuildSupport(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, handled)
 
-	_, err = m.CreateTemplateBuild(ctx, infra.CreateTemplateBuildOptions{CPUCount: 1, MemoryMB: 768})
+	_, err = m.CreateTemplateBuild(ctx, "default", infra.CreateTemplateBuildOptions{CPUCount: 1, MemoryMB: 768})
 	assert.ErrorIs(t, err, managererrors.ErrTemplateBuildUnsupported)
 	err = m.SubmitTemplateBuild(ctx, infra.SubmitTemplateBuildOptions{BuildID: id, Image: "busybox:1.37"})
 	assert.ErrorIs(t, err, managererrors.ErrTemplateBuildUnsupported)
@@ -86,7 +100,7 @@ func TestCreateTemplateBuild(t *testing.T) {
 	for _, invalid := range []struct{ cpu, memory int64 }{{0, 1024}, {-1, 1024}, {1, 0}, {1, math.MaxInt64/(1024*1024) + 1}} {
 		bad := opts
 		bad.CPUCount, bad.MemoryMB = invalid.cpu, invalid.memory
-		_, err := m.CreateTemplateBuild(t.Context(), bad)
+		_, err := m.CreateTemplateBuild(t.Context(), bad.Namespace, bad)
 		assert.Equal(t, managererrors.ErrorBadRequest, managererrors.GetErrCode(err), invalid)
 	}
 	interceptCatalogClient(m, interceptor.Funcs{
@@ -104,15 +118,15 @@ func TestCreateTemplateBuild(t *testing.T) {
 	})
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	id, err := m.CreateTemplateBuild(ctx, opts)
+	id, err := m.CreateTemplateBuild(ctx, opts.Namespace, opts)
 	assert.Empty(t, id)
 	assert.ErrorIs(t, err, context.Canceled)
 	assert.Equal(t, managererrors.ErrorUnavailable, managererrors.GetErrCode(err))
 
 	opts.BuildSandboxID = "caller-supplied"
-	first, err := m.CreateTemplateBuild(t.Context(), opts)
+	first, err := m.CreateTemplateBuild(t.Context(), opts.Namespace, opts)
 	require.NoError(t, err)
-	second, err := m.CreateTemplateBuild(t.Context(), opts)
+	second, err := m.CreateTemplateBuild(t.Context(), opts.Namespace, opts)
 	require.NoError(t, err)
 	require.NotEqual(t, first, second)
 	for _, id := range []string{first, second} {
@@ -159,7 +173,7 @@ func TestBuildSandboxShortID(t *testing.T) {
 	m, c := setupTestManager(t, config.SandboxManagerOptions{EnableShortSandboxID: true, ShortSandboxIDPrefix: "prod-"})
 	ctx := t.Context()
 	opts := infra.CreateTemplateBuildOptions{Namespace: "default", Name: "app", CPUCount: 1, MemoryMB: 768}
-	id, err := m.CreateTemplateBuild(ctx, opts)
+	id, err := m.CreateTemplateBuild(ctx, opts.Namespace, opts)
 	require.NoError(t, err)
 	var version v1alpha1.SandboxTemplate
 	require.NoError(t, c.Get(ctx, client.ObjectKey{Namespace: opts.Namespace, Name: "st-" + id}, &version))
@@ -177,14 +191,14 @@ func TestBuildSandboxShortID(t *testing.T) {
 	route, ok := m.proxy.LoadRoute(shortID)
 	require.True(t, ok)
 	assert.Equal(t, version.Name, route.Name)
-	_, err = m.CreateTemplateBuild(ctx, opts)
+	_, err = m.CreateTemplateBuild(ctx, opts.Namespace, opts)
 	assert.ErrorIs(t, err, generateErr)
 }
 
 func TestPrepareTemplateUploadTimeout(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		m, _ := setupTestManager(t)
-		_, err := m.CreateTemplateBuild(t.Context(), infra.CreateTemplateBuildOptions{
+		_, err := m.CreateTemplateBuild(t.Context(), "default", infra.CreateTemplateBuildOptions{
 			Namespace: "default", Name: "app", CPUCount: 1, MemoryMB: 768,
 		})
 		require.NoError(t, err)
@@ -201,7 +215,7 @@ func TestSubmitTemplateBuild(t *testing.T) {
 	m, c := setupTestManager(t)
 	opts := infra.CreateTemplateBuildOptions{Namespace: "default", Name: "app", CPUCount: 1, MemoryMB: 1024, OpenKruise: infra.OpenKruiseTemplateBuildOptions{Runtimes: []string{"custom"}}}
 	for _, capture := range []bool{false, true} {
-		id, err := m.CreateTemplateBuild(t.Context(), opts)
+		id, err := m.CreateTemplateBuild(t.Context(), opts.Namespace, opts)
 		require.NoError(t, err)
 		submit := infra.SubmitTemplateBuildOptions{Namespace: opts.Namespace, Name: opts.Name, BuildID: id,
 			Image: "busybox:1.37", OpenKruise: infra.OpenKruiseTemplateBuildOptions{Runtimes: []string{"custom", "custom"}}}
@@ -263,4 +277,61 @@ func TestCreateStaticBuildSkipsPoolLookup(t *testing.T) {
 	assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(err))
 	assert.ErrorContains(t, err, "template build "+id)
 	assert.Equal(t, 2, buildReads, "creation must attempt the selected version without a pool")
+}
+
+func TestCreateTemplate(t *testing.T) {
+	m, c := setupTestManager(t, config.SandboxManagerOptions{SandboxLabelSelector: "scope=manager"})
+	const spec = `{"containers":[{"name":"app","image":"busybox"}]}`
+	ctx := t.Context()
+	for _, def := range []TemplateDefinition{
+		{Labels: map[string]string{v1alpha1.LabelTemplateName: "other"}},
+		{Annotations: map[string]string{v1alpha1.AnnotationRestoreFrom: "other"}},
+		{Labels: map[string]string{"scope": "other"}},
+	} {
+		def.PodWorkloadV1 = []byte(spec)
+		_, err := m.CreateTemplate(ctx, "team-a", "team-a", "app", def)
+		assert.Equal(t, managererrors.ErrorBadRequest, managererrors.GetErrCode(err))
+	}
+	def := TemplateDefinition{PodWorkloadV1: []byte(spec)}
+	var previous string
+	for _, ns := range []string{"team-a", "team-b"} {
+		info, err := m.CreateTemplate(ctx, ns, ns, "app", def)
+		require.NoError(t, err)
+		assert.Equal(t, ns, info.Namespace)
+		require.NotNil(t, info.Catalog)
+		id := info.Catalog.Build.BuildID
+		assert.True(t, templatebuild.ValidID(id))
+		assert.NotEqual(t, previous, id)
+		previous = id
+		_, err = m.CreateTemplate(ctx, ns, ns, "app", def)
+		assert.Equal(t, managererrors.ErrorConflict, managererrors.GetErrCode(err))
+	}
+	var versions v1alpha1.SandboxTemplateList
+	require.NoError(t, c.List(ctx, &versions))
+	assert.Len(t, versions.Items, 2)
+}
+
+// Model two writers that read the same empty index before either Version
+// becomes visible. Distinct IDs keep both reservations in one logical group.
+func TestCreateTemplateBeforeInformerSync(t *testing.T) {
+	m, _ := setupTestManager(t)
+	lists := 0
+	interceptCatalogClient(m, interceptor.Funcs{List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+		lists++
+		if lists <= 3 { // Both create checks and the first detail poll miss.
+			return nil
+		}
+		return c.List(ctx, list, opts...)
+	}})
+	ctx := t.Context()
+	for range 2 {
+		_, err := m.CreateTemplate(ctx, "team-a", "team-a", "app", TemplateDefinition{PodWorkloadV1: []byte(`{"containers":[{"name":"app","image":"app"}]}`)})
+		require.NoError(t, err)
+	}
+	info, err := m.GetTemplate(ctx, "team-a", "app")
+	require.NoError(t, err)
+	require.Len(t, info.Revisions, 2)
+	templates, err := m.ListTemplates(ctx, "team-a")
+	require.NoError(t, err)
+	require.Len(t, templates, 1)
 }

@@ -30,6 +30,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
@@ -122,6 +123,8 @@ func TestDeleteCatalogTemplateDecisionAndUIDGuard(t *testing.T) {
 	assert.True(t, handled)
 	assert.Equal(t, managererrors.ErrorConflict, managererrors.GetErrCode(err))
 	assert.ErrorContains(t, err, testutils.TemplateBuildID(0))
+	err = m.DeleteTemplate(t.Context(), v.Namespace, "app")
+	assert.Equal(t, managererrors.ErrorConflict, managererrors.GetErrCode(err))
 	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(v), v))
 	assert.Nil(t, v.DeletionTimestamp)
 }
@@ -154,7 +157,7 @@ func TestTemplateCatalogReadErrors(t *testing.T) {
 		reads = 0
 	}
 	// Namespaces outside the cache scope must not trigger reads.
-	entries, err := m.ListTemplateCatalog(ctx, "sandbox-system")
+	entries, err := m.ListTemplates(ctx, "sandbox-system")
 	require.NoError(t, err)
 	assert.Empty(t, entries)
 	for _, name := range []string{"app", testutils.TemplateBuildID(7)} {
@@ -165,7 +168,7 @@ func TestTemplateCatalogReadErrors(t *testing.T) {
 		_, err = m.ResolveTemplateBuild(ctx, "builds", name, "")
 		check(err)
 	}
-	_, err = m.ListTemplateCatalog(ctx, "builds")
+	_, err = m.ListTemplates(ctx, "builds")
 	check(err)
 	_, err = m.ListTemplateTags(ctx, "builds", "app")
 	check(err)
@@ -178,6 +181,13 @@ func TestTemplateCatalogReadErrors(t *testing.T) {
 	check(err)
 	_, err = m.DeleteCatalogTemplate(ctx, "pools", "builds", "app")
 	check(err)
+	// A timeout from List is a read failure, even when the visibility wait is skipped.
+	for _, readErr := range []error{cause, wait.ErrWaitTimeout, context.DeadlineExceeded} {
+		cause = readErr
+		_, err = m.GetTemplate(ctx, "builds", "app")
+		check(err)
+		check(m.DeleteTemplate(ctx, "builds", "app"))
+	}
 }
 
 func TestTemplateCatalogSelection(t *testing.T) {
@@ -218,16 +228,26 @@ func TestTemplateCatalogSelection(t *testing.T) {
 			if tt.deleting {
 				require.NoError(t, c.Delete(t.Context(), newer))
 			}
-			entries, err := m.ListTemplateCatalog(t.Context(), "team-a")
+			entries, err := m.ListTemplates(t.Context(), "team-a")
 			require.NoError(t, err)
 			require.Len(t, entries, 1)
-			assert.Equal(t, tt.want, entries[0].Build.BuildID)
-			assert.Equal(t, tt.count, entries[0].BuildCount)
+			summary := entries[0]
+			require.NotNil(t, summary.Catalog)
+			assert.Equal(t, tt.want, summary.Catalog.Build.BuildID)
+			assert.Equal(t, tt.count, summary.Catalog.BuildCount)
+			assert.Equal(t, summary.Catalog.LatestBuild.State, summary.State)
+			assert.Equal(t, summary.Catalog.Build.Deliverable, summary.Deliverable)
+			assert.Equal(t, older.CreationTimestamp.Time, summary.CreatedAt)
+			custom, err := m.GetTemplate(t.Context(), "team-a", "app")
+			require.NoError(t, err)
+			require.Len(t, custom.Revisions, tt.count)
+			assert.Empty(t, summary.Catalog.Builds)
 			detail, err := m.GetTemplateBuildGroup(t.Context(), "pools", "team-a", "app")
 			require.NoError(t, err)
 			require.Len(t, detail.Builds, tt.count)
-			assert.Equal(t, entries[0].Build, detail.Build)
-			assert.Equal(t, entries[0].LatestBuild, detail.LatestBuild)
+			assert.Equal(t, summary.Catalog.Build, detail.Build)
+			assert.Equal(t, summary.Catalog.LatestBuild, detail.LatestBuild)
+			assert.Equal(t, detail, custom.Catalog)
 			if tt.older == ready || (tt.newer == ready && !tt.deleting) {
 				entry, err := m.ResolveTemplateBuild(t.Context(), "team-a", "app", "")
 				require.NoError(t, err)
@@ -236,8 +256,8 @@ func TestTemplateCatalogSelection(t *testing.T) {
 				assert.ElementsMatch(t, detail.Builds, entry.Builds)
 			}
 			if tt.differentLimits {
-				require.Len(t, entries[0].Build.Resources, 1)
-				unit := entries[0].Build.Resources[0]
+				require.Len(t, summary.Resources, 1)
+				unit := summary.Resources[0]
 				assert.Equal(t, int64(2000), unit.Requests.CPUMilli)
 				assert.Equal(t, int64(500), unit.Limits.CPUMilli)
 			}
@@ -318,7 +338,7 @@ func TestTemplateCatalogExistenceAndDetails(t *testing.T) {
 	for _, ns := range []string{"team-a", "team-b"} {
 		createCatalogVersion(t, c, testutils.NewTemplateVersion(ns, name, testutils.TemplateBuildID(0), v1alpha1.SandboxTemplatePhaseReady, 100))
 	}
-	all, err := m.ListTemplateCatalog(t.Context(), "")
+	all, err := m.ListTemplates(t.Context(), "")
 	require.NoError(t, err)
 	assert.Len(t, all, 2, "same template name in different namespaces must not merge")
 	entry, err := m.ResolveTemplateBuild(t.Context(), "team-a", name, "")
@@ -330,13 +350,57 @@ func TestTemplateCatalogExistenceAndDetails(t *testing.T) {
 	assert.Nil(t, detail)
 }
 
+func TestCustomTemplateScope(t *testing.T) {
+	m, c := setupTestManager(t)
+	v := testutils.NewTemplateVersion("team-a", "app", testutils.TemplateBuildID(0), v1alpha1.SandboxTemplatePhasePending, 100)
+	createCatalogVersion(t, c, v)
+	for _, tt := range []struct{ namespace, name string }{{"", "app"}, {"team-a", ""}} {
+		err := m.DeleteTemplate(t.Context(), tt.namespace, tt.name)
+		assert.Equal(t, managererrors.ErrorBadRequest, managererrors.GetErrCode(err))
+	}
+	for _, tt := range []struct{ namespace, name string }{{"team-b", "app"}, {"team-a", testutils.TemplateBuildID(0)}} {
+		_, err := m.GetTemplate(t.Context(), tt.namespace, tt.name)
+		assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(err))
+		require.NoError(t, m.DeleteTemplate(t.Context(), tt.namespace, tt.name))
+	}
+	_, err := m.GetTemplate(t.Context(), "team-a", "app")
+	require.NoError(t, err)
+	for range 2 {
+		require.NoError(t, m.DeleteTemplate(t.Context(), "team-a", "app"))
+	}
+	_, err = m.GetTemplate(t.Context(), "team-a", "app")
+	assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(err))
+}
+
+func TestDeleteTemplateStopsAtEmptySelection(t *testing.T) {
+	m, c := setupTestManager(t)
+	v := testutils.NewTemplateVersion("team-a", "app", testutils.TemplateBuildID(0), v1alpha1.SandboxTemplatePhaseReady, 100)
+	createCatalogVersion(t, c, v)
+	lists := 0
+	interceptCatalogClient(m, interceptor.Funcs{List: func(ctx context.Context, underlying client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+		if _, ok := list.(*v1alpha1.SandboxTemplateList); ok {
+			lists++
+			if lists == 1 {
+				return nil // The Version only becomes visible after the initial selection.
+			}
+		}
+		return underlying.List(ctx, list, opts...)
+	}})
+	require.NoError(t, m.DeleteTemplate(t.Context(), v.Namespace, "app"))
+	assert.Equal(t, 1, lists)
+	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(v), v))
+	assert.Nil(t, v.DeletionTimestamp)
+}
+
 func TestDeleteCatalogSnapshotAndPartialFailure(t *testing.T) {
 	for _, tt := range []struct {
-		name    string
-		partial bool
+		name            string
+		partial, custom bool
 	}{
-		{"group deletion", false},
-		{"partial failure", true},
+		{name: "group deletion"},
+		{name: "partial failure", partial: true},
+		{name: "custom group deletion", custom: true},
+		{name: "custom partial failure", custom: true, partial: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			m, c := setupTestManager(t)
@@ -381,8 +445,14 @@ func TestDeleteCatalogSnapshotAndPartialFailure(t *testing.T) {
 					return nil
 				},
 			})
-			handled, err := m.DeleteCatalogTemplate(t.Context(), "pools", v.Namespace, "app")
-			require.True(t, handled)
+			var err error
+			if tt.custom {
+				err = m.DeleteTemplate(t.Context(), v.Namespace, "app")
+			} else {
+				var handled bool
+				handled, err = m.DeleteCatalogTemplate(t.Context(), "pools", v.Namespace, "app")
+				require.True(t, handled)
+			}
 			if tt.partial {
 				assert.Equal(t, managererrors.ErrorUnavailable, managererrors.GetErrCode(err))
 			} else {
@@ -397,7 +467,7 @@ func TestDeleteCatalogSnapshotAndPartialFailure(t *testing.T) {
 			checkDeletion(v, true)
 			checkDeletion(captured, !tt.partial)
 			checkDeletion(newBuild, false)
-			handled, err = m.DeleteCatalogTemplate(t.Context(), "pools", v.Namespace, testutils.TemplateBuildID(1))
+			handled, err := m.DeleteCatalogTemplate(t.Context(), "pools", v.Namespace, testutils.TemplateBuildID(1))
 			require.NoError(t, err)
 			assert.False(t, handled, "a Build ID alone cannot delete a Version")
 			assert.Equal(t, 2, deletes)

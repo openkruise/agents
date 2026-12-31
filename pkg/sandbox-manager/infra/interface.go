@@ -88,7 +88,7 @@ type OpenKruiseResumeOptions struct {
 	RequireObservedVersion bool
 }
 
-type HasTemplateOptions struct {
+type HasPoolOptions struct {
 	Namespace string
 	Name      string
 	NoWait    bool
@@ -252,13 +252,20 @@ type TemplateBuildProvider interface {
 	DeleteTemplateBuild(ctx context.Context, build TemplateBuild) error
 }
 
+// PoolProvider is an optional capability for backends with Sandbox pools.
+type PoolProvider interface {
+	// HasPool may wait for backend visibility unless NoWait is set and must honor ctx cancellation.
+	HasPool(ctx context.Context, opts HasPoolOptions) (bool, error)
+	ListPools(ctx context.Context, namespace string) ([]TemplateInfo, error)
+	// GetPool reports ErrorNotFound only when the backend determines the pool is absent.
+	GetPool(ctx context.Context, namespace, name string) (TemplateInfo, error)
+}
+
 type Infrastructure interface {
 	Run(ctx context.Context) error // Starts the infrastructure
 	Stop(ctx context.Context)      // Stops the infrastructure
 	// NamespaceExists returns (false, nil) only for a definitive miss.
 	NamespaceExists(ctx context.Context, namespace string) (bool, error)
-	// HasTemplate may wait for backend visibility unless NoWait is set and must honor ctx cancellation.
-	HasTemplate(ctx context.Context, opts HasTemplateOptions) (bool, error)
 	// HasCheckpoint may wait for backend visibility unless NoWait is set and must honor ctx cancellation.
 	HasCheckpoint(ctx context.Context, opts HasCheckpointOptions) (bool, error)
 	GetSandboxRouteSource() sandboxroute.Source
@@ -272,9 +279,14 @@ type Infrastructure interface {
 	// A missing sandbox or one outside the requested scope returns
 	// ErrSandboxNotFound. Preserve other failures, including ID conflicts.
 	GetSandbox(ctx context.Context, opts GetSandboxOptions) (Sandbox, error)
+	// CreateTemplate submits one complete workload without a build session.
+	CreateTemplate(ctx context.Context, opts CreateTemplateOptions) (TemplateInfo, error)
+	// GetTemplate selects a logical name and captures its deletion preconditions.
+	GetTemplate(ctx context.Context, opts GetTemplateOptions) (TemplateInfo, error)
+	// DeleteTemplate only removes revisions selected by GetTemplate.
+	DeleteTemplate(ctx context.Context, opts DeleteTemplateOptions) error
+	// ListTemplates returns one summary per logical name, including unfinished templates.
 	ListTemplates(ctx context.Context, namespace string) ([]TemplateInfo, error)
-	// GetTemplate reports ErrorNotFound only when the backend determines the template is absent.
-	GetTemplate(ctx context.Context, namespace, name string) (TemplateInfo, error)
 	SelectSucceededCheckpoints(ctx context.Context, opts SelectSucceededCheckpointsOptions) ([]CheckpointInfo, error)
 	// CreateSandbox installs the requested network policy before returning a
 	// sandbox. The backend handles failed attempts and returns nil on error.

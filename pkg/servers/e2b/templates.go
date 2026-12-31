@@ -75,7 +75,7 @@ func (sc *Controller) listTemplates(r *http.Request, v2 bool) (web.ApiResponse[[
 	namespace := sc.getNamespaceOfUser(user)
 	log.Info("will list templates", "user", user.Name, "userID", user.ID, "namespace", namespace)
 
-	templates, err := sc.manager.ListTemplates(r.Context(), namespace)
+	pools, err := sc.manager.ListPools(r.Context(), namespace)
 	if err != nil {
 		if errors.GetErrCode(err) == errors.ErrorUnavailable {
 			return response, &web.ApiError{Code: http.StatusInternalServerError, Message: msgTemplateCacheUnavailable}
@@ -84,21 +84,19 @@ func (sc *Controller) listTemplates(r *http.Request, v2 bool) (web.ApiResponse[[
 	}
 
 	buildNamespace := sc.templateNamespace(user)
-	entries, err := sc.manager.ListTemplateCatalog(r.Context(), buildNamespace)
+	templates, err := sc.manager.ListTemplates(r.Context(), buildNamespace)
 	if err != nil {
 		return response, templateAPIError(r, buildNamespace, "", err)
 	}
 	response.Code = http.StatusOK
-	response.Body = make([]*models.TemplateInfo, 0, len(templates)+len(entries))
-	for _, template := range templates {
-		response.Body = append(response.Body, legacyTemplateInfo(template, v2))
+	response.Body = make([]*models.TemplateInfo, 0, len(pools)+len(templates))
+	for _, pool := range pools {
+		response.Body = append(response.Body, legacyTemplateInfo(pool, v2))
 	}
-	for _, entry := range entries {
-		info := catalogGroupInfo(entry)
-		if !v2 {
-			info.BuildStatus = catalogBuildStatus(entry.Build)
+	for _, tmpl := range templates {
+		if info := listedTemplateInfo(tmpl, v2); info != nil {
+			response.Body = append(response.Body, info)
 		}
-		response.Body = append(response.Body, info)
 	}
 
 	// V1 returns all items. V2 uses the same order with a stable cursor.
@@ -148,7 +146,7 @@ func (sc *Controller) GetTemplate(r *http.Request) (web.ApiResponse[*models.Temp
 		}
 	}
 
-	template, err := sc.manager.GetTemplate(r.Context(), namespace, templateID)
+	template, err := sc.manager.GetPool(r.Context(), namespace, templateID)
 	if err != nil {
 		switch errors.GetErrCode(err) {
 		case errors.ErrorUnavailable:
@@ -186,7 +184,7 @@ func (sc *Controller) templateHistory(r *http.Request) (*infra.TemplateBuildGrou
 			return entry, nil, nil
 		}
 	}
-	legacy, err := sc.manager.GetTemplate(r.Context(), namespace, name)
+	legacy, err := sc.manager.GetPool(r.Context(), namespace, name)
 	if err != nil {
 		return nil, nil, templateAPIError(r, namespace, name, err)
 	}
@@ -249,7 +247,7 @@ func (sc *Controller) GetTemplateAlias(r *http.Request) (web.ApiResponse[models.
 		}
 	}
 	if !exists {
-		exists, err = sc.manager.HasTemplate(r.Context(), infra.HasTemplateOptions{Namespace: sc.getNamespaceOfUser(user), Name: alias})
+		exists, err = sc.manager.HasPool(r.Context(), infra.HasPoolOptions{Namespace: sc.getNamespaceOfUser(user), Name: alias})
 		if err != nil {
 			return response, &web.ApiError{Code: http.StatusInternalServerError, Message: templateLookupErrorMessage}
 		}
@@ -286,7 +284,7 @@ func (sc *Controller) DeleteTemplate(r *http.Request) (web.ApiResponse[struct{}]
 			return web.ApiResponse[struct{}]{Code: http.StatusNoContent, EmptyBody: true}, nil
 		}
 	}
-	isSandboxSetTemplate, err := sc.manager.HasTemplate(ctx, infra.HasTemplateOptions{
+	isSandboxSetTemplate, err := sc.manager.HasPool(ctx, infra.HasPoolOptions{
 		Namespace: namespace,
 		Name:      templateID,
 	})
@@ -343,6 +341,18 @@ func templateDetail(info *models.TemplateInfo, builds []infra.TemplateBuild, lim
 		}
 	}
 	return web.ApiResponse[*models.Template]{Code: http.StatusOK, Body: detail, Headers: templatePageHeaders(next)}
+}
+
+func listedTemplateInfo(tmpl sandboxmanager.TemplateInfo, v2 bool) *models.TemplateInfo {
+	// Both E2B list schemas require a Build ID.
+	if tmpl.Catalog == nil {
+		return nil
+	}
+	info := catalogGroupInfo(*tmpl.Catalog)
+	if !v2 {
+		info.BuildStatus = catalogBuildStatus(tmpl.Catalog.Build)
+	}
+	return info
 }
 
 func catalogGroupInfo(group infra.TemplateBuildGroup) *models.TemplateInfo {

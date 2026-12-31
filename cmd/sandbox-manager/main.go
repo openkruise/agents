@@ -65,7 +65,7 @@ func validateE2BTimeoutFlags(maxTimeout int) error {
 
 // Memberlist starts after configuration. Detect conflicts with the service
 // listeners before they can make the pod Ready.
-func validateListenerPorts(metricsPort, controlPort, memberlistBindPort int, disableEnvoyExtProc bool) error {
+func validateListenerPorts(metricsPort, customPort, controlPort, memberlistBindPort int, disableEnvoyExtProc, enableAuth bool) error {
 	if metricsPort < 0 || metricsPort > 65535 {
 		return fmt.Errorf("--metrics-port must be 0 or a valid TCP port in the range 1-65535, got %d", metricsPort)
 	}
@@ -83,6 +83,22 @@ func validateListenerPorts(metricsPort, controlPort, memberlistBindPort int, dis
 		return fmt.Errorf("--memberlist-bind-port (%d) conflicts with the route refresh listener", memberlistBindPort)
 	case !disableEnvoyExtProc && memberlistBindPort == consts.ExtProcPort:
 		return fmt.Errorf("--memberlist-bind-port (%d) conflicts with the Envoy ext-proc listener", memberlistBindPort)
+	}
+	switch {
+	case customPort < 0 || customPort > 65535:
+		return fmt.Errorf("--custom-template-port must be 0 or a valid TCP port in the range 1-65535, got %d", customPort)
+	case !enableAuth || customPort == 0:
+		return nil
+	case customPort == controlPort:
+		return fmt.Errorf("--custom-template-port (%d) must differ from --port", customPort)
+	case customPort == metricsPort:
+		return fmt.Errorf("--custom-template-port (%d) must differ from --metrics-port", customPort)
+	case customPort == memberlistBindPort:
+		return fmt.Errorf("--custom-template-port (%d) must differ from --memberlist-bind-port", customPort)
+	case customPort == refresh.DefaultPort:
+		return fmt.Errorf("--custom-template-port (%d) conflicts with the route refresh listener", customPort)
+	case !disableEnvoyExtProc && customPort == consts.ExtProcPort:
+		return fmt.Errorf("--custom-template-port (%d) conflicts with the Envoy ext-proc listener", customPort)
 	}
 	return nil
 }
@@ -104,6 +120,7 @@ func main() {
 	// Define variables for server configuration
 	var port int
 	var metricsPort int
+	var customPort int
 	var e2bAdminKey string
 	var e2bEnableAuth bool
 	var e2bEnableVolumeAPI bool
@@ -157,6 +174,8 @@ func main() {
 	pflag.IntVar(&port, "port", 8080, "The port the server listens on")
 	pflag.IntVar(&metricsPort, "metrics-port", 0,
 		"Port for GET /metrics and GET /health; 0 or the same value as --port serves both on the control API listener")
+	pflag.IntVar(&customPort, "custom-template-port", 0,
+		"Dedicated port for /v1/templates. Requires E2B authentication and workload admission. 0 disables the listener")
 	pflag.StringVar(&e2bAdminKey, "e2b-admin-key", "", "E2B admin API key. Empty skips creating and rotating the canonical admin key; --e2b-enable-auth still controls authentication")
 	pflag.BoolVar(&e2bEnableAuth, "e2b-enable-auth", true, "Enable E2B authentication")
 	pflag.BoolVar(&e2bEnableVolumeAPI, "e2b-enable-volume-api", false, "Enable the E2B volume management API endpoints (/volumes)")
@@ -320,7 +339,7 @@ func main() {
 	if err := validateE2BTimeoutFlags(e2bMaxTimeout); err != nil {
 		klog.Fatalf("invalid e2b timeout flags: %v", err)
 	}
-	if err := validateListenerPorts(metricsPort, port, memberlistBindPort, disableEnvoyExtProc); err != nil {
+	if err := validateListenerPorts(metricsPort, customPort, port, memberlistBindPort, disableEnvoyExtProc, e2bEnableAuth); err != nil {
 		klog.Fatalf("invalid listener ports: %v", err)
 	}
 	if quotaRedisOperationTimeout <= 0 {
@@ -453,6 +472,7 @@ func main() {
 		Domain:          domain,
 		Port:            port,
 		MetricsPort:     metricsPort,
+		CustomPort:      customPort,
 		MaxTimeout:      e2bMaxTimeout,
 		KeyConfig:       keyCfg,
 		EnableVolumeAPI: e2bEnableVolumeAPI,

@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"strings"
@@ -29,6 +30,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -91,6 +93,65 @@ func (i *Infra) ListTemplateBuilds(ctx context.Context, namespace, name string) 
 		}
 	}
 	return builds, nil
+}
+
+func (i *Infra) ListTemplates(ctx context.Context, namespace string) ([]infra.TemplateInfo, error) {
+	entries, err := i.ListTemplateCatalog(ctx, namespace, "")
+	if err != nil {
+		return nil, err
+	}
+	templates := make([]infra.TemplateInfo, len(entries))
+	for idx := range entries {
+		templates[idx] = templateSummary(&entries[idx])
+	}
+	return templates, nil
+}
+
+func templateSummary(entry *infra.TemplateBuildGroup) infra.TemplateInfo {
+	current := entry.Build
+	return infra.TemplateInfo{
+		Namespace: current.Namespace, Name: current.Name, Resources: current.Resources,
+		CreatedAt: entry.CreatedAt, State: entry.LatestBuild.State,
+		Deliverable: current.Deliverable, Catalog: entry,
+	}
+}
+
+func (i *Infra) GetTemplate(ctx context.Context, opts infra.GetTemplateOptions) (infra.TemplateInfo, error) {
+	namespace, name := opts.Namespace, opts.Name
+	// An immediate poll after create can reach another replica before its
+	// informer has seen the write. Only retry an empty observation.
+	var entries []infra.TemplateBuildGroup
+	var listErr error
+	err := wait.ExponentialBackoffWithContext(ctx, templateCacheBackoff, func(ctx context.Context) (bool, error) {
+		entries, listErr = i.ListTemplateCatalog(ctx, namespace, name)
+		return opts.NoWait || len(entries) > 0 || i.outsideBuildCache(namespace), listErr
+	})
+	// Only an exhausted visibility wait can mean absence. A List timeout is a read failure.
+	if listErr != nil {
+		return infra.TemplateInfo{}, listErr
+	}
+	if err != nil && !errors.Is(err, wait.ErrWaitTimeout) {
+		return infra.TemplateInfo{}, templateError(err, "get template %s", name)
+	}
+	if len(entries) == 0 {
+		return infra.TemplateInfo{}, managererrors.NewError(managererrors.ErrorNotFound, "template %q not found", name)
+	}
+	info := templateSummary(&entries[0])
+	info.Revisions = make(map[string]string, info.Catalog.BuildCount)
+	for _, build := range info.Catalog.Builds {
+		info.Revisions[build.BuildID] = build.UID
+	}
+	return info, nil
+}
+
+func (i *Infra) DeleteTemplate(ctx context.Context, opts infra.DeleteTemplateOptions) error {
+	for _, id := range slices.Sorted(maps.Keys(opts.Revisions)) {
+		build := infra.TemplateBuild{Namespace: opts.Namespace, Name: opts.Name, BuildID: id, UID: opts.Revisions[id]}
+		if err := i.DeleteTemplateBuild(ctx, build); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (i *Infra) ListTemplateCatalog(ctx context.Context, namespace, name string) ([]infra.TemplateBuildGroup, error) {

@@ -65,6 +65,7 @@ type Controller struct {
 	mux           *http.ServeMux
 	server        *http.Server
 	metricsServer *http.Server
+	customServer  *http.Server
 	adapter       *adapters.E2BAdapter
 	manager       *sandboxmanager.SandboxManager
 	keys          keys.KeyStorage
@@ -95,6 +96,8 @@ type ControllerOptions struct {
 	// port starts a dedicated observability listener. Negative values are
 	// invalid and rejected by startup validation.
 	MetricsPort int
+	// CustomPort serves /v1/templates on a dedicated listener. Zero disables it.
+	CustomPort int
 	// MaxTimeout is the E2B maximum sandbox timeout in seconds.
 	MaxTimeout int
 	// KeyConfig configures API key storage. Nil disables E2B authentication.
@@ -149,6 +152,15 @@ func NewController(opts ControllerOptions) *Controller {
 		}
 	} else {
 		registerObservabilityRoutes(sc.mux)
+	}
+
+	// A complete workload definition requires an authenticated team.
+	if opts.CustomPort > 0 && opts.KeyConfig != nil {
+		sc.customServer = &http.Server{
+			Addr:              network.ListenAddress(opts.Manager.BindAddress, opts.CustomPort),
+			Handler:           sc.customTemplateHandler(),
+			ReadHeaderTimeout: 5 * time.Second,
+		}
 	}
 
 	return sc
@@ -430,16 +442,18 @@ func (sc *Controller) serveHTTPServers(listener net.Listener) {
 		}
 	}()
 	if sc.metricsServer != nil {
-		go serveMetrics(sc.metricsServer)
+		go serveDedicatedListener("metrics", sc.metricsServer)
+	}
+	if sc.customServer != nil {
+		go serveDedicatedListener("custom template", sc.customServer)
 	}
 }
 
-func serveMetrics(server *http.Server) {
-	klog.InfoS("Starting metrics server", "address", server.Addr)
+func serveDedicatedListener(name string, server *http.Server) {
+	klog.InfoS("Starting dedicated HTTP listener", "name", name, "address", server.Addr)
 	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		// Metrics live only on this listener once a dedicated port is configured,
-		// so a bind failure is a fatal misconfiguration, matching the control API listener.
-		klog.Fatalf("metrics HTTP server failed to start: %v", err)
+		// These routes live only on this listener. A bind failure is fatal.
+		klog.Fatalf("%s HTTP server failed to start: %v", name, err)
 	}
 }
 
@@ -466,15 +480,11 @@ func (sc *Controller) shutdown(ctx context.Context, cancel context.CancelFunc) {
 	}
 
 	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		shutdownHTTPServer(ctx, sc.server, "HTTP server forced to shutdown")
-	}()
-	go func() {
-		defer wg.Done()
-		shutdownHTTPServer(ctx, sc.metricsServer, "metrics HTTP server forced to shutdown")
-	}()
+	wg.Go(func() { shutdownHTTPServer(ctx, sc.server, "HTTP server forced to shutdown") })
+	wg.Go(func() { shutdownHTTPServer(ctx, sc.metricsServer, "metrics HTTP server forced to shutdown") })
+	wg.Go(func() {
+		shutdownHTTPServer(ctx, sc.customServer, "custom template HTTP server forced to shutdown")
+	})
 	wg.Wait()
 	if sc.manager != nil {
 		sc.manager.Stop(ctx)

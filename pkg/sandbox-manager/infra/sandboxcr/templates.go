@@ -20,7 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
+	"maps"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -31,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/selection"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/klog/v2"
@@ -50,18 +51,31 @@ import (
 // templateCacheBackoff bridges informer lag for a Build queried right after its creation.
 var templateCacheBackoff = wait.Backoff{Duration: 50 * time.Millisecond, Factor: 2, Steps: 5}
 
-func templateRuntimes(names []string) []string {
-	runtimes := []string{v1alpha1.RuntimeConfigForInjectAgentRuntime}
-	for _, name := range names {
-		if !slices.Contains(runtimes, name) {
-			runtimes = append(runtimes, name)
+func templateRuntimeConfigs(names []string) []v1alpha1.RuntimeConfig {
+	configs := make([]v1alpha1.RuntimeConfig, len(names))
+	for i, name := range names {
+		configs[i].Name = name
+	}
+	return normalizeTemplateRuntimes(configs)
+}
+
+// Inject the agent runtime first and preserve the order of other runtimes.
+func normalizeTemplateRuntimes(configs []v1alpha1.RuntimeConfig) []v1alpha1.RuntimeConfig {
+	const agent = v1alpha1.RuntimeConfigForInjectAgentRuntime
+	seen := sets.New(agent)
+	runtimes := make([]v1alpha1.RuntimeConfig, 1, len(configs)+1)
+	runtimes[0].Name = agent
+	for _, config := range configs {
+		if !seen.Has(config.Name) {
+			seen.Insert(config.Name)
+			runtimes = append(runtimes, config)
 		}
 	}
 	return runtimes
 }
 
 func (i *Infra) CreateTemplateBuild(ctx context.Context, opts infra.CreateTemplateBuildOptions) error {
-	scope, err := i.templateScopeLabels(opts.Namespace, opts.Name, opts.BuildSandboxID)
+	scope, err := i.templateScopeLabels(opts.Namespace, opts.Name, opts.BuildSandboxID, nil)
 	if err != nil {
 		return err
 	}
@@ -70,11 +84,6 @@ func (i *Infra) CreateTemplateBuild(ctx context.Context, opts infra.CreateTempla
 		corev1.ResourceMemory: *resource.NewQuantity(opts.MemoryMB*1024*1024, resource.BinarySI),
 	}
 	envelope := corev1.ResourceRequirements{Requests: resources, Limits: resources.DeepCopy()}
-	names := templateRuntimes(opts.OpenKruise.Runtimes)
-	runtimes := make([]v1alpha1.RuntimeConfig, 0, len(names))
-	for _, name := range names {
-		runtimes = append(runtimes, v1alpha1.RuntimeConfig{Name: name})
-	}
 	version := &v1alpha1.SandboxTemplate{
 		ObjectMeta: metav1.ObjectMeta{Namespace: opts.Namespace, Name: buildVersionPrefix + opts.BuildID, Labels: scope},
 		Spec: v1alpha1.SandboxTemplateSpec{
@@ -82,7 +91,7 @@ func (i *Infra) CreateTemplateBuild(ctx context.Context, opts infra.CreateTempla
 			Template: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{
 				Containers: []corev1.Container{{Name: sandboxtemplate.BuildContainerName, Resources: envelope}},
 			}},
-			Runtimes: runtimes,
+			Runtimes: templateRuntimeConfigs(opts.OpenKruise.Runtimes),
 		},
 	}
 	if err := setTemplateTags(version, nil, opts.Tags); err != nil {
@@ -95,7 +104,7 @@ func (i *Infra) CreateTemplateBuild(ctx context.Context, opts infra.CreateTempla
 }
 
 // templateScopeLabels returns labels for a new Version in the manager's cache scope.
-func (i *Infra) templateScopeLabels(namespace, name, buildSandboxID string) (map[string]string, error) {
+func (i *Infra) templateScopeLabels(namespace, name, buildSandboxID string, business map[string]string) (map[string]string, error) {
 	if i.sandboxNamespace != "" && i.sandboxNamespace != namespace {
 		return nil, managererrors.NewError(managererrors.ErrorUnavailable, "template namespace %s is outside the Sandbox cache scope", namespace)
 	}
@@ -106,6 +115,9 @@ func (i *Infra) templateScopeLabels(namespace, name, buildSandboxID string) (map
 	scope := map[string]string{}
 	requirements, _ := selector.Requirements()
 	for _, requirement := range requirements {
+		if _, ok := business[requirement.Key()]; ok {
+			return nil, managererrors.NewError(managererrors.ErrorBadRequest, "metadata.labels key %q is reserved by the Sandbox selector", requirement.Key())
+		}
 		switch requirement.Operator() {
 		case selection.Equals, selection.DoubleEquals, selection.In:
 			scope[requirement.Key()] = requirement.Values().List()[0]
@@ -119,10 +131,15 @@ func (i *Infra) templateScopeLabels(namespace, name, buildSandboxID string) (map
 	// A SessionService member cannot publish a build upload route.
 	delete(scope, sessionbinding.SessionServiceUIDLabel)
 	// Only Manager can assign the worker's ID, even when the selector references it.
-	scope[sandboxid.LabelKey] = buildSandboxID
+	if buildSandboxID != "" {
+		scope[sandboxid.LabelKey] = buildSandboxID
+	} else {
+		delete(scope, sandboxid.LabelKey)
+	}
 	if !selector.Matches(labels.Set(scope)) || scope[v1alpha1.LabelSandboxIsClaimed] == v1alpha1.True {
 		return nil, managererrors.NewError(managererrors.ErrorUnavailable, "Sandbox label selector cannot select template build resources")
 	}
+	maps.Copy(scope, business)
 	return scope, nil
 }
 
@@ -145,7 +162,7 @@ func (i *Infra) SubmitTemplateBuild(ctx context.Context, opts infra.SubmitTempla
 				return managererrors.NewError(managererrors.ErrorConflict, "template build %s was superseded by a newer reservation", opts.BuildID)
 			}
 		}
-		if names := opts.OpenKruise.Runtimes; len(names) > 0 && !matchesReservedRuntimes(version.Spec.Runtimes, templateRuntimes(names)) {
+		if names := opts.OpenKruise.Runtimes; len(names) > 0 && !matchesReservedRuntimes(version.Spec.Runtimes, templateRuntimeConfigs(names)) {
 			return managererrors.NewError(managererrors.ErrorConflict, "reserved runtimes are immutable")
 		}
 		desired, err := submittedVersion(version, opts)
@@ -212,7 +229,7 @@ func templateBuildOptions(steps []templatebuild.Step) *v1alpha1.SandboxTemplateB
 }
 
 // Match names without changing the runtime order stored at reservation.
-func matchesReservedRuntimes(reserved []v1alpha1.RuntimeConfig, requested []string) bool {
+func matchesReservedRuntimes(reserved, requested []v1alpha1.RuntimeConfig) bool {
 	if len(reserved) != len(requested) {
 		return false
 	}
@@ -220,11 +237,11 @@ func matchesReservedRuntimes(reserved []v1alpha1.RuntimeConfig, requested []stri
 	for _, runtime := range reserved {
 		counts[runtime.Name]++
 	}
-	for _, name := range requested {
-		if counts[name] == 0 {
+	for _, runtime := range requested {
+		if counts[runtime.Name] == 0 {
 			return false
 		}
-		counts[name]--
+		counts[runtime.Name]--
 	}
 	return true
 }
