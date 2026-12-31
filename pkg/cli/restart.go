@@ -60,7 +60,9 @@ func newRestartSandboxCommand(globalOpts *GlobalOptions) *cobra.Command {
 		Aliases: []string{"sbx"},
 		Short:   "Restart containers in a Sandbox by creating an OpenKruise ContainerRecreateRequest",
 		Long: `Restart one or more containers in a running Sandbox.
-If -c is specified, only the listed containers are restarted.
+If -c is specified, only the listed containers are restarted. Each name must be
+a regular container of the Sandbox and may be given once; init containers
+cannot be restarted.
 If --all is specified, all user containers in the Sandbox are restarted.
 At least one of -c or --all must be provided; running without either will
 print available container names and exit with an error.
@@ -256,18 +258,31 @@ func validateContainerNames(sbx *agentsv1alpha1.Sandbox, requested []string) err
 		return err
 	}
 
-	known := make(map[string]bool)
+	known := make(map[string]bool, len(containers))
 	for _, name := range containers {
 		known[name] = true
 	}
+	// OpenKruise's ContainerRecreateRequest webhook only resolves regular
+	// container statuses and rejects repeated names, so neither can be
+	// restarted.
+	isInit := make(map[string]bool, len(initContainers))
 	for _, name := range initContainers {
-		known[name] = true
+		isInit[name] = true
 	}
 
+	seen := make(map[string]bool, len(requested))
 	for _, name := range requested {
-		if !known[name] {
-			return fmt.Errorf("container %q not found in sandbox %q", name, sbx.Name)
+		if seen[name] {
+			return fmt.Errorf("container %q is specified more than once", name)
 		}
+		seen[name] = true
+		if known[name] {
+			continue
+		}
+		if isInit[name] {
+			return fmt.Errorf("container %q in sandbox %q is an init container; only regular containers can be restarted", name, sbx.Name)
+		}
+		return fmt.Errorf("container %q not found in sandbox %q", name, sbx.Name)
 	}
 	return nil
 }

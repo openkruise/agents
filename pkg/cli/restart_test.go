@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -392,12 +393,23 @@ func TestValidateContainerNames(t *testing.T) {
 			containers: []string{"main"},
 		},
 		{
-			name:       "valid init container",
-			containers: []string{"init"},
+			name:        "init container",
+			containers:  []string{"init"},
+			expectError: "container \"init\" in sandbox \"test\" is an init container",
 		},
 		{
 			name:       "multiple valid containers",
-			containers: []string{"main", "sidecar", "init"},
+			containers: []string{"main", "sidecar"},
+		},
+		{
+			name:        "init container among valid containers",
+			containers:  []string{"main", "init"},
+			expectError: "is an init container",
+		},
+		{
+			name:        "repeated container",
+			containers:  []string{"main", "sidecar", "main"},
+			expectError: "container \"main\" is specified more than once",
 		},
 		{
 			name:        "unknown container",
@@ -411,7 +423,7 @@ func TestValidateContainerNames(t *testing.T) {
 			err := validateContainerNames(sbx, tt.containers)
 
 			if tt.expectError != "" {
-				assert.Error(t, err)
+				require.Error(t, err)
 				assert.Contains(t, err.Error(), tt.expectError)
 			} else {
 				assert.NoError(t, err)

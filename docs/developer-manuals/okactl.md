@@ -201,7 +201,7 @@ okactl restart sandbox <name> -c <container> [-c <container> ...] [--all] [--fai
 
 | Flag | Short | Required | Description |
 |------|-------|----------|-------------|
-| `--container` | `-c` | No | Container name(s) to restart (repeatable) |
+| `--container` | `-c` | No | Container name(s) to restart (repeatable; each regular container at most once, init containers are not supported) |
 | `--all` | | No | Restart all containers in the sandbox |
 | `--failure-policy` | | No | Failure policy: `Fail` (stop on error, default) or `Ignore` (continue on error) |
 | `--namespace` | `-n` | No | Target namespace (default: `default`) |
