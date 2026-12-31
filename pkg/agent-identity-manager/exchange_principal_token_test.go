@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package agentidentity
+package agentidentitymanager
 
 import (
 	"context"
@@ -37,7 +37,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	securityv1alpha1 "github.com/openkruise/agents/api/security/v1alpha1"
-	"github.com/openkruise/agents/pkg/agentidentity/authorization"
+	"github.com/openkruise/agents/pkg/agent-identity-manager/authorization"
 	"github.com/openkruise/agents/pkg/identity/aead"
 	"github.com/openkruise/agents/pkg/identity/identityapi"
 	"github.com/openkruise/agents/pkg/identity/jwtissuer"

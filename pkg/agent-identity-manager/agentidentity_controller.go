@@ -14,14 +14,14 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package agentidentity reconciles AgentIdentity readiness.
+// Package agentidentitymanager implements the Agent Identity Manager.
 //
 // An AgentIdentity is a declaration, not a workload: there is nothing to create
 // or scale for it. The only question this controller answers is whether the
 // identity is usable, which is what the token issuance path checks before it
 // mints a token for a sandbox that selected the identity by annotation. Nothing
 // here issues or touches a token.
-package agentidentity
+package agentidentitymanager
 
 import (
 	"context"

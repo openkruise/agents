@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package agentidentity
+package agentidentitymanager
 
 import (
 	"context"
@@ -30,7 +30,7 @@ import (
 	"golang.org/x/oauth2"
 	"k8s.io/klog/v2"
 
-	"github.com/openkruise/agents/pkg/agentidentity/credential"
+	"github.com/openkruise/agents/pkg/agent-identity-manager/credential"
 	"github.com/openkruise/agents/pkg/identity/authzcode"
 	"github.com/openkruise/agents/pkg/identity/delegation"
 	"github.com/openkruise/agents/pkg/identity/jwtissuer"

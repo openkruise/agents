@@ -38,7 +38,7 @@ import (
 
 	securityv1alpha1 "github.com/openkruise/agents/api/security/v1alpha1"
 	"github.com/openkruise/agents/client"
-	"github.com/openkruise/agents/pkg/agentidentity"
+	"github.com/openkruise/agents/pkg/agent-identity-manager"
 	"github.com/openkruise/agents/pkg/identity/aead"
 )
 
@@ -54,7 +54,7 @@ func init() {
 
 func main() {
 	var metricsAddr, probeAddr string
-	var issuerCfg agentidentity.IssuerConfig
+	var issuerCfg agentidentitymanager.IssuerConfig
 	var encryptionKeyDir string
 	flag.StringVar(&metricsAddr, "metrics-bind-address", ":8080", "The address the metric endpoint binds to.")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
@@ -120,7 +120,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	if err := agentidentity.Add(mgr); err != nil {
+	if err := agentidentitymanager.Add(mgr); err != nil {
 		setupLog.Error(err, "unable to add the AgentIdentity controller")
 		os.Exit(1)
 	}
@@ -128,12 +128,12 @@ func main() {
 	// Without this nothing ever sets an AgentAuthenticationConfig Ready, and
 	// since authenticationRefs is required and every reference must be Ready, no
 	// AgentIdentity could reach Ready either.
-	if err := agentidentity.AddAuthConfig(mgr); err != nil {
+	if err := agentidentitymanager.AddAuthConfig(mgr); err != nil {
 		setupLog.Error(err, "unable to add the AgentAuthenticationConfig controller")
 		os.Exit(1)
 	}
 
-	if err := agentidentity.AddRoleReadiness(mgr); err != nil {
+	if err := agentidentitymanager.AddRoleReadiness(mgr); err != nil {
 		setupLog.Error(err, "unable to add AgentRole and AgentRoleBinding readiness controllers")
 		os.Exit(1)
 	}
@@ -141,7 +141,7 @@ func main() {
 	// Nothing else derives status.callbackUrl, which is the value an operator
 	// registers with the third party, so without this a CredentialProvider
 	// stays unusable no matter how it is configured.
-	if err := agentidentity.AddCredentialProvider(mgr); err != nil {
+	if err := agentidentitymanager.AddCredentialProvider(mgr); err != nil {
 		setupLog.Error(err, "unable to add the CredentialProvider controller")
 		os.Exit(1)
 	}
@@ -155,7 +155,7 @@ func main() {
 	if issuerCfg.EncryptionKeyring != nil {
 		setupLog.Info("encryption keys loaded", "activeKeyID", issuerCfg.EncryptionKeyring.ActiveKeyID())
 	}
-	if _, err := agentidentity.AddIssuer(mgr, issuerCfg); err != nil {
+	if _, err := agentidentitymanager.AddIssuer(mgr, issuerCfg); err != nil {
 		setupLog.Error(err, "unable to add the token issuer")
 		os.Exit(1)
 	}

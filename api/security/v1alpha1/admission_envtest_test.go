@@ -93,7 +93,7 @@ func admissionClient(t *testing.T) client.Client {
 
 // stopEnvironment tears down the API server. envtest signals SIGTERM, which
 // Windows does not have, so there the processes are killed outright instead
-// of being left behind. Mirrors pkg/agentidentity's stopEnvironment helper.
+// of being left behind. Mirrors pkg/agent-identity-manager's stopEnvironment helper.
 func stopEnvironment(t *testing.T, env *envtest.Environment) {
 	t.Helper()
 	err := env.Stop()
