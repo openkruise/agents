@@ -815,3 +815,51 @@ func TestUpdate_ChangeStrategyType(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateMaxUnavailable_CreateAndUpdate(t *testing.T) {
+	tests := []struct {
+		name           string
+		maxUnavailable *intstr.IntOrString
+		allowed        bool
+	}{
+		{name: "nil allowed", maxUnavailable: nil, allowed: true},
+		{name: "zero int allowed", maxUnavailable: ptr.To(intstr.FromInt(0)), allowed: true},
+		{name: "positive int allowed", maxUnavailable: ptr.To(intstr.FromInt(3)), allowed: true},
+		{name: "zero percent allowed", maxUnavailable: ptr.To(intstr.FromString("0%")), allowed: true},
+		{name: "valid percent allowed", maxUnavailable: ptr.To(intstr.FromString("50%")), allowed: true},
+		{name: "hundred percent allowed", maxUnavailable: ptr.To(intstr.FromString("100%")), allowed: true},
+		{name: "negative int rejected", maxUnavailable: ptr.To(intstr.FromInt(-1)), allowed: false},
+		{name: "negative percent rejected", maxUnavailable: ptr.To(intstr.FromString("-10%")), allowed: false},
+		{name: "percent above 100 rejected", maxUnavailable: ptr.To(intstr.FromString("101%")), allowed: false},
+		{name: "decimal percent rejected", maxUnavailable: ptr.To(intstr.FromString("50.5%")), allowed: false},
+		{name: "non-percent string rejected", maxUnavailable: ptr.To(intstr.FromString("abc")), allowed: false},
+		{name: "numeric string without percent rejected", maxUnavailable: ptr.To(intstr.FromString("5")), allowed: false},
+		{name: "empty string rejected", maxUnavailable: ptr.To(intstr.FromString("")), allowed: false},
+		{name: "double percent rejected", maxUnavailable: ptr.To(intstr.FromString("50%%")), allowed: false},
+		{name: "overflow percent rejected", maxUnavailable: ptr.To(intstr.FromString("99999999999999999999999%")), allowed: false},
+	}
+
+	for _, tt := range tests {
+		t.Run("create/"+tt.name, func(t *testing.T) {
+			obj := validOps()
+			obj.Spec.UpdateStrategy.MaxUnavailable = tt.maxUnavailable
+			resp := newTestHandler().Handle(t.Context(), makeCreateRequest(t, obj))
+			require.Equal(t, tt.allowed, resp.Allowed, "result=%v", resp.Result)
+			if !tt.allowed {
+				require.Contains(t, resp.Result.Message, "maxUnavailable is invalid")
+			}
+		})
+
+		t.Run("update/"+tt.name, func(t *testing.T) {
+			oldObj := validOps()
+			oldObj.Spec.UpdateStrategy.MaxUnavailable = ptr.To(intstr.FromInt(1))
+			newObj := oldObj.DeepCopy()
+			newObj.Spec.UpdateStrategy.MaxUnavailable = tt.maxUnavailable
+			resp := newTestHandler().Handle(t.Context(), makeUpdateRequest(t, oldObj, newObj))
+			require.Equal(t, tt.allowed, resp.Allowed, "result=%v", resp.Result)
+			if !tt.allowed {
+				require.Contains(t, resp.Result.Message, "maxUnavailable is invalid")
+			}
+		})
+	}
+}
