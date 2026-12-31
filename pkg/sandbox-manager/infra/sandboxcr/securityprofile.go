@@ -70,13 +70,28 @@ func parseInlineSecurityProfile(raw string) (string, error) {
 	decoder := json.NewDecoder(strings.NewReader(raw))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&profile); err != nil {
-		return "", fmt.Errorf("invalid profile: %w", err)
+		return "", fmt.Errorf("invalid profile: %w", redactDecodeError(err))
 	}
 	if _, err := decoder.Token(); err != io.EOF {
 		return "", fmt.Errorf("expected one profile JSON object")
 	}
 	if profile == nil {
 		return "", fmt.Errorf("expected one profile JSON object")
+	}
+	// Secret references are only substituted in network header rules; the
+	// remaining profile fields are checked on the decoded profile re-encoded as
+	// JSON, so inputs and other non-rule fields are covered as well and an
+	// escaped "$" in the raw text cannot bypass the check. This precedes every
+	// validator that echoes user input.
+	if err := rejectInlineSecretPlaceholders("rules", profile.Rules); err != nil {
+		return "", err
+	}
+	decoded, err := json.Marshal(profile)
+	if err != nil {
+		return "", fmt.Errorf("invalid profile: %w", err)
+	}
+	if strings.Contains(string(decoded), infra.SecretPlaceholderPrefix) {
+		return "", fmt.Errorf("profile: secret placeholders are only supported in network.rules")
 	}
 	if len(profile.Audit) > 0 {
 		return "", fmt.Errorf("audit is not supported in inline profiles")

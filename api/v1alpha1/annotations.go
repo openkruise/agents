@@ -104,6 +104,16 @@ const (
 	// AnnotationE2BNetwork carries the E2B outbound network policy for one Sandbox.
 	AnnotationE2BNetwork = InternalPrefix + "e2b-network"
 
+	// E2B Secrets are stored as one Secret object per secret in a single system
+	// namespace. The following annotations describe the stored secret; the value
+	// lives in the data key "apiKey". Only the Sandbox Manager writes them.
+	AnnotationE2BSecretTeam                  = InternalPrefix + "e2b-secret-team"
+	AnnotationE2BSecretName                  = InternalPrefix + "e2b-secret-name"
+	AnnotationE2BSecretRandomizedPlaceholder = InternalPrefix + "e2b-secret-randomized-placeholder"
+	AnnotationE2BSecretMetadata              = InternalPrefix + "e2b-secret-metadata"
+	AnnotationE2BSecretVersion               = InternalPrefix + "e2b-secret-version"
+	AnnotationE2BSecretUpdatedAt             = InternalPrefix + "e2b-secret-updated-at"
+
 	// AnnotationTemplateBuildState tracks the persisted state of the two-phase
 	// E2B Template Build protocol. Sandbox-manager is its sole writer.
 	AnnotationTemplateBuildState = InternalPrefix + "build-state"

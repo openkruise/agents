@@ -19,6 +19,7 @@ package e2b
 import (
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/openkruise/agents/pkg/servers/e2b/models"
@@ -45,6 +46,30 @@ func rejectUnsupportedNetworkFeatures(egressProxy json.RawMessage, maskRequestHo
 	return nil
 }
 
+// rejectPlaceholdersInCreateRequest fails when placeholder text appears in a
+// create request field other than a network header value. Metadata keys and
+// network fields are checked by index or path, never by content. It also
+// reports whether any submitted header value references a secret.
+func rejectPlaceholdersInCreateRequest(request *models.NewSandboxRequest) (bool, error) {
+	keys := make([]string, 0, len(request.Metadata))
+	for key := range request.Metadata {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for i, key := range keys {
+		if err := rejectPlaceholdersOutsideHeaderValue(fmt.Sprintf("metadata[%d]", i), key); err != nil {
+			return false, err
+		}
+	}
+	if request.Network == nil {
+		return false, nil
+	}
+	if err := rejectPlaceholdersInDestinations(request.Network.AllowOut, request.Network.DenyOut); err != nil {
+		return false, err
+	}
+	return validateSecretPlaceholders(request.Network.Rules)
+}
+
 // resolveSecurityRules extracts outbound header assignments from a create request.
 func resolveSecurityRules(request *models.NewSandboxRequest) (map[string]map[string]string, error) {
 	if request.Network == nil || len(request.Network.Rules) == 0 {
@@ -54,15 +79,23 @@ func resolveSecurityRules(request *models.NewSandboxRequest) (map[string]map[str
 }
 
 // resolveSecurityRulesUpdate returns nil for omitted rules and an empty map
-// for an explicit replacement with no effective header transforms.
-func resolveSecurityRulesUpdate(req *models.SandboxNetworkUpdateConfig) (map[string]map[string]string, error) {
+// for an explicit replacement with no effective header transforms. It also
+// reports whether the submitted rules referenced a secret, including a value a
+// later transform replaced.
+func resolveSecurityRulesUpdate(req *models.SandboxNetworkUpdateConfig) (map[string]map[string]string, bool, error) {
 	if err := rejectUnsupportedNetworkFeatures(req.EgressProxy, req.MaskRequestHost); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if req.Rules == nil {
-		return nil, nil
+		return nil, false, nil
 	}
-	return translateNetworkHeaderRules(req.Rules)
+	// Omitted rules keep the existing chain, so they are not validated here.
+	referenced, err := validateSecretPlaceholders(req.Rules)
+	if err != nil {
+		return nil, false, err
+	}
+	rules, err := translateNetworkHeaderRules(req.Rules)
+	return rules, referenced && err == nil, err
 }
 
 // translateNetworkHeaderRules merges E2B transforms into assignments per domain.

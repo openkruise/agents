@@ -613,6 +613,44 @@ func TestCreateNetworkPolicy(t *testing.T) {
 	}
 }
 
+// TestUpdateNetworkPolicyPlaceholdersWithoutAnnotation covers a sandbox that
+// was delivered without the network annotation: with the annotation backend
+// enabled a recreated sandbox would carry the annotation, while with it disabled
+// the request is rejected for the same reason as on the annotated path. A
+// reference that a later transform replaced is rejected the same way.
+func TestUpdateNetworkPolicyPlaceholdersWithoutAnnotation(t *testing.T) {
+	// overridden holds a plain value only; the flag reports the dropped reference.
+	overridden := infra.SandboxNetworkConfig{
+		HeaderRules:           map[string]map[string]string{"api.example.com": {"x-token": "Bearer static"}},
+		RulesReferenceSecrets: true,
+	}
+	tests := []struct {
+		name        string
+		annotations bool
+		policy      infra.SandboxNetworkConfig
+		wantErr     error
+	}{
+		{name: "annotation backend enabled", annotations: true, wantErr: infra.ErrSecretPlaceholderRequiresRecreation,
+			policy: infra.SandboxNetworkConfig{HeaderRules: map[string]map[string]string{"api.example.com": {"x-token": "Bearer ${e2b.secrets.db}"}}}},
+		{name: "annotation backend disabled", wantErr: infra.ErrSecretPlaceholderRequiresAnnotation,
+			policy: infra.SandboxNetworkConfig{HeaderRules: map[string]map[string]string{"api.example.com": {"x-token": "Bearer ${e2b.secrets.db}"}}}},
+		{name: "overridden reference, annotation backend enabled", annotations: true, wantErr: infra.ErrSecretPlaceholderRequiresRecreation, policy: overridden},
+		{name: "overridden reference, annotation backend disabled", wantErr: infra.ErrSecretPlaceholderRequiresAnnotation, policy: overridden},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sbx := createTestSandbox("network-placeholder", "owner", agentsv1alpha1.SandboxRunning, true)
+			sbx.UID = "sandbox-uid"
+			sandbox := AsSandbox(sbx, nil)
+			sandbox.boundInfra = &Infra{networkPolicyAnnotations: tt.annotations}
+
+			err := sandbox.UpdateNetworkPolicy(t.Context(), tt.policy)
+
+			require.ErrorIs(t, err, tt.wantErr)
+		})
+	}
+}
+
 // TestUpdateSecurityRules verifies the annotation replacement contract: a
 // non-empty value is written, the same value is a no-op, and an empty value
 // removes the annotation.

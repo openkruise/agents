@@ -36,6 +36,10 @@ const maxNetworkEntriesPerList = 100
 
 func networkPolicyBadRequest(err error) *web.ApiError {
 	switch {
+	case errors.Is(err, infra.ErrSecretPlaceholderRequiresAnnotation):
+		return badRequest("network.rules reference secrets, but the annotation backend is disabled: enable --e2b-network-annotation")
+	case errors.Is(err, infra.ErrSecretPlaceholderRequiresRecreation):
+		return badRequest("network.rules reference secrets, but this sandbox cannot resolve them: recreate the sandbox")
 	case errors.Is(err, infra.ErrNetworkHeadersWithInlineRules):
 		return badRequest("metadata key %q and network.rules are mutually exclusive: use exactly one entry for inline security rules", models.ExtensionKeySecurityRules)
 	case errors.Is(err, infra.ErrNetworkHeadersWithInlineProfile):
@@ -107,12 +111,14 @@ func (sc *Controller) UpdateSandboxNetwork(r *http.Request) (web.ApiResponse[str
 
 	var req models.SandboxNetworkUpdateConfig
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		return web.ApiResponse[struct{}]{}, &web.ApiError{
-			Code:    http.StatusBadRequest,
-			Message: fmt.Sprintf("Failed to decode request body: %v", err),
-		}
+		return web.ApiResponse[struct{}]{}, badRequest("%s", decodeErrorMessage(err, "sandbox network"))
 	}
 
+	// Placeholder position checks run before destination validation, whose
+	// errors echo the entry.
+	if err := rejectPlaceholdersInDestinations(req.AllowOut, req.DenyOut); err != nil {
+		return web.ApiResponse[struct{}]{}, badRequest("%s", err)
+	}
 	if err := validateNetworkDestinations(req.AllowOut, req.DenyOut); err != nil {
 		return web.ApiResponse[struct{}]{}, badRequest("%s", err)
 	}
@@ -120,7 +126,7 @@ func (sc *Controller) UpdateSandboxNetwork(r *http.Request) (web.ApiResponse[str
 	// Resolve the L7 rule replacement before touching any resource so a
 	// validation failure returns 400 with nothing written. Nil rules keep
 	// the existing chain; an explicit empty object clears it.
-	headerRules, err := resolveSecurityRulesUpdate(&req)
+	headerRules, referenced, err := resolveSecurityRulesUpdate(&req)
 	if err != nil {
 		return web.ApiResponse[struct{}]{}, &web.ApiError{
 			Code:    http.StatusBadRequest,
@@ -129,10 +135,11 @@ func (sc *Controller) UpdateSandboxNetwork(r *http.Request) (web.ApiResponse[str
 	}
 
 	policy := infra.SandboxNetworkConfig{
-		AllowOut:            req.AllowOut,
-		DenyOut:             req.DenyOut,
-		AllowInternetAccess: req.AllowInternetAccess,
-		HeaderRules:         headerRules,
+		AllowOut:              req.AllowOut,
+		DenyOut:               req.DenyOut,
+		AllowInternetAccess:   req.AllowInternetAccess,
+		HeaderRules:           headerRules,
+		RulesReferenceSecrets: referenced,
 	}
 	sbx, apiErr := sc.getSandboxOfUser(ctx, sandboxID, liveSandboxStates)
 	if apiErr != nil {

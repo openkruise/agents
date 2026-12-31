@@ -38,6 +38,7 @@ const (
 	ExtProcPort               = 9002
 	DefaultExtProcConcurrency = 1000
 	ShutdownTimeout           = 90 * time.Second
+	DefaultMaxSecrets         = 50
 )
 
 const (

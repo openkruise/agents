@@ -31,6 +31,8 @@ import (
 	"github.com/spf13/pflag"
 	zapRaw "go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
+	"k8s.io/apimachinery/pkg/util/validation"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/klog/v2"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
@@ -43,6 +45,7 @@ import (
 	"github.com/openkruise/agents/pkg/sandbox-manager/clients"
 	"github.com/openkruise/agents/pkg/sandbox-manager/config"
 	"github.com/openkruise/agents/pkg/sandbox-manager/consts"
+	"github.com/openkruise/agents/pkg/sandbox-manager/infra/sandboxcr"
 	"github.com/openkruise/agents/pkg/sandboxroute/refresh"
 	"github.com/openkruise/agents/pkg/servers/e2b"
 	"github.com/openkruise/agents/pkg/servers/e2b/keys"
@@ -59,6 +62,15 @@ import (
 func validateE2BTimeoutFlags(maxTimeout int) error {
 	if maxTimeout <= 0 {
 		return fmt.Errorf("--e2b-max-timeout must be greater than 0, got %d", maxTimeout)
+	}
+	return nil
+}
+
+// validateE2BSecretsFlags rejects a non-positive E2B secret limit. The limit is
+// enforced on every create, so zero or a negative value has no valid meaning.
+func validateE2BSecretsFlags(maxSecrets int) error {
+	if maxSecrets <= 0 {
+		return fmt.Errorf("--e2b-max-secrets must be greater than 0, got %d", maxSecrets)
 	}
 	return nil
 }
@@ -107,6 +119,9 @@ func main() {
 	var e2bAdminKey string
 	var e2bEnableAuth bool
 	var e2bEnableVolumeAPI bool
+	var e2bEnableSecretsAPI bool
+	var e2bSecretsNamespace string
+	var e2bMaxSecrets int
 	var domain string
 	var e2bMaxTimeout int
 	var e2bNetworkAnnotation bool
@@ -160,6 +175,9 @@ func main() {
 	pflag.StringVar(&e2bAdminKey, "e2b-admin-key", "", "E2B admin API key. Empty skips creating and rotating the canonical admin key; --e2b-enable-auth still controls authentication")
 	pflag.BoolVar(&e2bEnableAuth, "e2b-enable-auth", true, "Enable E2B authentication")
 	pflag.BoolVar(&e2bEnableVolumeAPI, "e2b-enable-volume-api", false, "Enable the E2B volume management API endpoints (/volumes)")
+	pflag.BoolVar(&e2bEnableSecretsAPI, "e2b-enable-secrets-api", false, "Enable the E2B secrets management API endpoints (/secrets)")
+	pflag.StringVar(&e2bSecretsNamespace, "e2b-secrets-namespace", "", "Namespace holding every team's E2B secrets. Empty uses --system-namespace. It must match the EPE --namespace, and the Role in config/sandbox-manager/rbac.yaml must be moved to the same namespace")
+	pflag.IntVar(&e2bMaxSecrets, "e2b-max-secrets", consts.DefaultMaxSecrets, "Maximum number of E2B secrets per team; creation beyond it is rejected")
 	pflag.StringVar(&domain, "e2b-domain", "",
 		"Static E2B domain. When empty, the domain is resolved per-request from "+
 			"the HTTP Host header (api. prefix stripped for native paths; host "+
@@ -285,6 +303,11 @@ func main() {
 	if sysNs == "" {
 		klog.Fatalf("--system-namespace is required")
 	}
+	if e2bSecretsNamespace == "" {
+		e2bSecretsNamespace = sysNs
+	} else if errs := validation.IsDNS1123Label(e2bSecretsNamespace); len(errs) > 0 {
+		klog.Fatalf("Invalid --e2b-secrets-namespace %q: %v", e2bSecretsNamespace, errs)
+	}
 
 	if peerSelector == "" {
 		klog.Fatalf("--peer-selector is required")
@@ -319,6 +342,9 @@ func main() {
 
 	if err := validateE2BTimeoutFlags(e2bMaxTimeout); err != nil {
 		klog.Fatalf("invalid e2b timeout flags: %v", err)
+	}
+	if err := validateE2BSecretsFlags(e2bMaxSecrets); err != nil {
+		klog.Fatalf("invalid e2b secrets flags: %v", err)
 	}
 	if err := validateListenerPorts(metricsPort, port, memberlistBindPort, disableEnvoyExtProc); err != nil {
 		klog.Fatalf("invalid listener ports: %v", err)
@@ -359,6 +385,21 @@ func main() {
 	startupReader, err := newStartupSecretClient(clientConfig, runtimeClientCertSecret)
 	if err != nil {
 		klog.Fatalf("Failed to create client for startup Secrets: %v", err)
+	}
+	if e2bEnableSecretsAPI {
+		// The write grant for E2B secrets is namespaced in the manifests. Without
+		// this check a namespace mismatch surfaces only on the first write, as a 500.
+		secretsClientset, err := kubernetes.NewForConfig(clientConfig)
+		if err != nil {
+			klog.Fatalf("Failed to create client for the E2B secrets access check: %v", err)
+		}
+		accessCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		if err := sandboxcr.CheckSecretWriteAccess(accessCtx, secretsClientset, e2bSecretsNamespace); err != nil {
+			cancel()
+			klog.Fatalf("Invalid E2B secrets configuration: %v", err)
+		}
+		cancel()
+		klog.InfoS("E2B secrets storage access verified", "namespace", e2bSecretsNamespace)
 	}
 	configSource, err := secretConfigSource(clientConfig, secretConfigRef, e2bKeyHashPepperDefault, secretConfig{
 		AdminKey:      e2bAdminKey,
@@ -450,12 +491,13 @@ func main() {
 	}
 
 	sandboxController := e2b.NewController(e2b.ControllerOptions{
-		Domain:          domain,
-		Port:            port,
-		MetricsPort:     metricsPort,
-		MaxTimeout:      e2bMaxTimeout,
-		KeyConfig:       keyCfg,
-		EnableVolumeAPI: e2bEnableVolumeAPI,
+		Domain:           domain,
+		Port:             port,
+		MetricsPort:      metricsPort,
+		MaxTimeout:       e2bMaxTimeout,
+		KeyConfig:        keyCfg,
+		EnableVolumeAPI:  e2bEnableVolumeAPI,
+		EnableSecretsAPI: e2bEnableSecretsAPI,
 		Manager: config.SandboxManagerOptions{
 			SystemNamespace:                 sysNs,
 			PeerSelector:                    peerSelector,
@@ -475,6 +517,8 @@ func main() {
 			EnableDeprecatedResponseMetrics: enableDeprecatedResponseMetrics,
 			NetworkPolicyAnnotations:        e2bNetworkAnnotation,
 			EnableVolumeAPI:                 e2bEnableVolumeAPI,
+			SecretsNamespace:                e2bSecretsNamespace,
+			MaxSecrets:                      e2bMaxSecrets,
 		},
 		RuntimeTLSBundle:  runtimeTLSBundle,
 		PeerSecurity:      peerSecurity,

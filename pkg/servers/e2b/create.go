@@ -35,6 +35,7 @@ import (
 	sandboxmanager "github.com/openkruise/agents/pkg/sandbox-manager"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
+	"github.com/openkruise/agents/pkg/servers/e2b/keys"
 	"github.com/openkruise/agents/pkg/servers/e2b/models"
 	"github.com/openkruise/agents/pkg/servers/web"
 	annotationutils "github.com/openkruise/agents/pkg/utils/annotations"
@@ -132,7 +133,7 @@ func (sc *Controller) CreateSandbox(r *http.Request) (web.ApiResponse[*models.Sa
 		CreateTimeout:     resolveServerTimeout(request.Extensions.TimeoutSeconds),
 		MemoryPersistence: request.AutoPauseMemory,
 		Metadata:          request.Metadata,
-		Network:           buildCreateNetworkOptions(request),
+		Network:           buildCreateNetworkOptions(request, keys.TeamForKey(user).Name),
 		Lifecycle:         buildLifecycleOptions(request),
 		Mounts:            buildMountOptions(request),
 		OpenKruise: infra.OpenKruiseCreateOptions{
@@ -185,9 +186,19 @@ func (sc *Controller) parseCreateSandboxRequest(r *http.Request) (models.NewSand
 	if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
 		return request, &web.ApiError{
 			Code:    http.StatusBadRequest,
-			Message: err.Error(),
+			Message: decodeErrorMessage(err, "sandbox"),
 		}
 	}
+
+	// Placeholder position checks run first: the later validators echo the
+	// offending input, which may be a credential when it is a placeholder.
+	referenced, err := rejectPlaceholdersInCreateRequest(&request)
+	if err != nil {
+		return request, badRequest("%s", err)
+	}
+	// Keep the answer of the raw rules: a later transform may replace every
+	// header that carries a reference before the rules are merged.
+	request.Extensions.NetworkHeaderRulesReferenceSecrets = referenced
 
 	if len(request.VolumeMounts) > 0 {
 		if err := models.ValidateVolumeMounts(request.VolumeMounts); err != nil {
@@ -200,8 +211,10 @@ func (sc *Controller) parseCreateSandboxRequest(r *http.Request) (models.NewSand
 
 	if err := request.ParseExtensions(); err != nil {
 		return request, &web.ApiError{
-			Code:    http.StatusBadRequest,
-			Message: fmt.Sprintf("Bad extension param: %s", err.Error()),
+			Code: http.StatusBadRequest,
+			// Extension parsers quote the submitted metadata value, which may be a
+			// placeholder.
+			Message: extensionErrorMessage(err),
 		}
 	}
 
@@ -256,10 +269,13 @@ func (sc *Controller) parseCreateSandboxRequest(r *http.Request) (models.NewSand
 	return request, nil
 }
 
-func buildCreateNetworkOptions(request models.NewSandboxRequest) *infra.SandboxNetworkConfig {
+func buildCreateNetworkOptions(request models.NewSandboxRequest, team string) *infra.SandboxNetworkConfig {
 	options := &infra.SandboxNetworkConfig{
-		AllowInternetAccess: request.AllowInternetAccess,
-		HeaderRules:         request.Extensions.NetworkHeaderRules,
+		AllowInternetAccess:   request.AllowInternetAccess,
+		HeaderRules:           request.Extensions.NetworkHeaderRules,
+		RulesReferenceSecrets: request.Extensions.NetworkHeaderRulesReferenceSecrets,
+		// The team owns the secrets that header placeholders may resolve to.
+		Team: team,
 	}
 	if network := request.Network; network != nil {
 		options.AllowOut = network.AllowOut

@@ -46,10 +46,11 @@ import (
 // Controller handles sandbox-related operations
 type Controller struct {
 	// E2B API surface
-	maxTimeout      int
-	domain          string
-	keyCfg          *keys.Config
-	enableVolumeAPI bool
+	maxTimeout       int
+	domain           string
+	keyCfg           *keys.Config
+	enableVolumeAPI  bool
+	enableSecretsAPI bool
 
 	// mgrOpts is handed to the sandbox-manager builder unchanged. It also carries
 	// the system namespace the API handlers fall back to, so it is the single
@@ -101,6 +102,8 @@ type ControllerOptions struct {
 	KeyConfig *keys.Config
 	// EnableVolumeAPI registers the E2B volume management endpoints (/volumes).
 	EnableVolumeAPI bool
+	// EnableSecretsAPI registers the E2B secrets management endpoints (/secrets).
+	EnableSecretsAPI bool
 
 	// Manager is passed to the sandbox-manager builder unchanged.
 	Manager config.SandboxManagerOptions
@@ -126,6 +129,7 @@ func NewController(opts ControllerOptions) *Controller {
 		maxTimeout:        opts.MaxTimeout,
 		keyCfg:            opts.KeyConfig,
 		enableVolumeAPI:   opts.EnableVolumeAPI,
+		enableSecretsAPI:  opts.EnableSecretsAPI,
 		mgrOpts:           opts.Manager,
 		runtimeTLSBundle:  opts.RuntimeTLSBundle,
 		peerSecurity:      opts.PeerSecurity,

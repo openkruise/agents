@@ -19,6 +19,7 @@ package infra
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/openkruise/agents/pkg/cache"
@@ -180,6 +181,54 @@ type VolumeInfo struct {
 	VolumeID string `json:"volumeID,omitempty"`
 }
 
+type CreateSecretOptions struct {
+	Namespace             string
+	Team                  string
+	Name                  string
+	Value                 string
+	Metadata              map[string]string
+	RandomizedPlaceholder string
+	MaxSecrets            int
+}
+
+type SecretInfo struct {
+	ID                    string
+	Team                  string
+	Name                  string
+	CurrentVersion        int64
+	Metadata              map[string]string
+	CreatedAt             time.Time
+	UpdatedAt             time.Time
+	RandomizedPlaceholder string
+}
+
+type ListSecretsOptions struct {
+	Namespace string
+	Team      string
+}
+
+type GetSecretOptions struct {
+	Namespace string
+	Team      string
+	SecretID  string
+}
+
+type UpdateSecretOptions struct {
+	Namespace string
+	Team      string
+	SecretID  string
+	// Value is the new value; nil keeps the current one.
+	Value *string
+	// Metadata replaces the current metadata; nil keeps it and an empty map clears it.
+	Metadata map[string]string
+}
+
+type DeleteSecretOptions struct {
+	Namespace string
+	Team      string
+	SecretID  string
+}
+
 // SandboxNetworkConfig describes outbound access and request header assignments by domain.
 type SandboxNetworkConfig struct {
 	AllowOut            []string
@@ -188,6 +237,33 @@ type SandboxNetworkConfig struct {
 	// On creation, a non-nil map records supplied rules even when no assignments remain.
 	// On update, nil preserves assignments and an empty map clears them.
 	HeaderRules map[string]map[string]string
+	// RulesReferenceSecrets reports that the submitted rules referenced a
+	// secret even though a later transform replaced every such header value.
+	// Nothing in HeaderRules would resolve it, yet the request is rejected
+	// wherever a kept reference would be.
+	RulesReferenceSecrets bool
+	// Team is the team that owns the sandbox's secret references. Annotation-backed
+	// policies record it at delivery; updates keep the recorded value.
+	Team string
+}
+
+const SecretPlaceholderPrefix = "${e2b.secrets." // #nosec G101 -- placeholder prefix, not a credential
+
+func HasSecretPlaceholders(rules map[string]map[string]string) bool {
+	for _, headers := range rules {
+		for _, value := range headers {
+			if strings.Contains(value, SecretPlaceholderPrefix) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ReferencesSecrets reports whether the request behind the rules relied on a
+// secret: a reference that the merged rules keep, or one that they dropped.
+func (c SandboxNetworkConfig) ReferencesSecrets() bool {
+	return c.RulesReferenceSecrets || HasSecretPlaceholders(c.HeaderRules)
 }
 
 // SecurityProfileOptions contains mutually exclusive OpenKruise security inputs.
@@ -198,15 +274,17 @@ type SecurityProfileOptions struct {
 }
 
 var (
-	ErrNetworkHeadersWithInlineRules   = errors.New("network header rules conflict with inline security rules")
-	ErrNetworkHeadersWithInlineProfile = errors.New("network header rules conflict with an inline security profile")
-	ErrInlineSecurityRulesWithProfile  = errors.New("inline security rules conflict with an inline security profile")
-	ErrEmptyInlineSecurityRules        = errors.New("inline security rules must not be empty")
-	ErrInvalidInlineSecurityRules      = errors.New("invalid inline security rules")
-	ErrInvalidInlineSecurityProfile    = errors.New("invalid inline security profile")
-	ErrInvalidNetworkAllowOut          = errors.New("invalid allowed destinations")
-	ErrInvalidNetworkDenyOut           = errors.New("invalid denied destinations")
-	ErrInvalidNetworkHeaderRules       = errors.New("invalid network header rules")
+	ErrNetworkHeadersWithInlineRules       = errors.New("network header rules conflict with inline security rules")
+	ErrNetworkHeadersWithInlineProfile     = errors.New("network header rules conflict with an inline security profile")
+	ErrInlineSecurityRulesWithProfile      = errors.New("inline security rules conflict with an inline security profile")
+	ErrEmptyInlineSecurityRules            = errors.New("inline security rules must not be empty")
+	ErrInvalidInlineSecurityRules          = errors.New("invalid inline security rules")
+	ErrInvalidInlineSecurityProfile        = errors.New("invalid inline security profile")
+	ErrInvalidNetworkAllowOut              = errors.New("invalid allowed destinations")
+	ErrInvalidNetworkDenyOut               = errors.New("invalid denied destinations")
+	ErrInvalidNetworkHeaderRules           = errors.New("invalid network header rules")
+	ErrSecretPlaceholderRequiresAnnotation = errors.New("secret placeholders require --e2b-network-annotation")
+	ErrSecretPlaceholderRequiresRecreation = errors.New("secret placeholders require a sandbox delivered with a team-bound e2b-network annotation")
 )
 
 type Builder interface {
@@ -286,6 +364,19 @@ type Infrastructure interface {
 	// namespace) is reported as an ErrorNotFound domain error.
 	GetVolume(ctx context.Context, opts GetVolumeOptions) (*VolumeInfo, error)
 	DeleteVolume(ctx context.Context, opts DeleteVolumeOptions) error
+	// CreateSecret stores one secret and returns the written state. A name conflict
+	// within the team is ErrorConflict and a reached MaxSecrets is ErrorQuotaExceeded.
+	CreateSecret(ctx context.Context, opts CreateSecretOptions) (*SecretInfo, error)
+	// ListSecrets returns the team's secrets from the cache.
+	ListSecrets(ctx context.Context, opts ListSecretsOptions) ([]*SecretInfo, error)
+	// GetSecret resolves a secret by ID or canonical name through the cache. A
+	// secret of another team is reported as ErrorNotFound, the same as a missing
+	// one.
+	GetSecret(ctx context.Context, opts GetSecretOptions) (*SecretInfo, error)
+	// UpdateSecret changes the value and/or metadata of the team's secret and
+	// returns the written state. A value change increments CurrentVersion.
+	UpdateSecret(ctx context.Context, opts UpdateSecretOptions) (*SecretInfo, error)
+	DeleteSecret(ctx context.Context, opts DeleteSecretOptions) error
 }
 
 // Sandbox exposes reads and operations of a bound instance to Manager.

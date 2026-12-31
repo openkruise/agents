@@ -83,11 +83,23 @@ type SandboxManagerOptions struct {
 	EnableVolumeAPI bool
 	// NetworkPolicyAnnotations selects annotation-backed network policy for new SandboxCR sandboxes.
 	NetworkPolicyAnnotations bool
+	// SecretsNamespace is the namespace holding every team's E2B secrets. It
+	// defaults to SystemNamespace and is added to the Secret informer scope
+	// when it differs, so the management API reads what it writes.
+	SecretsNamespace string
+	// MaxSecrets caps the secrets one team may hold; zero selects DefaultMaxSecrets.
+	MaxSecrets int
 }
 
 func InitOptions(opts SandboxManagerOptions) SandboxManagerOptions {
 	if opts.SystemNamespace == "" {
 		opts.SystemNamespace = utils.DefaultSandboxDeployNamespace
+	}
+	if opts.SecretsNamespace == "" {
+		opts.SecretsNamespace = opts.SystemNamespace
+	}
+	if opts.MaxSecrets <= 0 {
+		opts.MaxSecrets = consts.DefaultMaxSecrets
 	}
 	if opts.MaxClaimWorkers <= 0 {
 		opts.MaxClaimWorkers = consts.DefaultClaimWorkers

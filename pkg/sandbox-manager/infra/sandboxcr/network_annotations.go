@@ -33,10 +33,19 @@ import (
 	"github.com/openkruise/agents/pkg/utils/network"
 )
 
+var errSecretPlaceholderRequiresAnnotation = managererrors.WrapError(managererrors.ErrorBadRequest, infra.ErrSecretPlaceholderRequiresAnnotation,
+	"%s", infra.ErrSecretPlaceholderRequiresAnnotation)
+
+var errSecretPlaceholderRequiresRecreation = managererrors.WrapError(managererrors.ErrorBadRequest, infra.ErrSecretPlaceholderRequiresRecreation,
+	"%s", infra.ErrSecretPlaceholderRequiresRecreation)
+
 // networkPolicyAnnotation is the network policy format consumed by Agentio.
 type networkPolicyAnnotation struct {
-	AllowInternetAccess *bool                   `json:"allowInternetAccess,omitempty"`
-	Network             networkAnnotationConfig `json:"network"`
+	AllowInternetAccess *bool `json:"allowInternetAccess,omitempty"`
+	// Team identifies the team whose secrets header placeholders may resolve to.
+	// It is written at delivery and kept across rule updates.
+	Team    string                  `json:"team,omitempty"`
+	Network networkAnnotationConfig `json:"network"`
 }
 
 type networkAnnotationConfig struct {
@@ -76,6 +85,7 @@ func buildNetworkPolicyAnnotation(policy infra.SandboxNetworkConfig) (networkPol
 	}
 	return networkPolicyAnnotation{
 		AllowInternetAccess: policy.AllowInternetAccess,
+		Team:                policy.Team,
 		Network:             networkAnnotationConfig{AllowOut: policy.AllowOut, DenyOut: policy.DenyOut, Rules: rules},
 	}, nil
 }
@@ -129,6 +139,11 @@ func encodeHeaderRules(headers map[string]map[string]string) (string, error) {
 
 func (i *Infra) networkAnnotations(policy infra.SandboxNetworkConfig, security *infra.SecurityProfileOptions) (map[string]string, error) {
 	if !i.networkPolicyAnnotations {
+		// Without the annotation backend nothing substitutes secret references, so
+		// the placeholder text would be sent as a plain header value.
+		if policy.ReferencesSecrets() {
+			return nil, errSecretPlaceholderRequiresAnnotation
+		}
 		if err := validateTrafficPolicyAllowOut(policy.AllowOut); err != nil {
 			return nil, err
 		}
@@ -233,13 +248,28 @@ func (s *Sandbox) updateNetworkPolicyAnnotation(ctx context.Context, policy infr
 	}
 	const key = agentsv1alpha1.AnnotationE2BNetwork
 	return s.updateNetworkAnnotationValue(ctx, key, func(annotations map[string]string) (string, error) {
+		var current networkPolicyAnnotation
+		if err := json.Unmarshal([]byte(annotations[key]), &current); err != nil {
+			return "", fmt.Errorf("decode sandbox network policy: %w", err)
+		}
 		next := annotation
+		// Ownership of secret references is fixed at delivery: keep the recorded
+		// team and never derive it from the updating caller.
+		next.Team = current.Team
 		if policy.HeaderRules == nil {
-			var current networkPolicyAnnotation
-			if err := json.Unmarshal([]byte(annotations[key]), &current); err != nil {
-				return "", fmt.Errorf("decode sandbox network policy: %w", err)
-			}
 			next.Network.Rules = current.Network.Rules
+		} else if policy.ReferencesSecrets() {
+			// Only a request that submits rules is checked: {} keeps the recorded
+			// rules and {"rules":{}} clears them, and neither is re-validated.
+			// Without the annotation backend nothing substitutes the reference, and
+			// a sandbox delivered before teams were recorded has no owner for it; the
+			// data plane must not fall back to another team.
+			if !s.secretPlaceholdersEnabled() {
+				return "", errSecretPlaceholderRequiresAnnotation
+			}
+			if next.Team == "" {
+				return "", errSecretPlaceholderRequiresRecreation
+			}
 		}
 		raw, err := json.Marshal(next)
 		return string(raw), err

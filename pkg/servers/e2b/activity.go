@@ -117,7 +117,10 @@ func (a *requestActivity) wrap(next http.Handler) http.Handler {
 			if id == "" {
 				id = tracing.NewRequestID()
 			}
-			klog.FromContext(r.Context()).V(logs.DebugLogLevel).Info("Rejected E2B request after drain", "path", r.URL.Path, "requestID", id)
+			// Log the matched route pattern rather than the raw path: a client may send
+			// a secret placeholder, which is a credential, in the {secretID} position
+			// (the mux sets Pattern before dispatching).
+			klog.FromContext(r.Context()).V(logs.DebugLogLevel).Info("Rejected E2B request after drain", "path", requestRoute(r), "requestID", id)
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusServiceUnavailable)
 			if err := json.NewEncoder(w).Encode(web.ApiError{Code: http.StatusServiceUnavailable, Message: "sandbox manager is shutting down", RequestID: id}); err != nil {

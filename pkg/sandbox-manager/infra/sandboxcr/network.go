@@ -259,11 +259,29 @@ func (s *Sandbox) createNetworkPolicy(ctx context.Context, netConfig infra.Sandb
 	return s.applyTrafficPolicy(ctx, netConfig, nil, false)
 }
 
+// secretPlaceholdersEnabled reports whether this process delivers
+// annotation-backed network policies, which is what lets the data plane resolve
+// secret references. A handle not obtained through GetSandbox has no Infra and
+// is treated as not enabled.
+func (s *Sandbox) secretPlaceholdersEnabled() bool {
+	return s.boundInfra != nil && s.boundInfra.networkPolicyAnnotations
+}
+
 // UpdateNetworkPolicy uses the backend recorded on the sandbox at delivery.
 func (s *Sandbox) UpdateNetworkPolicy(ctx context.Context, netConfig infra.SandboxNetworkConfig) error {
 	annotations := s.GetAnnotations()
 	if _, annotated := annotations[agentsv1alpha1.AnnotationE2BNetwork]; annotated {
 		return wrapNetworkUpdateError(s.updateNetworkPolicyAnnotation(ctx, netConfig), "Failed to update network")
+	}
+	// A sandbox without the annotation is served by the legacy backend, where
+	// nothing substitutes secret references. With the annotation backend
+	// disabled, recreating the sandbox would not add the annotation either, so
+	// the message points at the switch instead.
+	if netConfig.ReferencesSecrets() {
+		if !s.secretPlaceholdersEnabled() {
+			return errSecretPlaceholderRequiresAnnotation
+		}
+		return errSecretPlaceholderRequiresRecreation
 	}
 	if err := validateTrafficPolicyAllowOut(netConfig.AllowOut); err != nil {
 		return err

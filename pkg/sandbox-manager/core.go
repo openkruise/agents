@@ -92,6 +92,8 @@ func NewSandboxManagerBuilder(opts config.SandboxManagerOptions) *SandboxManager
 			memberlistBindPort:       opts.MemberlistBindPort,
 			bindAddress:              opts.BindAddress,
 			systemNamespace:          opts.SystemNamespace,
+			secretsNamespace:         opts.SecretsNamespace,
+			maxSecrets:               opts.MaxSecrets,
 			enableShortID:            opts.EnableShortSandboxID,
 			shortIDPrefix:            opts.ShortSandboxIDPrefix,
 			primary:                  &primaryState{},
@@ -109,6 +111,7 @@ func (b *SandboxManagerBuilder) WithSandboxInfra() *SandboxManagerBuilder {
 		mgr, health, err := infracache.NewControllerManagerWithHealth(b.opts.RestConfig, infracache.CacheScope{
 			SandboxNamespace:     b.opts.SandboxNamespace,
 			SystemNamespace:      b.opts.SystemNamespace,
+			SecretsNamespace:     b.opts.SecretsNamespace,
 			SandboxLabelSelector: b.opts.SandboxLabelSelector,
 		})
 		if err != nil {
@@ -314,6 +317,8 @@ type SandboxManager struct {
 	routeSource sandboxroute.Source
 
 	systemNamespace   string
+	secretsNamespace  string
+	maxSecrets        int
 	enableShortID     bool
 	shortIDPrefix     string
 	generateSandboxID func() (string, error)

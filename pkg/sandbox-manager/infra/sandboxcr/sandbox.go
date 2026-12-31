@@ -58,7 +58,7 @@ type ModifierFunc = claim.ModifierFunc
 type Sandbox struct {
 	*agentsv1alpha1.Sandbox
 	Cache           cache.Provider
-	boundInfra      *Infra // bound by GetSandbox for scoped token revalidation
+	boundInfra      *Infra // bound by GetSandbox; carries the network backend mode and serves scoped token revalidation
 	storageRegistry storages.VolumeMountProviderRegistry
 	// trafficToken holds the access token response minted for accessing this
 	// sandbox through the sandbox gateway. It is transient and per-operation: set

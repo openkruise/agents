@@ -273,25 +273,36 @@ func TestValidateNetworkDestinations(t *testing.T) {
 }
 
 // TestUpdateSandboxNetwork_InvalidBody verifies that a malformed JSON body
-// results in a 400 Bad Request response.
+// results in a 400 Bad Request response whose message keeps the decoder's
+// reason, which quotes no placeholder.
 func TestUpdateSandboxNetwork_InvalidBody(t *testing.T) {
 	controller, _, teardown := Setup(t)
 	defer teardown()
 	user := adminTestUser()
 
-	// Construct a request with invalid JSON body that cannot be decoded.
-	req, err := http.NewRequest(http.MethodPut,
-		fmt.Sprintf("http://127.0.0.1:%d", TestServerPort),
-		strings.NewReader("invalid json"))
-	require.NoError(t, err)
-	req.SetPathValue("sandboxID", "non-existent--sandbox")
-	req = req.WithContext(context.WithValue(req.Context(), userContextKey, user))
+	for _, tt := range []struct {
+		name string
+		body string
+		want string
+	}{
+		{name: "syntax error", body: "invalid json", want: "invalid character"},
+		{name: "type error names the field", body: `{"rules":"x"}`, want: "rules"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			req, err := http.NewRequest(http.MethodPut,
+				fmt.Sprintf("http://127.0.0.1:%d", TestServerPort),
+				strings.NewReader(tt.body))
+			require.NoError(t, err)
+			req.SetPathValue("sandboxID", "non-existent--sandbox")
+			req = req.WithContext(context.WithValue(req.Context(), userContextKey, user))
 
-	resp, apiErr := controller.UpdateSandboxNetwork(req)
-	require.NotNil(t, apiErr)
-	assert.Equal(t, http.StatusBadRequest, apiErr.Code)
-	assert.Contains(t, apiErr.Message, "Failed to decode request body")
-	_ = resp
+			resp, apiErr := controller.UpdateSandboxNetwork(req)
+			require.NotNil(t, apiErr)
+			assert.Equal(t, http.StatusBadRequest, apiErr.Code)
+			assert.Contains(t, apiErr.Message, tt.want)
+			_ = resp
+		})
+	}
 }
 
 // TestUpdateSandboxNetwork_ValidationError verifies that invalid network
@@ -585,6 +596,7 @@ func TestE2BNetworkWithCommonPolicyBackend(t *testing.T) {
 	require.Nil(t, apiErr)
 	require.Equal(t, infra.SandboxNetworkConfig{
 		AllowOut: []string{"example.com"}, DenyOut: []string{"10.0.0.0/8"}, AllowInternetAccess: ptr.To(false),
+		Team: models.AdminTeamName,
 	}, backend.sandbox.policy)
 	require.NotNil(t, backend.network)
 	require.Equal(t, backend.sandbox.policy, *backend.network)
@@ -725,7 +737,7 @@ func TestE2BNetworkAnnotationLifecycle(t *testing.T) {
 
 	sandbox := GetSandbox(t, id, c)
 	initial := sandbox.Annotations[agentsv1alpha1.AnnotationE2BNetwork]
-	require.JSONEq(t, fmt.Sprintf(`{"network":{
+	require.JSONEq(t, fmt.Sprintf(`{"team":"admin","network":{
 		"allowOut":["192.0.2.10","*.example.com",%q,%q],
 		"rules":{"api.example.com":[{"transform":{"headers":{"x-test":"initial"}}}]}
 	}}`, maxLengthDomain, "*."+maxLengthDomain), initial)
@@ -776,7 +788,7 @@ func TestE2BNetworkAnnotationLifecycle(t *testing.T) {
 	require.Equal(t, http.StatusNoContent, updated.Code)
 
 	sandbox = GetSandbox(t, id, c)
-	require.JSONEq(t, `{"network":{"allowOut":["192.0.2.11","api.example.com","*.example.net"],"denyOut":["10.0.0.0/8","2001:db8::/32"],"rules":{"api.example.com":[{"transform":{"headers":{"x-test":"initial"}}}]}}}`, sandbox.Annotations[agentsv1alpha1.AnnotationE2BNetwork])
+	require.JSONEq(t, `{"team":"admin","network":{"allowOut":["192.0.2.11","api.example.com","*.example.net"],"denyOut":["10.0.0.0/8","2001:db8::/32"],"rules":{"api.example.com":[{"transform":{"headers":{"x-test":"initial"}}}]}}}`, sandbox.Annotations[agentsv1alpha1.AnnotationE2BNetwork])
 	described, apiErr := controller.DescribeSandbox(NewRequest(t, nil, nil, params, user))
 	require.Nil(t, apiErr)
 	require.Equal(t, &models.SandboxNetworkConfig{
@@ -790,13 +802,14 @@ func TestE2BNetworkAnnotationLifecycle(t *testing.T) {
 		}, params, user))
 		require.Nil(t, apiErr)
 		sandbox := GetSandbox(t, id, c)
-		require.JSONEq(t, fmt.Sprintf(`{"allowInternetAccess":%t,"network":{"allowOut":["192.0.2.11"],"rules":{"api.example.com":[{"transform":{"headers":{"x-test":"initial"}}}]}}}`, allowInternetAccess), sandbox.Annotations[agentsv1alpha1.AnnotationE2BNetwork])
+		// An update keeps the team recorded at delivery.
+		require.JSONEq(t, fmt.Sprintf(`{"team":"admin","allowInternetAccess":%t,"network":{"allowOut":["192.0.2.11"],"rules":{"api.example.com":[{"transform":{"headers":{"x-test":"initial"}}}]}}}`, allowInternetAccess), sandbox.Annotations[agentsv1alpha1.AnnotationE2BNetwork])
 	}
 
 	_, apiErr = controller.UpdateSandboxNetwork(NewRequest(t, nil, json.RawMessage(`{"rules":{}}`), params, user))
 	require.Nil(t, apiErr)
 	sandbox = GetSandbox(t, id, c)
-	require.JSONEq(t, `{"network":{}}`, sandbox.Annotations[agentsv1alpha1.AnnotationE2BNetwork])
+	require.JSONEq(t, `{"network":{},"team":"admin"}`, sandbox.Annotations[agentsv1alpha1.AnnotationE2BNetwork])
 	require.Equal(t, legacyRules, sandbox.Annotations[agentsv1alpha1.AnnotationSecurityRules])
 	described, apiErr = controller.DescribeSandbox(NewRequest(t, nil, nil, params, user))
 	require.Nil(t, apiErr)
@@ -878,7 +891,7 @@ func TestE2BSecurityProfileNetwork(t *testing.T) {
 			if networkAnnotation {
 				require.Empty(t, policies.Items)
 				require.Equal(t, agentsv1alpha1.True, sandbox.Labels[agentsv1alpha1.LabelAllowInternetAccess])
-				require.JSONEq(t, `{"allowInternetAccess":false,"network":{"allowOut":["api.example.com"],"denyOut":["10.0.0.0/8"],"rules":{"api.example.com":[{"transform":{"headers":{"x-test":"initial"}}}]}}}`, sandbox.Annotations[agentsv1alpha1.AnnotationE2BNetwork])
+				require.JSONEq(t, `{"allowInternetAccess":false,"network":{"allowOut":["api.example.com"],"denyOut":["10.0.0.0/8"],"rules":{"api.example.com":[{"transform":{"headers":{"x-test":"initial"}}}]}},"team":"admin"}`, sandbox.Annotations[agentsv1alpha1.AnnotationE2BNetwork])
 			} else {
 				require.Len(t, policies.Items, 1)
 				require.Equal(t, agentsv1alpha1.False, sandbox.Labels[agentsv1alpha1.LabelAllowInternetAccess])
@@ -890,7 +903,7 @@ func TestE2BSecurityProfileNetwork(t *testing.T) {
 			if networkAnnotation {
 				require.Nil(t, apiErr)
 				require.Equal(t, http.StatusNoContent, resp.Code)
-				require.JSONEq(t, `{"network":{"allowOut":["192.0.2.0/24"],"rules":{"api.example.com":[{"transform":{"headers":{"x-test":"updated"}}}]}}}`, GetSandbox(t, id, c).Annotations[agentsv1alpha1.AnnotationE2BNetwork])
+				require.JSONEq(t, `{"team":"admin","network":{"allowOut":["192.0.2.0/24"],"rules":{"api.example.com":[{"transform":{"headers":{"x-test":"updated"}}}]}}}`, GetSandbox(t, id, c).Annotations[agentsv1alpha1.AnnotationE2BNetwork])
 			} else {
 				require.NotNil(t, apiErr)
 				require.Equal(t, http.StatusBadRequest, apiErr.Code)

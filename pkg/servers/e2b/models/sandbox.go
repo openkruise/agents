@@ -161,7 +161,10 @@ type NewSandboxRequestExtension struct {
 	Name                         string
 	GenerateName                 string
 	NetworkHeaderRules           map[string]map[string]string
-	SecurityProfile              *string
+	// NetworkHeaderRulesReferenceSecrets reports that the submitted rules
+	// referenced a secret even though merging left no reference behind.
+	NetworkHeaderRulesReferenceSecrets bool
+	SecurityProfile                    *string
 	// SecurityRules holds the legacy inline rules JSON from metadata.
 	SecurityRules *string
 }

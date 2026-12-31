@@ -39,6 +39,11 @@ rules:
   - apiGroups: [ "coordination.k8s.io" ]
     resources: [ "leases" ]
     verbs: [ "get", "list", "watch", "create", "update" ]
+  # Startup check: sandbox-manager verifies at startup that it may write the
+  # Secret objects holding E2B secrets in --e2b-secrets-namespace.
+  - apiGroups: [ "authorization.k8s.io" ]
+    resources: [ "selfsubjectaccessreviews" ]
+    verbs: [ "create" ]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -54,6 +59,25 @@ rules:
     resourceNames:
       - e2b-key-store
     verbs: [ "get", "list", "watch", "update", "patch" ]
+---
+# E2B Secrets (/secrets API) are stored one Secret per entry in the namespace
+# given by --e2b-secrets-namespace (default: sandbox-system). Object names are
+# derived at creation time, so RBAC cannot scope the grant to a name prefix.
+# When --e2b-secrets-namespace points elsewhere, create this Role and RoleBinding
+# in that namespace instead. sandbox-manager checks the grant at startup and
+# refuses to start when it is missing.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: sandbox-manager-e2b-secrets
+  namespace: sandbox-system
+  labels:
+    component: sandbox-manager
+    app.kubernetes.io/name: sandbox-manager
+rules:
+  - apiGroups: [ "" ]
+    resources: [ "secrets" ]
+    verbs: [ "create", "update", "patch", "delete" ]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -83,6 +107,23 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
   name: sandbox-manager-secrets
+subjects:
+  - kind: ServiceAccount
+    name: sandbox-manager
+    namespace: sandbox-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: sandbox-manager-e2b-secrets
+  namespace: sandbox-system
+  labels:
+    component: sandbox-manager
+    app.kubernetes.io/name: sandbox-manager
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: sandbox-manager-e2b-secrets
 subjects:
   - kind: ServiceAccount
     name: sandbox-manager

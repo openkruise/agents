@@ -74,6 +74,17 @@ func (sc *Controller) registerRoutes() {
 	registerE2BRoute(sc, http.MethodGet, "/templates/aliases/{alias}", sc.GetTemplateAlias, sc.CheckBusinessReady, sc.CheckApiKey)
 	registerE2BRoute(sc, http.MethodGet, "/browser/{sandboxID}/json/version", sc.BrowserUse, sc.CheckBusinessReady, sc.CheckApiKey)
 
+	// Secrets management endpoints, opt-in via --e2b-enable-secrets-api. The
+	// path carries the secret ID and the body carries the value, so neither may
+	// reach logs and responses must stay out of caches.
+	if sc.enableSecretsAPI {
+		registerSecretRoute(sc, http.MethodPost, "/secrets", sc.CreateSecret, sc.CheckBusinessReady, sc.CheckApiKey)
+		registerSecretRoute(sc, http.MethodGet, "/secrets", sc.ListSecrets, sc.CheckBusinessReady, sc.CheckApiKey)
+		registerSecretRoute(sc, http.MethodGet, "/secrets/{secretID}", sc.GetSecret, sc.CheckBusinessReady, sc.CheckApiKey)
+		registerSecretRoute(sc, http.MethodPost, "/secrets/{secretID}", sc.UpdateSecret, sc.CheckBusinessReady, sc.CheckApiKey)
+		registerSecretRoute(sc, http.MethodDelete, "/secrets/{secretID}", sc.DeleteSecret, sc.CheckBusinessReady, sc.CheckApiKey)
+	}
+
 	// Volume management endpoints, opt-in via --e2b-enable-volume-api.
 	if sc.enableVolumeAPI {
 		registerE2BRoute(sc, http.MethodPost, "/volumes", sc.CreateVolume, sc.CheckBusinessReady, sc.CheckApiKey)
@@ -96,11 +107,37 @@ func (sc *Controller) handleBusiness(pattern string, handler http.Handler) {
 	sc.mux.Handle(pattern, sc.activity.wrap(handler))
 }
 
+func requestRoute(r *http.Request) string {
+	if r.Pattern != "" {
+		return r.Pattern
+	}
+	return r.URL.Path
+}
+
+// noStore keeps every response of the wrapped handler, including error bodies,
+// out of caches. It wraps the activity wrapper so drain rejections are covered
+// as well.
+func noStore(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		next.ServeHTTP(w, r)
+	})
+}
+
 func registerE2BRoute[T any](sc *Controller, method, path string, handler web.Handler[T], middlewares ...web.MiddleWare) {
 	// Native E2B API
 	web.RegisterRoute(sc.handleBusiness, method, path, handler, middlewares...)
 	// Customized E2B API
 	web.RegisterRoute(sc.handleBusiness, method, adapters.CustomPrefix+"/api"+path, handler, middlewares...)
+}
+
+func registerSecretRoute[T any](sc *Controller, method, path string, handler web.Handler[T], middlewares ...web.MiddleWare) {
+	handle := func(pattern string, h http.Handler) {
+		sc.mux.Handle(pattern, noStore(sc.activity.wrap(h)))
+	}
+	hidePath := web.RouteOptions{HideRawPath: true}
+	web.RegisterRouteWithOptions(handle, method, path, handler, hidePath, middlewares...)
+	web.RegisterRouteWithOptions(handle, method, adapters.CustomPrefix+"/api"+path, handler, hidePath, middlewares...)
 }
 
 // CheckBusinessReady rejects requests before authentication, including in auth-disabled mode.

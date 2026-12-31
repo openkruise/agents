@@ -56,11 +56,22 @@ func (r *ApiError) Error() string {
 	return string(j)
 }
 
+// RouteOptions carries per-route framework behavior.
+type RouteOptions struct {
+	// HideRawPath keeps the request URL path out of logs, which then name the
+	// route pattern. For routes whose path carries a sensitive identifier.
+	HideRawPath bool
+}
+
 // RegisterRoute registers the path with and without a trailing slash. The
 // trailing-slash alias uses {$} so it matches only the exact path: a plain
 // subtree registration would let any deeper path (e.g. POST /volumes/connect
 // under POST /volumes/) fall through to this handler.
 func RegisterRoute[T any](handle func(string, http.Handler), method, path string, handler Handler[T], middlewares ...MiddleWare) {
+	RegisterRouteWithOptions(handle, method, path, handler, RouteOptions{}, middlewares...)
+}
+
+func RegisterRouteWithOptions[T any](handle func(string, http.Handler), method, path string, handler Handler[T], opts RouteOptions, middlewares ...MiddleWare) {
 	pattern := fmt.Sprintf("%s %s", method, path)
 	if len(pattern) > 1 && pattern[len(pattern)-1] == '/' {
 		pattern = pattern[:len(pattern)-1]
@@ -166,12 +177,18 @@ func RegisterRoute[T any](handle func(string, http.Handler), method, path string
 		}
 		start := time.Now()
 		log.V(logs.DebugLogLevel).Info("start handling request", "pattern", pattern)
+		// Access logs name the raw path unless the route hides it: a path segment
+		// may be a sensitive identifier that must not reach logs.
+		logPath := r.URL.Path
+		if opts.HideRawPath {
+			logPath = pattern
+		}
 		resp, err := handler(r.WithContext(ctx))
 		if err != nil {
-			log.Error(err, "API Error", "path", r.URL.Path, "cost", time.Since(start))
+			log.Error(err, "API Error", "path", logPath, "cost", time.Since(start))
 			safeWriteJson(ctx, w, err.Code, http.StatusInternalServerError, err, err.Headers, requestID)
 		} else {
-			log.Info("API Success", "path", r.URL.Path, "cost", time.Since(start))
+			log.Info("API Success", "path", logPath, "cost", time.Since(start))
 			emptyBody = resp.EmptyBody
 			safeWriteJson(ctx, w, resp.Code, http.StatusOK, resp.Body, resp.Headers, requestID)
 		}

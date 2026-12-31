@@ -1096,6 +1096,9 @@ func TestBuildCacheConfig(t *testing.T) {
 		wantCustomNs    string // expected namespace for custom resources (empty means no filter)
 		wantCustomLabel string // expected label selector string (empty means no filter)
 		wantSystemNs    string // expected namespace for system resources (empty means no entry)
+		// wantSecretNamespaces lists the Secret informer namespaces; nil means
+		// the system namespace only. ConfigMap always stays on the system namespace.
+		wantSecretNamespaces []string
 	}{
 		{
 			name:            "empty options - only custom resources and cluster-scoped resources",
@@ -1207,6 +1210,36 @@ func TestBuildCacheConfig(t *testing.T) {
 			wantCustomNs:    "",
 			wantSystemNs:    "",
 		},
+		{
+			name: "SecretsNamespace adds a second namespace to the Secret informer only",
+			opts: cache.CacheScope{
+				SystemNamespace:  "sandbox-system",
+				SecretsNamespace: "sandbox-secrets",
+			},
+			wantErr:              false,
+			wantCustom:           5,
+			wantSystem:           2,
+			wantPV:               2,
+			wantCustomNs:         "",
+			wantCustomLabel:      "",
+			wantSystemNs:         "sandbox-system",
+			wantSecretNamespaces: []string{"sandbox-system", "sandbox-secrets"},
+		},
+		{
+			name: "SecretsNamespace equal to SystemNamespace keeps a single Secret namespace",
+			opts: cache.CacheScope{
+				SystemNamespace:  "sandbox-system",
+				SecretsNamespace: "sandbox-system",
+			},
+			wantErr:              false,
+			wantCustom:           5,
+			wantSystem:           2,
+			wantPV:               2,
+			wantCustomNs:         "",
+			wantCustomLabel:      "",
+			wantSystemNs:         "sandbox-system",
+			wantSecretNamespaces: []string{"sandbox-system"},
+		},
 	}
 
 	for _, tt := range tests {
@@ -1269,13 +1302,26 @@ func TestBuildCacheConfig(t *testing.T) {
 
 			// Verify system namespace resources (Secret, ConfigMap)
 			if tt.wantSystemNs != "" {
-				for _, obj := range []ctrlclient.Object{&corev1.Secret{}, &corev1.ConfigMap{}} {
+				checks := []struct {
+					obj  ctrlclient.Object
+					want []string
+				}{
+					{&corev1.ConfigMap{}, []string{tt.wantSystemNs}},
+					{&corev1.Secret{}, tt.wantSecretNamespaces},
+				}
+				for _, check := range checks {
+					if check.want == nil {
+						check.want = []string{tt.wantSystemNs}
+					}
+					obj, want := check.obj, check.want
 					cfg, ok := getConfigByType(byObject, obj)
 					require.True(t, ok, "missing config for %T", obj)
 					require.NotNil(t, cfg.Namespaces, "Namespaces should be set for %T", obj)
-					assert.Len(t, cfg.Namespaces, 1, "Namespaces should have exactly one entry for %T", obj)
-					_, nsOk := cfg.Namespaces[tt.wantSystemNs]
-					assert.True(t, nsOk, "namespace %s should be in Namespaces for %T", tt.wantSystemNs, obj)
+					assert.Len(t, cfg.Namespaces, len(want), "Namespaces of %T", obj)
+					for _, ns := range want {
+						_, nsOk := cfg.Namespaces[ns]
+						assert.True(t, nsOk, "namespace %s should be in Namespaces for %T", ns, obj)
+					}
 					assert.Nil(t, cfg.UnsafeDisableDeepCopy, "UnsafeDisableDeepCopy should be nil for %T (handled by DefaultUnsafeDisableDeepCopy)", obj)
 				}
 			} else {

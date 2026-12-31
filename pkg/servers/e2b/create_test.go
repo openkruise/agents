@@ -405,7 +405,8 @@ func TestCreateSandboxWithClone_Naming(t *testing.T) {
 			Metadata:            map[string]string{securityProfileMetadataKey: profile},
 		}, nil, user))
 		require.Nil(t, apiErr)
-		require.JSONEq(t, `{"allowInternetAccess":false,"network":{}}`, capturedNetwork)
+		// The annotation records the owning team alongside the network policy.
+		require.JSONEq(t, `{"allowInternetAccess":false,"network":{},"team":"team-a"}`, capturedNetwork)
 		require.JSONEq(t, profile, capturedProfile)
 	})
 }
@@ -437,6 +438,11 @@ func TestCreateSandbox_SecurityProfile(t *testing.T) {
 		{name: "profile alone", profile: validProfile},
 		{name: "profile audit", profile: `{"audit":[{"name":"requests","webhook":{"url":"https://audit.example.com/events"}}]}`, wantMessage: "audit is not supported"},
 		{name: "inputs only", profile: `{"inputs":[{"name":"settings","inline":{"region":"west"}}]}`},
+		{name: "placeholder in inputs", profile: `{"inputs":[{"name":"settings","inline":{"token":"${e2b.secrets.db}"}}]}`, wantMessage: "profile: secret placeholders are only supported in network.rules"},
+		// \u0024 decodes to "$", so the check must run on the decoded profile.
+		{name: "escaped placeholder in inputs", profile: `{"inputs":[{"name":"settings","inline":{"token":"\u0024{e2b.secrets.db}"}}]}`, wantMessage: "profile: secret placeholders are only supported in network.rules"},
+		// The decoder reports an unknown key by name; the name must not echo.
+		{name: "placeholder as a profile field name", profile: `{"${e2b.secrets.db}":"v"}`, wantMessage: "invalid profile: placeholder text is not allowed in field names"},
 		{name: "ConfigMap input", profile: `{"inputs":[{"name":"settings","configMap":{"name":"settings","namespace":"platform"}}]}`, wantMessage: "inputs[0].configMap is not supported"},
 		{name: "invalid input name", profile: `{"inputs":[{"name":"BAD_NAME","inline":{"region":"west"}}]}`, wantMessage: "inputs[0].name"},
 		{name: "missing input source", profile: `{"inputs":[{"name":"settings"}]}`, wantMessage: "inputs[0].inline"},
@@ -534,17 +540,25 @@ func TestParseCreateSandboxRequest(t *testing.T) {
 	})
 
 	t.Run("invalid extension", func(t *testing.T) {
-		body := `{
-			"templateID":"t1",
-			"metadata":{
-				"` + models.ExtensionKeyClaimWithCPULimit + `":"bad"
-			}
-		}`
-		req := httptest.NewRequest(http.MethodPost, "/sandboxes", strings.NewReader(body))
-		_, apiErr := ctrl.parseCreateSandboxRequest(req)
-		require.NotNil(t, apiErr)
-		assert.Equal(t, http.StatusBadRequest, apiErr.Code)
-		assert.Contains(t, apiErr.Message, "Bad extension param")
+		for _, tt := range []struct {
+			name        string
+			value       string
+			wantMessage string
+		}{
+			// The parser quotes the value, so a placeholder must not reach the message.
+			{name: "reason is kept", value: "bad", wantMessage: "Bad extension param: invalid quantity for"},
+			{name: "placeholder is not echoed", value: "${e2b.secrets.token}", wantMessage: "Bad extension param: invalid extension value"},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				body := `{"templateID":"t1","metadata":{"` + models.ExtensionKeyClaimWithCPULimit + `":"` + tt.value + `"}}`
+				req := httptest.NewRequest(http.MethodPost, "/sandboxes", strings.NewReader(body))
+				_, apiErr := ctrl.parseCreateSandboxRequest(req)
+				require.NotNil(t, apiErr)
+				assert.Equal(t, http.StatusBadRequest, apiErr.Code)
+				assert.Contains(t, apiErr.Message, tt.wantMessage)
+				assert.NotContains(t, apiErr.Message, "e2b.secrets")
+			})
+		}
 	})
 
 	t.Run("unqualified metadata key", func(t *testing.T) {

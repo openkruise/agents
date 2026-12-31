@@ -378,7 +378,7 @@ func TestCreateSandbox_SecurityRules(t *testing.T) {
 // creation path.
 func TestResolveSecurityRulesUpdate(t *testing.T) {
 	t.Run("absent rules keep the existing chain", func(t *testing.T) {
-		got, err := resolveSecurityRulesUpdate(&models.SandboxNetworkUpdateConfig{
+		got, _, err := resolveSecurityRulesUpdate(&models.SandboxNetworkUpdateConfig{
 			AllowOut: []string{"1.2.3.4"},
 		})
 		require.NoError(t, err)
@@ -386,7 +386,7 @@ func TestResolveSecurityRulesUpdate(t *testing.T) {
 	})
 
 	t.Run("top-level maskRequestHost rejected", func(t *testing.T) {
-		_, err := resolveSecurityRulesUpdate(&models.SandboxNetworkUpdateConfig{
+		_, _, err := resolveSecurityRulesUpdate(&models.SandboxNetworkUpdateConfig{
 			MaskRequestHost: ptrString("masked.example.com"),
 		})
 		require.Error(t, err)
@@ -394,7 +394,7 @@ func TestResolveSecurityRulesUpdate(t *testing.T) {
 	})
 
 	t.Run("top-level egressProxy rejected", func(t *testing.T) {
-		_, err := resolveSecurityRulesUpdate(&models.SandboxNetworkUpdateConfig{
+		_, _, err := resolveSecurityRulesUpdate(&models.SandboxNetworkUpdateConfig{
 			EgressProxy: json.RawMessage(`{"address":"http://proxy:8080"}`),
 		})
 		require.Error(t, err)
@@ -402,7 +402,7 @@ func TestResolveSecurityRulesUpdate(t *testing.T) {
 	})
 
 	t.Run("explicit empty object clears the chain", func(t *testing.T) {
-		got, err := resolveSecurityRulesUpdate(&models.SandboxNetworkUpdateConfig{
+		got, _, err := resolveSecurityRulesUpdate(&models.SandboxNetworkUpdateConfig{
 			Rules: map[string][]models.SandboxNetworkRule{},
 		})
 		require.NoError(t, err)
@@ -411,7 +411,7 @@ func TestResolveSecurityRulesUpdate(t *testing.T) {
 	})
 
 	t.Run("rules without effective transform clear the chain", func(t *testing.T) {
-		got, err := resolveSecurityRulesUpdate(&models.SandboxNetworkUpdateConfig{
+		got, _, err := resolveSecurityRulesUpdate(&models.SandboxNetworkUpdateConfig{
 			Rules: map[string][]models.SandboxNetworkRule{"api.example.com": {{}}},
 		})
 		require.NoError(t, err)
@@ -420,7 +420,7 @@ func TestResolveSecurityRulesUpdate(t *testing.T) {
 	})
 
 	t.Run("open-egress replacement without allowOut accepted", func(t *testing.T) {
-		got, err := resolveSecurityRulesUpdate(&models.SandboxNetworkUpdateConfig{
+		got, _, err := resolveSecurityRulesUpdate(&models.SandboxNetworkUpdateConfig{
 			Rules: map[string][]models.SandboxNetworkRule{
 				"api.example.com": {{Transform: &models.SandboxNetworkTransform{
 					Headers: map[string]string{"X-A": "1"},
@@ -433,7 +433,7 @@ func TestResolveSecurityRulesUpdate(t *testing.T) {
 	})
 
 	t.Run("replacement domain absent from the update's allowOut accepted", func(t *testing.T) {
-		got, err := resolveSecurityRulesUpdate(&models.SandboxNetworkUpdateConfig{
+		got, _, err := resolveSecurityRulesUpdate(&models.SandboxNetworkUpdateConfig{
 			AllowOut: []string{"api.other.com"},
 			Rules: map[string][]models.SandboxNetworkRule{
 				"api.example.com": {{Transform: &models.SandboxNetworkTransform{
@@ -447,7 +447,7 @@ func TestResolveSecurityRulesUpdate(t *testing.T) {
 	})
 
 	t.Run("valid replacement produces the normalized chain", func(t *testing.T) {
-		got, err := resolveSecurityRulesUpdate(&models.SandboxNetworkUpdateConfig{
+		got, _, err := resolveSecurityRulesUpdate(&models.SandboxNetworkUpdateConfig{
 			AllowOut: []string{"api.example.com"},
 			Rules: map[string][]models.SandboxNetworkRule{
 				"api.example.com": {{Transform: &models.SandboxNetworkTransform{

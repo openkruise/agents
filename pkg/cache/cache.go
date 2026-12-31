@@ -20,6 +20,7 @@ import (
 	"context"
 	stderrors "errors"
 	"fmt"
+	"maps"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -59,6 +60,9 @@ type CacheScope struct {
 	SandboxNamespace string
 	// SystemNamespace scopes the Secret/ConfigMap informers; empty disables them.
 	SystemNamespace string
+	// SecretsNamespace adds a second namespace to the Secret informer when E2B
+	// secrets are stored outside SystemNamespace. Empty keeps the default scope.
+	SecretsNamespace string
 	// SandboxLabelSelector is an optional label selector applied to the
 	// Sandbox-family CR informers.
 	SandboxLabelSelector string
@@ -152,8 +156,9 @@ func (c *Cache) WithVolumeInformers() *Cache {
 
 // BuildCacheConfig returns the per-object informer filter map: Sandbox-family CRs and
 // PVCs are scoped to scope.SandboxNamespace plus an optional label selector
-// (TrafficPolicy only when its CRD is discovered), Secret and ConfigMap to
-// scope.SystemNamespace (empty disables them), sandbox Pods to the created-by selector,
+// (TrafficPolicy only when its CRD is discovered), ConfigMap to
+// scope.SystemNamespace, Secret to scope.SystemNamespace plus the optional
+// scope.SecretsNamespace (an empty SystemNamespace disables both), sandbox Pods to the created-by selector,
 // while PV and StorageClass are cluster-scoped. It is shared by newControllerManager
 // and cachetest.NewTestCache so tests see the same filtering as production.
 func BuildCacheConfig(scope CacheScope) (map[ctrlclient.Object]ctrlcache.ByObject, error) {
@@ -201,7 +206,12 @@ func BuildCacheConfig(scope CacheScope) (map[ctrlclient.Object]ctrlcache.ByObjec
 				scope.SystemNamespace: {},
 			},
 		}
-		byObject[&corev1.Secret{}] = sysNsConfig
+		secretConfig := sysNsConfig
+		if scope.SecretsNamespace != "" && scope.SecretsNamespace != scope.SystemNamespace {
+			secretConfig.Namespaces = maps.Clone(sysNsConfig.Namespaces)
+			secretConfig.Namespaces[scope.SecretsNamespace] = ctrlcache.Config{}
+		}
+		byObject[&corev1.Secret{}] = secretConfig
 		byObject[&corev1.ConfigMap{}] = sysNsConfig
 	}
 

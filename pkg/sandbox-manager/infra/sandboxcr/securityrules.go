@@ -17,9 +17,11 @@ limitations under the License.
 package sandboxcr
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"reflect"
@@ -55,6 +57,19 @@ var httpMethods = map[string]struct{}{
 // schemePattern is the CRD RuleMatch.Schemes item pattern.
 var schemePattern = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9+\-.]*$`)
 
+// errPlaceholderInFieldName replaces a decode error that would echo a
+// placeholder: the decoder reports an unknown key by name.
+var errPlaceholderInFieldName = errors.New("placeholder text is not allowed in field names")
+
+// redactDecodeError hides a decode error whose text carries a placeholder.
+// It runs before any error message can reach the response or the log.
+func redactDecodeError(err error) error {
+	if strings.Contains(err.Error(), infra.SecretPlaceholderPrefix) {
+		return errPlaceholderInFieldName
+	}
+	return err
+}
+
 // parseInlineSecurityRules decodes a single JSON array of native rules and rejects unknown fields.
 func parseInlineSecurityRules(raw string) ([]agentsv1alpha1.SecurityRule, error) {
 	if strings.TrimSpace(raw) == "" {
@@ -64,7 +79,7 @@ func parseInlineSecurityRules(raw string) ([]agentsv1alpha1.SecurityRule, error)
 	dec.DisallowUnknownFields()
 	var rules []agentsv1alpha1.SecurityRule
 	if err := dec.Decode(&rules); err != nil {
-		return nil, fmt.Errorf("not a valid security-rules JSON array: %w", err)
+		return nil, fmt.Errorf("not a valid security-rules JSON array: %w", redactDecodeError(err))
 	}
 	if _, err := dec.Token(); err != io.EOF {
 		return nil, fmt.Errorf("must contain exactly one security-rules JSON array value")
@@ -72,7 +87,28 @@ func parseInlineSecurityRules(raw string) ([]agentsv1alpha1.SecurityRule, error)
 	if len(rules) == 0 {
 		return nil, fmt.Errorf("must contain at least one security rule")
 	}
+	if err := rejectInlineSecretPlaceholders("security-rules", rules); err != nil {
+		return nil, err
+	}
 	return rules, nil
+}
+
+// rejectInlineSecretPlaceholders refuses secret references anywhere in inline
+// rules. The data plane substitutes them only in network header rules; an
+// inline rule is applied as written, so a reference would reach the destination
+// as text. Running before the field validators keeps their input-echoing
+// messages from exposing a randomized placeholder, which is a credential.
+func rejectInlineSecretPlaceholders(field string, rules []agentsv1alpha1.SecurityRule) error {
+	for i := range rules {
+		raw, err := json.Marshal(rules[i])
+		if err != nil {
+			return fmt.Errorf("%s[%d]: failed to encode rule for validation", field, i)
+		}
+		if bytes.Contains(raw, []byte(infra.SecretPlaceholderPrefix)) {
+			return fmt.Errorf("%s[%d]: secret placeholders are only supported in network.rules", field, i)
+		}
+	}
+	return nil
 }
 
 // securityRuleNameForDomain derives a deterministic rule name from a domain.

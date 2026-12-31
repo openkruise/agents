@@ -48,6 +48,31 @@ func TestValidateE2BTimeoutFlags(t *testing.T) {
 	}
 }
 
+func TestValidateE2BSecretsFlags(t *testing.T) {
+	cases := []struct {
+		name        string
+		maxSecrets  int
+		expectError string
+	}{
+		{name: "ok-default", maxSecrets: 50, expectError: ""},
+		{name: "ok-one", maxSecrets: 1, expectError: ""},
+		{name: "zero", maxSecrets: 0, expectError: "--e2b-max-secrets must be greater than 0, got 0"},
+		{name: "negative", maxSecrets: -1, expectError: "--e2b-max-secrets must be greater than 0, got -1"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateE2BSecretsFlags(tc.maxSecrets)
+			if tc.expectError == "" {
+				require.NoError(t, err)
+			} else {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tc.expectError)
+			}
+		})
+	}
+}
+
 func TestValidateListenerPorts(t *testing.T) {
 	cases := []struct {
 		name                string
