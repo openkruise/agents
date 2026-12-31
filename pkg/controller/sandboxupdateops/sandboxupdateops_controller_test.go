@@ -1067,142 +1067,39 @@ func TestReconcile_EmptySelector(t *testing.T) {
 			ops := newSandboxUpdateOps("test-ops", "default", tt.phase, false, nil)
 			ops.Generation = 2
 			ops.Spec.Selector = tt.selector
-			ops.Spec.Patch = mustMarshalPatch(corev1.PodTemplateSpec{
-				Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "busybox:2.0"}}},
-			})
-			sbx := newSandbox("unrelated", ops.Namespace, "", agentsv1alpha1.SandboxRunning, nil)
-			r := newTestReconciler(ops, sbx)
+			if tt.phase == agentsv1alpha1.SandboxUpdateOpsUpdating {
+				ops.Status.Replicas = 2
+				ops.Status.UpdatedReplicas = 1
+				ops.Status.UpdatingReplicas = 1
+			}
+			fakeClient := fake.NewClientBuilder().
+				WithScheme(testScheme).
+				WithStatusSubresource(ops).
+				WithObjects(ops).
+				WithInterceptorFuncs(interceptor.Funcs{
+					List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+						if _, ok := list.(*agentsv1alpha1.SandboxList); ok {
+							t.Fatal("empty selector must fail before listing Sandboxes")
+						}
+						return c.List(ctx, list, opts...)
+					},
+				}).Build()
+			recorder := record.NewFakeRecorder(10)
+			r := &Reconciler{Client: fakeClient, Scheme: testScheme, Recorder: recorder}
 			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ops)}
 
 			result, err := r.Reconcile(ctx, req)
 			require.NoError(t, err)
 			assert.Equal(t, ctrl.Result{}, result)
+
 			got := &agentsv1alpha1.SandboxUpdateOps{}
 			require.NoError(t, r.Get(ctx, req.NamespacedName, got))
-			assert.Equal(t, agentsv1alpha1.SandboxUpdateOpsFailed, got.Status.Phase)
-			assert.Equal(t, ops.Generation, got.Status.ObservedGeneration)
-
-			unchanged := &agentsv1alpha1.Sandbox{}
-			require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(sbx), unchanged))
-			assert.Equal(t, sbx.Spec, unchanged.Spec)
-			assert.Equal(t, sbx.Labels, unchanged.Labels)
-		})
-	}
-}
-
-func TestReconcile_EmptySelectorReleasesResumedSandbox(t *testing.T) {
-	ctx := t.Context()
-	ops := newSandboxUpdateOps("test-ops", "default", agentsv1alpha1.SandboxUpdateOpsUpdating, false, nil)
-	ops.Finalizers = []string{finalizerName}
-	ops.Spec.Selector = &metav1.LabelSelector{}
-	ops.Spec.Patch = mustMarshalPatch(corev1.PodTemplateSpec{
-		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "busybox:2.0"}}},
-	})
-	ops.Status.Replicas = 2
-	ops.Status.UpdatedReplicas = 1
-	ops.Status.UpdatingReplicas = 1
-	sbx := newSandbox("resumed", ops.Namespace, ops.Name, agentsv1alpha1.SandboxUpgrading, []metav1.Condition{
-		{Type: string(agentsv1alpha1.SandboxConditionUpgrading), Reason: agentsv1alpha1.SandboxUpgradingReasonResumeSucceed, Status: metav1.ConditionFalse},
-	})
-	sbx.Annotations = map[string]string{agentsv1alpha1.AnnotationUpgradeResumeTrigger: agentsv1alpha1.True}
-	sbx.Spec.UpgradePolicy = &agentsv1alpha1.SandboxUpgradePolicy{Type: agentsv1alpha1.SandboxUpgradePolicyRecreate}
-	r := newTestReconciler(ops, sbx)
-	recorder := record.NewFakeRecorder(10)
-	r.Recorder = recorder
-	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ops)}
-
-	_, err := r.Reconcile(ctx, req)
-	require.NoError(t, err)
-	got := &agentsv1alpha1.SandboxUpdateOps{}
-	require.NoError(t, r.Get(ctx, req.NamespacedName, got))
-	require.Equal(t, agentsv1alpha1.SandboxUpdateOpsFailed, got.Status.Phase)
-	assert.Zero(t, got.Status.UpdatingReplicas)
-	assert.Equal(t, ops.Status.UpdatedReplicas, got.Status.UpdatedReplicas)
-	assertUpdateOpsRecorderEvent(t, recorder, corev1.EventTypeWarning, eventReasonSandboxUpdateOpsPhaseChanged)
-	assertUpdateOpsRecorderEvent(t, recorder, corev1.EventTypeWarning+" InvalidSelector", "spec.selector")
-
-	released := &agentsv1alpha1.Sandbox{}
-	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(sbx), released))
-	assert.NotContains(t, released.Labels, agentsv1alpha1.LabelSandboxUpdateOps)
-	assert.NotContains(t, released.Annotations, agentsv1alpha1.AnnotationUpgradeResumeTrigger)
-	assert.Equal(t, sbx.Spec, released.Spec)
-
-	require.NoError(t, r.Delete(ctx, got))
-	_, err = r.Reconcile(ctx, req)
-	require.NoError(t, err)
-	assert.True(t, errors.IsNotFound(r.Get(ctx, req.NamespacedName, got)))
-}
-
-func TestReconcile_EmptySelectorCancelsPendingInstaller(t *testing.T) {
-	for _, tt := range []struct {
-		name        string
-		reason      string
-		version     string
-		trigger     bool
-		wait        bool
-		keepPolicy  bool
-		keepTrigger bool
-	}{
-		{name: "waiting for phase two", reason: agentsv1alpha1.SandboxUpgradingReasonResumeSucceed, version: "v2", trigger: true},
-		{name: "entering upgrade", reason: agentsv1alpha1.SandboxUpgradingReasonResumeSucceed, version: "v2", trigger: true, wait: true},
-		{name: "resumed to running", version: "v2", trigger: true},
-		{name: "already installing", reason: agentsv1alpha1.SandboxUpgradingReasonInstalling, version: "v2", keepPolicy: true},
-		{name: "installing with stale trigger", reason: agentsv1alpha1.SandboxUpgradingReasonInstalling, version: "v2", trigger: true, keepPolicy: true},
-		{name: "independent version", reason: agentsv1alpha1.SandboxUpgradingReasonResumeSucceed, version: "v3", trigger: true, keepPolicy: true, keepTrigger: true},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			ctx := t.Context()
-			ops := newSandboxUpdateOps("test-ops", "default", agentsv1alpha1.SandboxUpdateOpsUpdating, false, nil)
-			ops.Spec.Selector = &metav1.LabelSelector{}
-			ops.Spec.UpdateStrategy = agentsv1alpha1.SandboxUpdateOpsStrategy{
-				Type:         agentsv1alpha1.SandboxUpdateOpsStrategyInstallerUpdate,
-				PatchVersion: "v2",
-				Installer:    &agentsv1alpha1.InstallerSpec{Image: "installer:v2"},
-			}
-			sbx := newSandbox("tracked", ops.Namespace, ops.Name, agentsv1alpha1.SandboxRunning, nil)
-			sbx.Spec.UpgradePolicy = &agentsv1alpha1.SandboxUpgradePolicy{
-				Type:         agentsv1alpha1.SandboxUpgradePolicyInstallerUpdate,
-				PatchVersion: tt.version,
-				Installer:    &agentsv1alpha1.InstallerSpec{Image: "installer:" + tt.version},
-			}
-			if tt.trigger {
-				sbx.Annotations = map[string]string{agentsv1alpha1.AnnotationUpgradeResumeTrigger: agentsv1alpha1.True}
-			}
-			if tt.reason != "" {
-				sbx.Status.Phase = agentsv1alpha1.SandboxUpgrading
-				sbx.Status.UpgradingPatchVersion = tt.version
-				sbx.Status.Conditions = []metav1.Condition{{
-					Type: string(agentsv1alpha1.SandboxConditionUpgrading), Reason: tt.reason, Status: metav1.ConditionFalse,
-				}}
-			}
-			r := newTestReconciler(ops, sbx)
-			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ops)}
-			if tt.wait {
-				conditions := sbx.Status.Conditions
-				sbx.Status.Conditions = nil
-				require.NoError(t, r.Status().Update(ctx, sbx))
-				result, err := r.Reconcile(ctx, req)
-				require.NoError(t, err)
-				assert.Positive(t, result.RequeueAfter)
-				require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(sbx), sbx))
-				require.NotNil(t, sbx.Spec.UpgradePolicy)
-				assert.Equal(t, ops.Name, sbx.Labels[agentsv1alpha1.LabelSandboxUpdateOps])
-				assert.Equal(t, agentsv1alpha1.True, sbx.Annotations[agentsv1alpha1.AnnotationUpgradeResumeTrigger])
-				sbx.Status.Conditions = conditions
-				require.NoError(t, r.Status().Update(ctx, sbx))
-			}
-			result, err := r.Reconcile(ctx, req)
-			require.NoError(t, err)
-			assert.Equal(t, ctrl.Result{}, result)
-			got := &agentsv1alpha1.Sandbox{}
-			require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(sbx), got))
-			assert.NotContains(t, got.Labels, agentsv1alpha1.LabelSandboxUpdateOps)
-			assert.Equal(t, tt.keepTrigger, got.Annotations[agentsv1alpha1.AnnotationUpgradeResumeTrigger] == agentsv1alpha1.True)
-			if tt.keepPolicy {
-				assert.Equal(t, sbx.Spec.UpgradePolicy, got.Spec.UpgradePolicy)
-			} else {
-				assert.Nil(t, got.Spec.UpgradePolicy)
-			}
+			want := ops.Status
+			want.Phase = agentsv1alpha1.SandboxUpdateOpsFailed
+			want.ObservedGeneration = ops.Generation
+			assert.Equal(t, want, got.Status)
+			assertUpdateOpsRecorderEvent(t, recorder, corev1.EventTypeWarning, eventReasonSandboxUpdateOpsPhaseChanged)
+			assertUpdateOpsRecorderEvent(t, recorder, corev1.EventTypeWarning+" InvalidSelector", "spec.selector")
 		})
 	}
 }

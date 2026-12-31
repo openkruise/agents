@@ -36,7 +36,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
@@ -135,10 +134,18 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		return ctrl.Result{}, nil
 	}
 
-	// Admission cannot protect already stored operations. An empty selector
-	// would match every Sandbox in the namespace and cannot be narrowed.
-	if emptyUpdateSelector(ops.Spec.Selector) {
-		return r.failEmptySelector(ctx, ops)
+	// Stored operations can predate admission validation. An empty selector
+	// would match every Sandbox in the namespace.
+	if isEmptySelector(ops.Spec.Selector) {
+		newStatus := ops.Status.DeepCopy()
+		newStatus.ObservedGeneration = ops.Generation
+		newStatus.Phase = agentsv1alpha1.SandboxUpdateOpsFailed
+		if err := r.updateStatus(ctx, ops, newStatus); err != nil {
+			return ctrl.Result{}, err
+		}
+		r.Recorder.Event(ops, v1.EventTypeWarning, "InvalidSelector",
+			"spec.selector must not be empty. Create a new operation with an explicit selector.")
+		return ctrl.Result{}, nil
 	}
 	selector, err := metav1.LabelSelectorAsSelector(ops.Spec.Selector)
 	if err != nil {
@@ -645,49 +652,16 @@ func calculateMaxUnavailable(maxUnavailable *intstrutil.IntOrString, total int32
 	return int32(val) // #nosec G115 -- val derived from int32 total
 }
 
-func emptyUpdateSelector(selector *metav1.LabelSelector) bool {
-	return selector == nil || len(selector.MatchLabels)+len(selector.MatchExpressions) == 0
-}
-
-func (r *Reconciler) failEmptySelector(ctx context.Context, ops *agentsv1alpha1.SandboxUpdateOps) (ctrl.Result, error) {
-	// Release only previously tracked Sandboxes. In particular, a resumed
-	// Sandbox must not wait forever for a template patch we will never apply.
-	if result, err := r.cleanupTrackedSandboxes(ctx, ops); err != nil || !result.IsZero() {
-		return result, err
-	}
-	status := ops.Status.DeepCopy()
-	status.ObservedGeneration = ops.Generation
-	status.Phase = agentsv1alpha1.SandboxUpdateOpsFailed
-	status.UpdatingReplicas = 0
-	if err := r.updateStatus(ctx, ops, status); err != nil {
-		return ctrl.Result{}, err
-	}
-	if r.Recorder != nil {
-		r.Recorder.Event(ops, v1.EventTypeWarning, "InvalidSelector",
-			"spec.selector must not be empty. Create a new operation with an explicit selector.")
-	}
-	return ctrl.Result{}, nil
+func isEmptySelector(selector *metav1.LabelSelector) bool {
+	return selector == nil || (len(selector.MatchLabels) == 0 && len(selector.MatchExpressions) == 0)
 }
 
 func (r *Reconciler) handleDeletion(ctx context.Context, ops *agentsv1alpha1.SandboxUpdateOps) (ctrl.Result, error) {
+	logger := klog.FromContext(ctx).WithValues("ops", klog.KObj(ops))
 	if !controllerutil.ContainsFinalizer(ops, finalizerName) {
 		return ctrl.Result{}, nil
 	}
-	if result, err := r.cleanupTrackedSandboxes(ctx, ops); err != nil || !result.IsZero() {
-		return result, err
-	}
-	controllerutil.RemoveFinalizer(ops, finalizerName)
-	if err := r.Update(ctx, ops); err != nil {
-		return ctrl.Result{}, err
-	}
-	logf.FromContext(ctx).Info("Finalizer removed, SandboxUpdateOps can be deleted", "ops", klog.KObj(ops))
-	return ctrl.Result{}, nil
-}
-
-func (r *Reconciler) cleanupTrackedSandboxes(ctx context.Context, ops *agentsv1alpha1.SandboxUpdateOps) (ctrl.Result, error) {
-	logger := logf.FromContext(ctx).WithValues("ops", klog.KObj(ops))
 	pauseResumeOnly := isPauseResumeOnly(ops)
-	emptySelector := emptyUpdateSelector(ops.Spec.Selector)
 
 	// List sandboxes with ops label
 	sandboxList := &agentsv1alpha1.SandboxList{}
@@ -700,7 +674,6 @@ func (r *Reconciler) cleanupTrackedSandboxes(ctx context.Context, ops *agentsv1a
 	}
 
 	// Only upgrade operations own the resume trigger; configuration-only requests preserve it.
-	var result ctrl.Result
 	for i := range sandboxList.Items {
 		sbx := &sandboxList.Items[i]
 		if sbx.Labels[agentsv1alpha1.LabelSandboxUpdateOps] != ops.Name {
@@ -711,38 +684,14 @@ func (r *Reconciler) cleanupTrackedSandboxes(ctx context.Context, ops *agentsv1a
 				agentsv1alpha1.LabelSandboxUpdateOps: nil,
 			},
 		}
-		removeTrigger := !pauseResumeOnly
-		policy := sbx.Spec.UpgradePolicy
-		clearPolicy := removeTrigger && policy != nil && isUpgradeSucceeded(sbx, ops)
-		if emptySelector {
-			// A concurrent phase transition or policy change invalidates the cleanup decision.
-			metadata["resourceVersion"] = sbx.ResourceVersion
-			if policy != nil && policy.Type == agentsv1alpha1.SandboxUpgradePolicyInstallerUpdate {
-				if !isInstallerUpdateOps(ops) || policy.PatchVersion != ops.Spec.UpdateStrategy.PatchVersion {
-					removeTrigger, clearPolicy = false, false
-				} else if sbx.Annotations[agentsv1alpha1.AnnotationUpgradeResumeTrigger] == agentsv1alpha1.True {
-					// Removing the trigger alone authorizes installation. Cancel the pending
-					// policy in the same patch, but never interrupt an installer in progress.
-					cond := findCondition(sbx.Status.Conditions, string(agentsv1alpha1.SandboxConditionUpgrading))
-					if sbx.Status.Phase == agentsv1alpha1.SandboxUpgrading && cond == nil {
-						// Without either the policy or an upgrade condition, the Sandbox
-						// controller can enter PreUpgrade instead of waiting for phase two.
-						result.RequeueAfter = time.Second
-						continue
-					}
-					clearPolicy = sbx.Status.Phase != agentsv1alpha1.SandboxUpgrading ||
-						cond.Reason == agentsv1alpha1.SandboxUpgradingReasonResuming ||
-						cond.Reason == agentsv1alpha1.SandboxUpgradingReasonResumeSucceed
-				}
-			}
-		}
-		if removeTrigger {
+		if !pauseResumeOnly {
 			metadata["annotations"] = map[string]any{
 				agentsv1alpha1.AnnotationUpgradeResumeTrigger: nil,
 			}
 		}
 		payload := map[string]any{"metadata": metadata}
-		if clearPolicy {
+		// Preserve independent policies and policies still needed by unfinished upgrades.
+		if !pauseResumeOnly && isUpgradeSucceeded(sbx, ops) && sbx.Spec.UpgradePolicy != nil {
 			payload["spec"] = map[string]any{"upgradePolicy": nil}
 		}
 		data, err := json.Marshal(payload)
@@ -759,7 +708,13 @@ func (r *Reconciler) cleanupTrackedSandboxes(ctx context.Context, ops *agentsv1a
 		logger.Info("Removed ops label and annotation from sandbox", "sandbox", klog.KObj(sbx))
 	}
 
-	return result, nil
+	// Remove finalizer
+	controllerutil.RemoveFinalizer(ops, finalizerName)
+	if err := r.Update(ctx, ops); err != nil {
+		return ctrl.Result{}, err
+	}
+	logger.Info("Finalizer removed, SandboxUpdateOps can be deleted")
+	return ctrl.Result{}, nil
 }
 
 func (r *Reconciler) updateStatus(ctx context.Context, ops *agentsv1alpha1.SandboxUpdateOps, newStatus *agentsv1alpha1.SandboxUpdateOpsStatus) error {
