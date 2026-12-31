@@ -1877,6 +1877,7 @@ func TestCloneSandbox(t *testing.T) {
 				User:             user,
 				Source:           checkpointID,
 				WaitReadyTimeout: 30 * time.Second,
+				UserNamespace:    "sandbox-system",
 			},
 			serverOpts: testutils.TestRuntimeServerOptions{
 				RunCommandResult: runtime.RunCommandResult{
@@ -1889,7 +1890,8 @@ func TestCloneSandbox(t *testing.T) {
 			checkpointAnnotations: map[string]string{
 				models.ExtensionKeyClaimWithCSIMount_MountConfig: `[{"pvName":"non-existent-pv","mountPath":"/data"}]`,
 			},
-			expectError: "failed to generate csi mount options config",
+			expectError:       `volume "non-existent-pv" not found`,
+			expectedErrorCode: managererrors.ErrorBadRequest,
 		},
 		{
 			name: "annotation fallback - no csi annotation in checkpoint",
@@ -2009,7 +2011,7 @@ func TestCloneSandbox(t *testing.T) {
 			if tt.requestMount {
 				backend.StorageRegistry = storages.NewStorageProvider()
 				tt.opts.Mounts = cloneTestMounts(t, backend, 1)
-				mounts, err = backend.resolveRequestMounts(ctx, tt.opts.Mounts, tt.opts.Metadata)
+				mounts, err = backend.resolveRequestMounts(ctx, "sandbox-system", tt.opts.Mounts, tt.opts.Metadata)
 				require.NoError(t, err)
 				require.Len(t, mounts.options.MountOptionList, 1)
 				mount := mounts.options.MountOptionList[0]

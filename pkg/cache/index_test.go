@@ -134,16 +134,12 @@ func TestPVCIndexExtractors(t *testing.T) {
 		t.Fatalf("no PVC index for field %q", field)
 		return nil
 	}
-	pvc := func(phase corev1.PersistentVolumeClaimPhase, owner, volumeName string) *corev1.PersistentVolumeClaim {
-		p := &corev1.PersistentVolumeClaim{
+	pvc := func(phase corev1.PersistentVolumeClaimPhase, volumeName string) *corev1.PersistentVolumeClaim {
+		return &corev1.PersistentVolumeClaim{
 			ObjectMeta: metav1.ObjectMeta{Name: "vol", Namespace: "sandbox-system"},
 			Spec:       corev1.PersistentVolumeClaimSpec{VolumeName: volumeName},
 			Status:     corev1.PersistentVolumeClaimStatus{Phase: phase},
 		}
-		if owner != "" {
-			p.Annotations = map[string]string{agentsv1alpha1.AnnotationOwner: owner}
-		}
-		return p
 	}
 
 	tests := []struct {
@@ -153,45 +149,29 @@ func TestPVCIndexExtractors(t *testing.T) {
 		wantValues []string
 	}{
 		{
-			name:       "bound PVC with owner is user-indexed",
-			field:      IndexUser,
-			obj:        pvc(corev1.ClaimBound, "user-1", "pv-1"),
-			wantValues: []string{"user-1"},
-		},
-		{
-			name:  "pending PVC with owner is not user-indexed",
-			field: IndexUser,
-			obj:   pvc(corev1.ClaimPending, "user-1", "pv-1"),
-		},
-		{
-			name:  "bound PVC without owner is not user-indexed",
-			field: IndexUser,
-			obj:   pvc(corev1.ClaimBound, "", "pv-1"),
-		},
-		{
 			name:       "bound PVC with volume name is volume-name-indexed",
 			field:      IndexVolumeName,
-			obj:        pvc(corev1.ClaimBound, "user-1", "pv-1"),
+			obj:        pvc(corev1.ClaimBound, "pv-1"),
 			wantValues: []string{"pv-1"},
 		},
 		{
 			name:  "pending PVC with volume name is not volume-name-indexed",
 			field: IndexVolumeName,
-			obj:   pvc(corev1.ClaimPending, "user-1", "pv-1"),
+			obj:   pvc(corev1.ClaimPending, "pv-1"),
 		},
 		{
 			name:  "bound PVC without volume name is not volume-name-indexed",
 			field: IndexVolumeName,
-			obj:   pvc(corev1.ClaimBound, "user-1", ""),
+			obj:   pvc(corev1.ClaimBound, ""),
 		},
 		{
 			name:  "lost PVC is not indexed",
 			field: IndexVolumeName,
-			obj:   pvc(corev1.ClaimLost, "user-1", "pv-1"),
+			obj:   pvc(corev1.ClaimLost, "pv-1"),
 		},
 		{
 			name:  "non-PVC object is not indexed",
-			field: IndexUser,
+			field: IndexVolumeName,
 			obj:   &agentsv1alpha1.Sandbox{},
 		},
 	}

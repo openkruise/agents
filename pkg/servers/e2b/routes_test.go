@@ -29,6 +29,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 
@@ -639,29 +640,363 @@ func TestVolumeResourceAuthorization(t *testing.T) {
 	sc := NewController(ControllerOptions{EnableVolumeAPI: true, Manager: base.mgrOpts})
 	sc.manager, sc.keys = base.manager, base.keys
 	sc.registerRoutes()
-	other, err := sc.keys.CreateKey(t.Context(), adminTestUser(), keys.CreateKeyOptions{Name: "other"})
+	// A second admin-team key shares the sandbox-system namespace fallback, so
+	// team volumes are visible to it. A foreign-team key must see them as missing.
+	sameTeam, err := sc.keys.CreateKey(t.Context(), adminTestUser(), keys.CreateKeyOptions{Name: "same-team"})
+	require.NoError(t, err)
+	foreign, err := sc.keys.CreateKey(t.Context(), adminTestUser(), keys.CreateKeyOptions{Name: "foreign", TeamName: "other-team"})
 	require.NoError(t, err)
 	refreshKeyStorageForTest(t, base)
+	require.NoError(t, fc.Create(t.Context(), &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "other-team"}}))
 
 	const path = "/volumes/pv-admin"
-	missingGet := resourceRequest(t, sc, http.MethodGet, path, other.Key, http.StatusNotFound)
-	missingDelete := resourceRequest(t, sc, http.MethodDelete, path, other.Key, http.StatusNotFound)
+	missingGet := resourceRequest(t, sc, http.MethodGet, path, foreign.Key, http.StatusNotFound)
+	missingDelete := resourceRequest(t, sc, http.MethodDelete, path, foreign.Key, http.StatusNotFound)
 	pvc := &corev1.PersistentVolumeClaim{
-		ObjectMeta: metav1.ObjectMeta{Name: "pvc-admin", Namespace: sc.mgrOpts.SystemNamespace,
-			Annotations: map[string]string{v1alpha1.AnnotationOwner: keys.AdminKeyID.String()}},
-		Spec:   corev1.PersistentVolumeClaimSpec{VolumeName: "pv-admin"},
-		Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+		ObjectMeta: metav1.ObjectMeta{Name: "pvc-admin", Namespace: sc.mgrOpts.SystemNamespace},
+		Spec:       corev1.PersistentVolumeClaimSpec{VolumeName: "pv-admin"},
+		Status:     corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
 	}
 	require.NoError(t, fc.Create(t.Context(), pvc))
 	for _, prefix := range []string{"", adapters.CustomPrefix + "/api"} {
-		assert.Equal(t, missingGet, resourceRequest(t, sc, http.MethodGet, prefix+path, other.Key, http.StatusNotFound))
-		assert.Equal(t, missingDelete, resourceRequest(t, sc, http.MethodDelete, prefix+path, other.Key, http.StatusNotFound))
+		assert.Equal(t, missingGet, resourceRequest(t, sc, http.MethodGet, prefix+path, foreign.Key, http.StatusNotFound))
+		assert.Equal(t, missingDelete, resourceRequest(t, sc, http.MethodDelete, prefix+path, foreign.Key, http.StatusNotFound))
 		resourceRequest(t, sc, http.MethodGet, prefix+path, InitKey, http.StatusOK)
+		resourceRequest(t, sc, http.MethodGet, prefix+path, sameTeam.Key, http.StatusOK)
 	}
 
-	// Pre-existing unowned claims remain readable but cannot be deleted.
-	pvc.Annotations = nil
-	require.NoError(t, fc.Update(t.Context(), pvc))
-	assert.Equal(t, missingDelete, resourceRequest(t, sc, http.MethodDelete, path, other.Key, http.StatusNotFound))
-	resourceRequest(t, sc, http.MethodGet, path, other.Key, http.StatusOK)
+	// A claim without an owner annotation belongs to the team namespace it
+	// lives in: any key of that team can read and delete it.
+	resourceRequest(t, sc, http.MethodGet, path, sameTeam.Key, http.StatusOK)
+	resourceRequest(t, sc, http.MethodDelete, path, sameTeam.Key, http.StatusNoContent)
+}
+
+func TestCheckApiKey_CreateDoesNotValidateVolumeOwnership(t *testing.T) {
+	controller, fc, teardown := Setup(t)
+	defer teardown()
+	for _, volume := range []struct {
+		name      string
+		namespace string
+		prebound  bool
+	}{
+		{name: "team", namespace: "sandbox-system"},
+		{name: "pending", namespace: "sandbox-system", prebound: true},
+		{name: "other-ns", namespace: "other-team"},
+	} {
+		pvc := &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: volume.name, Namespace: volume.namespace,
+			},
+			Spec:   corev1.PersistentVolumeClaimSpec{VolumeName: "pv-" + volume.name},
+			Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+		}
+		if volume.prebound {
+			pvc.Spec.VolumeName = ""
+			pvc.Status.Phase = corev1.ClaimPending
+		}
+		require.NoError(t, fc.Create(t.Context(), pvc))
+		require.NoError(t, fc.Create(t.Context(), &corev1.PersistentVolume{
+			ObjectMeta: metav1.ObjectMeta{Name: "pv-" + volume.name},
+			Spec: corev1.PersistentVolumeSpec{ClaimRef: &corev1.ObjectReference{
+				Namespace: pvc.Namespace, Name: pvc.Name, UID: pvc.UID,
+			}},
+		}))
+	}
+	require.NoError(t, fc.Create(t.Context(), &v1alpha1.SandboxSet{ObjectMeta: metav1.ObjectMeta{Name: "volume-template", Namespace: "sandbox-system"}}))
+	for _, path := range []string{"/sandboxes", "/v2/sandboxes", adapters.CustomPrefix + "/api/sandboxes", adapters.CustomPrefix + "/api/v2/sandboxes", "/sandboxes/"} {
+		for _, tt := range []struct {
+			name     string
+			volumeID string
+			denied   bool
+		}{
+			{name: "team volume", volumeID: "pv-team"},
+			{name: "pending claim", volumeID: "pv-pending", denied: true},
+			{name: "other team namespace", volumeID: "pv-other-ns", denied: true},
+		} {
+			t.Run(path+"/"+tt.name, func(t *testing.T) {
+				request := models.NewSandboxRequest{
+					TemplateID: "volume-template",
+					Metadata: map[string]string{
+						models.ExtensionKeyClaimWithCSIMount_MountConfig: fmt.Sprintf(`[{"pvName":%q,"mountPath":"/data"}]`, tt.volumeID),
+					},
+				}
+				req := NewRequest(t, nil, request, nil, adminTestUser())
+				req.Method = http.MethodPost
+				req.URL.Path = path
+				req.Header.Set(models.HeaderApiKey, InitKey)
+				ctx, apiErr := controller.CheckApiKey(req.Context(), req)
+				require.Nil(t, apiErr)
+				_, apiErr = controller.CreateSandbox(req.WithContext(ctx))
+				if tt.denied {
+					require.NotNil(t, apiErr)
+					assert.Equal(t, http.StatusBadRequest, apiErr.Code)
+					assert.Contains(t, apiErr.Message, fmt.Sprintf("volume %q not found", tt.volumeID))
+				} else if apiErr != nil {
+					// Ownership passed inside mount preparation; any later
+					// failure must not be a volume-ownership denial.
+					assert.NotContains(t, apiErr.Message, fmt.Sprintf("volume %q not found", tt.volumeID))
+					assert.NotContains(t, apiErr.Message, "Failed to validate CSI volume ownership")
+				}
+			})
+		}
+	}
+	t.Run("subtree route cannot skip CSI authorization", func(t *testing.T) {
+		req := NewRequest(t, nil, models.NewSandboxRequest{
+			TemplateID: "volume-template",
+			Metadata:   map[string]string{models.ExtensionKeyClaimWithCSIMount_MountConfig: `[{"pvName":"pv-other-ns","mountPath":"/data"}]`},
+		}, nil, adminTestUser())
+		req.Method, req.URL.Path, req.Pattern = http.MethodPost, "/sandboxes/deeper", "POST /sandboxes/"
+		req.Header.Set(models.HeaderApiKey, InitKey)
+		ctx, apiErr := controller.CheckApiKey(req.Context(), req)
+		require.Nil(t, apiErr)
+		_, apiErr = controller.CreateSandbox(req.WithContext(ctx))
+		require.NotNil(t, apiErr)
+		assert.Equal(t, http.StatusBadRequest, apiErr.Code)
+	})
+}
+
+func TestVolumeHandlerTeamOwnership(t *testing.T) {
+	controller, fc, teardown := Setup(t)
+	defer teardown()
+
+	adminUser := &models.CreatedTeamAPIKey{
+		ID:   keys.AdminKeyID,
+		Key:  InitKey,
+		Name: "admin",
+		Team: models.AdminTeam(),
+	}
+
+	// Create a regular user in regular-team namespace
+	ctx := logs.NewContext()
+	regularUser, err := controller.keys.CreateKey(ctx, adminUser, keys.CreateKeyOptions{Name: "regular-user", TeamName: "regular-team"})
+	require.NoError(t, err)
+	require.NotNil(t, regularUser)
+
+	// Create another user in another-team namespace for non-member test
+	anotherUser, err := controller.keys.CreateKey(ctx, adminUser, keys.CreateKeyOptions{Name: "another-user", TeamName: "another-team"})
+	require.NoError(t, err)
+	require.NotNil(t, anotherUser)
+
+	// Create another key in the admin team. Admin-team keys share the
+	// sandbox-system namespace fallback, so they access the same team volumes.
+	otherAdminKey, err := controller.keys.CreateKey(ctx, adminUser, keys.CreateKeyOptions{Name: "other-admin-key"})
+	require.NoError(t, err)
+	require.NotNil(t, otherAdminKey)
+	refreshKeyStorageForTest(t, controller)
+
+	// Create namespaces for regular teams (admin uses sandbox-system as fallback)
+	require.NoError(t, fc.Create(t.Context(), &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{Name: "regular-team"},
+	}))
+	require.NoError(t, fc.Create(t.Context(), &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{Name: "another-team"},
+	}))
+
+	// Create PVCs in each team's namespace. A volume belongs to its team
+	// (namespace); the volumeID in the URL path is the PV name, resolved through
+	// the PVC volume-name index within the caller's namespace. Legacy owner
+	// annotations are present on some claims to prove they no longer drive
+	// authorization.
+	pvcOwnedByRegular := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pvc-regular-user",
+			Namespace: "regular-team",
+			Annotations: map[string]string{
+				v1alpha1.AnnotationOwner: regularUser.ID.String(),
+			},
+		},
+		Spec: corev1.PersistentVolumeClaimSpec{
+			VolumeName:       "pv-regular-vol",
+			AccessModes:      []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+			Resources:        corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")}},
+			StorageClassName: ptr.To("standard"),
+		},
+		Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+	}
+	require.NoError(t, fc.Create(t.Context(), pvcOwnedByRegular))
+
+	pvcOwnedByAdmin := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pvc-admin-user",
+			Namespace: "sandbox-system",
+			Annotations: map[string]string{
+				v1alpha1.AnnotationOwner: adminUser.ID.String(),
+			},
+		},
+		Spec: corev1.PersistentVolumeClaimSpec{
+			VolumeName:       "pv-admin-vol",
+			AccessModes:      []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+			Resources:        corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")}},
+			StorageClassName: ptr.To("standard"),
+		},
+		Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+	}
+	require.NoError(t, fc.Create(t.Context(), pvcOwnedByAdmin))
+
+	pvWithClaim := func(name, namespace, pvcName string) *corev1.PersistentVolume {
+		return &corev1.PersistentVolume{
+			ObjectMeta: metav1.ObjectMeta{Name: name},
+			Spec: corev1.PersistentVolumeSpec{
+				ClaimRef: &corev1.ObjectReference{Namespace: namespace, Name: pvcName},
+			},
+		}
+	}
+	require.NoError(t, fc.Create(t.Context(), &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "pvc-unowned", Namespace: "sandbox-system"},
+		Spec:       corev1.PersistentVolumeClaimSpec{VolumeName: "pv-unowned"},
+		Status:     corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+	}))
+	require.NoError(t, fc.Create(t.Context(), &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "pvc-anon", Namespace: "sandbox-system"},
+		Spec:       corev1.PersistentVolumeClaimSpec{VolumeName: "pv-anon-vol"},
+		Status:     corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+	}))
+	for _, pv := range []*corev1.PersistentVolume{
+		pvWithClaim("pv-unowned", "sandbox-system", "pvc-unowned"),
+		pvWithClaim("pv-regular-vol", "regular-team", "pvc-regular-user"),
+		pvWithClaim("pv-admin-vol", "sandbox-system", "pvc-admin-user"),
+		{ObjectMeta: metav1.ObjectMeta{Name: "pv-unclaimed"}},
+	} {
+		require.NoError(t, fc.Create(t.Context(), pv))
+	}
+
+	tests := []struct {
+		name         string
+		apiKeyHeader string
+		volumeID     string
+		method       string
+		expectError  bool
+		expectedCode int
+		expectedMsg  string
+	}{
+		{
+			name:         "team member can access team volume",
+			apiKeyHeader: regularUser.Key,
+			volumeID:     "pv-regular-vol",
+			expectError:  false,
+		},
+		{
+			name:         "admin can access admin-namespace volume",
+			apiKeyHeader: InitKey,
+			volumeID:     "pv-admin-vol",
+			expectError:  false,
+		},
+		{
+			name:         "another admin-team key shares the admin namespace",
+			apiKeyHeader: otherAdminKey.Key,
+			volumeID:     "pv-admin-vol",
+			expectError:  false,
+		},
+		{
+			name:         "non-member cannot access volume in another namespace",
+			apiKeyHeader: anotherUser.Key,
+			volumeID:     "pv-regular-vol",
+			expectError:  true,
+			expectedCode: http.StatusNotFound,
+			expectedMsg:  "Volume not found",
+		},
+		{
+			name:         "admin cannot access other team's volume",
+			apiKeyHeader: InitKey,
+			volumeID:     "pv-regular-vol",
+			expectError:  true,
+			expectedCode: http.StatusNotFound,
+			expectedMsg:  "Volume not found",
+		},
+		{
+			name:         "unclaimed PV is not a volume",
+			apiKeyHeader: anotherUser.Key,
+			volumeID:     "pv-unclaimed",
+			expectError:  true,
+			expectedCode: http.StatusNotFound,
+			expectedMsg:  "Volume not found",
+		},
+		{
+			name:         "volume not found",
+			apiKeyHeader: InitKey,
+			volumeID:     "non-existent-volume",
+			expectError:  true,
+			expectedCode: http.StatusNotFound,
+			expectedMsg:  "Volume not found",
+		},
+		{
+			name: "unowned volume is readable", apiKeyHeader: InitKey, volumeID: "pv-unowned",
+		},
+		{
+			name: "unowned volume can be deleted", apiKeyHeader: InitKey, volumeID: "pv-unowned", method: http.MethodDelete,
+		},
+		{
+			name: "another admin-team key can delete admin-namespace volume", apiKeyHeader: otherAdminKey.Key, volumeID: "pv-admin-vol", method: http.MethodDelete,
+		},
+		{
+			name: "deleted team volume is gone for every team key", apiKeyHeader: InitKey, volumeID: "pv-admin-vol", method: http.MethodDelete,
+			expectError: true, expectedCode: http.StatusNotFound, expectedMsg: "Volume not found",
+		},
+		{
+			name: "non-member cannot delete volume in another namespace", apiKeyHeader: anotherUser.Key, volumeID: "pv-regular-vol", method: http.MethodDelete,
+			expectError: true, expectedCode: http.StatusNotFound, expectedMsg: "Volume not found",
+		},
+		{
+			name:         "no volumeID in path is a bad request",
+			apiKeyHeader: regularUser.Key,
+			volumeID:     "",
+			expectError:  true,
+			expectedCode: http.StatusBadRequest,
+			expectedMsg:  "volumeID is required",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			method := tt.method
+			if method == "" {
+				method = http.MethodGet
+			}
+			req, err := http.NewRequest(method, "http://localhost/test", nil)
+			require.NoError(t, err)
+
+			if tt.apiKeyHeader != "" {
+				req.Header.Set(models.HeaderApiKey, tt.apiKeyHeader)
+			}
+
+			if tt.volumeID != "" {
+				req.SetPathValue("volumeID", tt.volumeID)
+			}
+
+			ctx, apiErr := controller.CheckApiKey(logs.NewContext(), req)
+			require.Nil(t, apiErr)
+			req = req.WithContext(ctx)
+			if method == http.MethodDelete {
+				_, apiErr = controller.DeleteVolume(req)
+			} else {
+				_, apiErr = controller.GetVolume(req)
+			}
+
+			if tt.expectError {
+				assert.NotNil(t, apiErr)
+				if apiErr != nil {
+					assert.Equal(t, tt.expectedCode, apiErr.Code)
+					assert.Equal(t, tt.expectedMsg, apiErr.Message)
+				}
+			} else {
+				assert.Nil(t, apiErr)
+			}
+		})
+	}
+
+	// AnonymousUser is AdminKeyID (admin team), so pv-anon-vol resolves within
+	// the sandbox-system namespace fallback. A dedicated Controller with
+	// keys=nil isolates this from the running server.
+	t.Run("auth disabled caller can access admin-namespace volume", func(t *testing.T) {
+		anonController := &Controller{manager: controller.manager, mgrOpts: controller.mgrOpts}
+
+		req, err := http.NewRequest(http.MethodGet, "http://localhost/test", nil)
+		require.NoError(t, err)
+		req.SetPathValue("volumeID", "pv-anon-vol")
+
+		ctx, apiErr := anonController.CheckApiKey(logs.NewContext(), req)
+		require.Nil(t, apiErr)
+		_, apiErr = anonController.GetVolume(req.WithContext(ctx))
+		assert.Nil(t, apiErr)
+	})
 }

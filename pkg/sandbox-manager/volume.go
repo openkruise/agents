@@ -34,30 +34,26 @@ func (m *SandboxManager) CreateVolume(ctx context.Context, opts CreateVolumeOpti
 	return m.infra.CreateVolume(ctx, opts)
 }
 
-// ListVolumes lists the caller's volumes through Infra.
-func (m *SandboxManager) ListVolumes(ctx context.Context, namespace, userID string) ([]VolumeInfo, error) {
+// ListVolumes lists the team's volumes in a namespace through Infra.
+func (m *SandboxManager) ListVolumes(ctx context.Context, namespace string) ([]VolumeInfo, error) {
 	return m.infra.ListVolumes(ctx, infra.ListVolumesOptions{
 		Namespace: namespace,
-		UserID:    userID,
 	})
 }
 
-// GetVolume resolves a volume by its ID through Infra. userID is the caller:
-// a foreign-owned volume yields a nil result with no error, and the denial is
-// logged by Infra.
-func (m *SandboxManager) GetVolume(ctx context.Context, namespace, volumeID, userID string) (*VolumeInfo, error) {
+// GetVolume resolves a PVC-backed volume within the caller's team namespace
+// through Infra. A raw cluster PV or an inaccessible claim is ErrorNotFound.
+func (m *SandboxManager) GetVolume(ctx context.Context, namespace, volumeID string) (*VolumeInfo, error) {
 	return m.infra.GetVolume(ctx, infra.GetVolumeOptions{
 		Namespace: namespace,
 		VolumeID:  volumeID,
-		UserID:    userID,
 	})
 }
 
 // DeleteVolume deletes a volume through Infra.
-func (m *SandboxManager) DeleteVolume(ctx context.Context, namespace, volumeID, userID string) error {
+func (m *SandboxManager) DeleteVolume(ctx context.Context, namespace, volumeID string) error {
 	return m.infra.DeleteVolume(ctx, infra.DeleteVolumeOptions{
 		Namespace: namespace,
 		VolumeID:  volumeID,
-		UserID:    userID,
 	})
 }
