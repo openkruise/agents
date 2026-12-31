@@ -146,8 +146,9 @@ func (sc *Controller) CreateSandbox(r *http.Request) (web.ApiResponse[*models.Sa
 		},
 	}
 
-	if !request.Extensions.SkipInitRuntime {
-		infraOpts.InitRuntime = &infra.InitRuntimeOptions{EnvVars: request.EnvVars}
+	infraOpts.InitRuntime = &infra.InitRuntimeOptions{
+		EnvVars:  request.EnvVars,
+		SkipInit: request.Extensions.SkipInitRuntime,
 	}
 
 	if extension := request.Extensions.InplaceUpdate; extension.Image != "" || extension.Resources != nil {

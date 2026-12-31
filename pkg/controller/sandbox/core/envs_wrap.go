@@ -18,6 +18,7 @@ package core
 
 import (
 	"context"
+	"slices"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/klog/v2"
@@ -67,25 +68,21 @@ func wrapMainContainerWithRunWithEnvs(ctx context.Context, box *agentsv1alpha1.S
 		main.Args = append([]string{"--"}, templateArgv...)
 	}
 
-	// The wrapper contract: claim directory + pod UID generation check. Both
-	// are controller-owned, so template values are overwritten: a different
-	// SANDBOX_POD_UID never matches the readiness signal, and a different
-	// SANDBOX_ENV_DIR is never written by the delivery path.
+	// Snapshot resume can preserve the process and claim files across Pod UIDs.
+	// Use the Sandbox UID, which survives resume but changes on clone.
 	setContainerEnv(main, corev1.EnvVar{Name: utils.EnvSandboxEnvDir, Value: utils.SandboxEnvClaimDir})
-	setContainerEnv(main, corev1.EnvVar{
-		Name: utils.EnvSandboxPodUID,
-		ValueFrom: &corev1.EnvVarSource{
-			FieldRef: &corev1.ObjectFieldSelector{
-				APIVersion: "v1",
-				FieldPath:  "metadata.uid",
-			},
-		},
-	})
+	setContainerEnv(main, corev1.EnvVar{Name: utils.EnvSandboxUID, Value: string(box.UID)})
+	setContainerEnv(main, corev1.EnvVar{Name: utils.EnvSandboxPodUID, Value: string(box.UID)})
 
 	// exec probes run through the wrapper too: before the readiness signal
 	// they succeed immediately (the pre-warmed pod must stay healthy), after
 	// it they run the real probe command with the claim env sourced.
 	wrapExecProbes(main)
+	if configureDeferredStartupHealth(main) {
+		setContainerEnv(main, corev1.EnvVar{Name: utils.EnvStartupHealthPodUID, ValueFrom: &corev1.EnvVarSource{
+			FieldRef: &corev1.ObjectFieldSelector{APIVersion: "v1", FieldPath: "metadata.uid"},
+		}})
+	}
 
 	klog.FromContext(ctx).V(logs.DebugLogLevel).Info("wrapped main container with run_with_envs.sh",
 		"sandbox", klog.KObj(box), "container", main.Name)
@@ -111,6 +108,37 @@ func wrapExecProbes(c *corev1.Container) {
 		}
 		p.Exec.Command = append([]string{"/bin/bash", utils.RunWithEnvsScript, "--probe", "--"}, p.Exec.Command...)
 	}
+}
+
+// configureDeferredStartupHealth asks kubelet to run the real check in the
+// application container. Startup probes already passed in the warm pool, so
+// startup-only workloads need a request-driven readiness check as a fallback.
+func configureDeferredStartupHealth(main *corev1.Container) bool {
+	if main.ReadinessProbe != nil {
+		if p := main.ReadinessProbe.Exec; p != nil && isWrappedProbe(p.Command) {
+			if len(p.Command) <= 3 || p.Command[3] != utils.StartupHealthOnceArg {
+				p.Command = withHealthReport(p.Command, utils.StartupHealthReportArg)
+			}
+			return true
+		}
+		// A non-application readiness check is not replaced; it can still gate
+		// the native Pod. The delivery detects this unsupported combination.
+		return false
+	}
+	if p := main.StartupProbe; p != nil && p.Exec != nil && isWrappedProbe(p.Exec.Command) {
+		main.ReadinessProbe = p.DeepCopy()
+		main.ReadinessProbe.InitialDelaySeconds = 0
+		main.ReadinessProbe.Exec.Command = withHealthReport(main.ReadinessProbe.Exec.Command, utils.StartupHealthOnceArg)
+		return true
+	}
+	return false
+}
+
+func withHealthReport(command []string, option string) []string {
+	if len(command) > 3 && command[3] == option {
+		return command
+	}
+	return slices.Insert(slices.Clone(command), 3, option)
 }
 
 // setContainerEnv sets env on the container, replacing every existing entry

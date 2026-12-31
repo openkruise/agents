@@ -65,8 +65,15 @@ const (
 	// directory.
 	EnvSandboxEnvDir = "SANDBOX_ENV_DIR"
 
-	// EnvSandboxPodUID is the wrapper environment variable carrying the pod UID
-	// (downward API, metadata.uid) used for the readiness-signal generation check.
+	// EnvSandboxUID is the stable Sandbox identity used by the startup wrapper.
+	EnvSandboxUID = "SANDBOX_UID"
+	// EnvStartupHealthPodUID is the actual Pod UID for the application-health handshake.
+	EnvStartupHealthPodUID = "SANDBOX_STARTUP_HEALTH_POD_UID"
+	StartupHealthReportArg = "--report-health"
+	StartupHealthOnceArg   = "--report-health-once"
+
+	// EnvSandboxPodUID is the legacy wrapper input. New Pods put the same
+	// Sandbox UID here for runtime images with the older wrapper.
 	EnvSandboxPodUID = "SANDBOX_POD_UID"
 )
 

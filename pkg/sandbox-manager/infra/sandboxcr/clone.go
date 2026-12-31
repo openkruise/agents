@@ -51,6 +51,7 @@ import (
 	"github.com/openkruise/agents/pkg/tracing"
 	"github.com/openkruise/agents/pkg/utils"
 	"github.com/openkruise/agents/pkg/utils/runtime"
+	runtimeconfig "github.com/openkruise/agents/pkg/utils/runtime/config"
 
 	"go.opentelemetry.io/otel/attribute"
 )
@@ -178,11 +179,15 @@ func (i *Infra) tryCloneSandbox(ctx context.Context, opts createOptions,
 		return nil, metrics, classifyCreateError(err, "failed to create sandbox from checkpoint")
 	}
 	sbx = created
+	startupPublished := false
 	defer func() {
-		err = clearFailedSandbox(ctx, created, err, opts.OpenKruise.ReserveFailedSandboxFor, opts.Admission, lockString)
+		if !runtime.StartupPublicationMayHaveSucceeded(startupPublished, err) {
+			err = clearFailedSandbox(ctx, created, err, opts.OpenKruise.ReserveFailedSandboxFor, opts.Admission, lockString)
+		}
 		err = cloneErrorAfterCreate(err, opts.OpenKruise.Name, created)
 	}()
 
+	readyDeadline := time.Now().Add(opts.WaitReadyTimeout)
 	// Step 4: wait for sandbox ready
 	if metrics, err = cloneWaitSandboxReady(ctx, sbx, opts, cache, metrics); err != nil {
 		// Preserve context cancellation / deadline so the outer retry loop can
@@ -210,6 +215,12 @@ func (i *Infra) tryCloneSandbox(ctx context.Context, opts createOptions,
 		return
 	}
 
+	deferred := sbx.Spec.StartupMode == v1alpha1.StartupModeDeferred
+	if deferred {
+		if err = runtime.SetStartupPreparation(ctx, sbx.Sandbox, cache.GetClient(), false); err != nil {
+			return
+		}
+	}
 	// Step 5: re-init runtime
 	if metrics, err = cloneReInitRuntime(ctx, sbx, opts, initRuntimeOpts, metrics, rtOpts...); err != nil {
 		return
@@ -266,6 +277,15 @@ func (i *Infra) tryCloneSandbox(ctx context.Context, opts createOptions,
 		log.Info("csi mount completed", "cost", metrics.CSIMount)
 	}
 
+	if deferred {
+		if err = runtime.SetStartupPreparation(ctx, sbx.Sandbox, cache.GetClient(), true); err != nil {
+			return
+		}
+		startupPublished, err = runtime.PublishStartupAndWaitForHealth(ctx, sbx.Sandbox, cache.GetClient(), cache.GetAPIReader(), readyDeadline, rtOpts...)
+		if err != nil {
+			return
+		}
+	}
 	cloned = sbx
 	return
 }
@@ -382,7 +402,7 @@ func (i *Infra) waitCloneCreateLimiter(ctx context.Context, checkpointID string,
 
 func cloneRuntimeOptions(cp *v1alpha1.Checkpoint, override *infra.InitRuntimeOptions, accessToken string) (*config.InitRuntimeOptions, error) {
 	if override != nil {
-		return &config.InitRuntimeOptions{EnvVars: maps.Clone(override.EnvVars), AccessToken: accessToken}, nil
+		return &config.InitRuntimeOptions{EnvVars: maps.Clone(override.EnvVars), AccessToken: accessToken, SkipInit: override.SkipInit}, nil
 	}
 	// Never replay a Build uploader's runtime credentials into a delivered Sandbox.
 	if sandboxtemplate.VersionOwnerReference(cp) != nil {
@@ -410,13 +430,31 @@ func prepareSandboxFromCheckpoint(ctx context.Context, opts createOptions,
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to modify cloned sandbox: %w", err)
 	}
+	if sbx.Spec.StartupMode == v1alpha1.StartupModeDeferred && initRuntimeOpts == nil {
+		return nil, nil, fmt.Errorf("Deferred checkpoint has no recorded startup data")
+	}
 	if initRuntimeOpts != nil {
-		marshaled, err := json.Marshal(initRuntimeOpts) // #nosec G117 -- the init annotation is the designated persistence for the envd token, same as claim
-		if err != nil {
-			return nil, nil, fmt.Errorf("failed to marshal init runtime request: %w", err)
+		if sbx.Spec.StartupMode == v1alpha1.StartupModeDeferred || initRuntimeOpts.SkipInit {
+			// Startup data retained for the clone has not been delivered to it yet.
+			initRuntimeOpts.StartupDelivered = false
+			initRuntimeOpts.StartupHealthPending = false
+			initRuntimeOpts.StartupAttempt = nil
+			initRuntimeOpts.StartupPodUID = ""
+		}
+		if sbx.Spec.StartupMode == v1alpha1.StartupModeDeferred {
+			if err := runtime.ValidateStartupData(runtimeconfig.StartupData{EnvVars: initRuntimeOpts.EnvVars, Command: initRuntimeOpts.Command}); err != nil {
+				return nil, nil, fmt.Errorf("invalid Deferred startup data: %w", err)
+			}
+			initRuntimeOpts.StartupAttempt = &runtimeconfig.StartupAttempt{}
 		}
 		sbx.Annotations[v1alpha1.AnnotationRuntimeAccessToken] = initRuntimeOpts.AccessToken
-		sbx.Annotations[v1alpha1.AnnotationInitRuntimeRequest] = string(marshaled)
+		if !initRuntimeOpts.SkipInit || sbx.Spec.StartupMode == v1alpha1.StartupModeDeferred {
+			marshaled, err := json.Marshal(initRuntimeOpts) // #nosec G117 -- the init annotation is the designated persistence for the envd token, same as claim
+			if err != nil {
+				return nil, nil, fmt.Errorf("failed to marshal init runtime request: %w", err)
+			}
+			sbx.Annotations[v1alpha1.AnnotationInitRuntimeRequest] = string(marshaled)
+		}
 	} else {
 		sbx.Annotations[v1alpha1.AnnotationRuntimeAccessToken] = config.NewDefaultAccessToken()
 	}
@@ -488,12 +526,16 @@ func cloneWaitSandboxReady(ctx context.Context, sbx *Sandbox, opts createOptions
 // cloneReInitRuntime re-initializes the runtime if needed
 func cloneReInitRuntime(ctx context.Context, sbx *Sandbox, opts createOptions, initRuntimeOpts *config.InitRuntimeOptions, metrics CloneAttemptMetrics, rtOpts ...runtime.Option) (CloneAttemptMetrics, error) {
 	log := klog.FromContext(ctx).WithValues("checkpointID", opts.Source, "step", "5.reInitRuntime")
-	if initRuntimeOpts == nil {
+	if initRuntimeOpts == nil || initRuntimeOpts.SkipInit {
 		return metrics, nil
 	}
 	log.Info("re-init runtime")
 	var err error
-	metrics.InitRuntime, err = runtime.InitRuntime(ctx, sbx.Sandbox, *initRuntimeOpts, sbx.refreshFunc(), rtOpts...)
+	refresh := sbx.refreshFunc()
+	if sbx.Spec.StartupMode == v1alpha1.StartupModeDeferred {
+		refresh = nil // do not retarget an already-bound Deferred preparation
+	}
+	metrics.InitRuntime, err = runtime.InitRuntime(ctx, sbx.Sandbox, *initRuntimeOpts, refresh, rtOpts...)
 	metrics.Total += metrics.InitRuntime
 	if err != nil {
 		log.Error(err, "failed to init runtime")
@@ -579,6 +621,7 @@ func newSandboxFromTemplate(opts createOptions, tmpl *v1alpha1.SandboxTemplate, 
 		Spec: v1alpha1.SandboxSpec{
 			PersistentContents: tmplCopy.Spec.PersistentContents,
 			Runtimes:           tmplCopy.Spec.Runtimes,
+			StartupMode:        tmplCopy.Spec.StartupMode,
 			// Pause behavior travels with the template. A clone that dropped these
 			// would keep running forever while its source sandbox auto-pauses, so
 			// every field the template carries about pausing is copied here.
@@ -747,6 +790,7 @@ func CreateCheckpoint(ctx context.Context, sbx *v1alpha1.Sandbox, cache infracac
 			Template:             podTemplate,
 			VolumeClaimTemplates: sbx.Spec.VolumeClaimTemplates,
 			Runtimes:             sbx.Spec.Runtimes,
+			StartupMode:          sbx.Spec.StartupMode,
 			PauseStrategy:        sbx.Spec.PauseStrategy,
 			// The probes and the policy that reads them must be recorded together:
 			// an AutoPausePolicy names a probe, so a template holding the policy

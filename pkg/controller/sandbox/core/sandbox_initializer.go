@@ -38,6 +38,8 @@ import (
 	runtimeconfig "github.com/openkruise/agents/pkg/utils/runtime/config"
 )
 
+const startupPublicationUncertainReason = "StartupPublicationUncertain"
+
 // defaultSandboxInitializer wraps the package-level Initialize function to implement SandboxInitializer.
 type defaultSandboxInitializer struct {
 	client          client.Client
@@ -53,6 +55,21 @@ type defaultSandboxInitializer struct {
 
 func (d *defaultSandboxInitializer) Initialize(ctx context.Context, box *agentsv1alpha1.Sandbox, newStatus *agentsv1alpha1.SandboxStatus) error {
 	err := d.doInitialize(ctx, box, newStatus)
+	if errors.Is(err, utilruntime.ErrStartupDeliveryPending) || errors.Is(err, utilruntime.ErrStartupPublicationUncertain) {
+		reason, message := "StartupDeliveryPending", utilruntime.ErrStartupDeliveryPending.Error()
+		if errors.Is(err, utilruntime.ErrStartupPublicationUncertain) {
+			reason, message = startupPublicationUncertainReason, utilruntime.ErrStartupPublicationUncertain.Error()
+		}
+		var apiErr *utilruntime.APIError
+		if errors.As(err, &apiErr) {
+			message = fmt.Sprintf("%s (HTTP %d)", message, apiErr.StatusCode)
+		}
+		utils.SetSandboxCondition(newStatus, metav1.Condition{
+			Type: string(agentsv1alpha1.RuntimeInitialized), Status: metav1.ConditionFalse,
+			Reason: reason, Message: message, LastTransitionTime: metav1.Now(),
+		})
+		return nil
+	}
 	if err != nil {
 		klog.FromContext(ctx).Error(err, "post-resume/upgrade initialization failed", "sandbox", klog.KObj(box))
 		d.recorder.Event(box, corev1.EventTypeWarning, string(agentsv1alpha1.RuntimeInitialized),
@@ -161,66 +178,81 @@ func Initialize(ctx context.Context, box *agentsv1alpha1.Sandbox, newStatus *age
 	}
 	logger := klog.FromContext(ctx).WithValues("sandbox", klog.KObj(box))
 
-	// build a lightweight sandbox object with the latest status for runtime operations
-	sbxForInit := &agentsv1alpha1.Sandbox{
-		ObjectMeta: box.ObjectMeta,
-		Status:     *newStatus,
+	sbxForInit := box.DeepCopy()
+	sbxForInit.Status = *newStatus.DeepCopy()
+
+	var startupRequest *runtimeconfig.InitRuntimeOptions
+	if utils.IsClaimedDeferredSandbox(box) {
+		var err error
+		startupRequest, err = utilruntime.GetInitRuntimeRequest(box)
+		if err != nil {
+			return err
+		}
+		if startupRequest == nil {
+			return fmt.Errorf("claimed Deferred sandbox has no recorded startup data")
+		}
+		if startupRequest.StartupDelivered && startupRequest.StartupPodUID == string(sbxForInit.Status.PodInfo.PodUID) {
+			return nil
+		}
+		initCondition := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.RuntimeInitialized))
+		// An unfinished claim or an unconfirmed replay can still have remote post-processes in flight.
+		var pendingErr error
+		if initCondition != nil && initCondition.Reason == startupPublicationUncertainReason {
+			pendingErr = utilruntime.ErrStartupPublicationUncertain
+		} else if !startupRequest.StartupDelivered {
+			pendingErr = utilruntime.ErrStartupDeliveryPending
+		}
+		published, err := utilruntime.StartupDataPublished(ctx, sbxForInit, rtOpts...)
+		if err != nil {
+			return errors.Join(pendingErr, fmt.Errorf("failed to verify startup publication: %w", err))
+		}
+		if published {
+			return utilruntime.RecordStartupDelivered(ctx, sbxForInit, client)
+		}
+		if pendingErr != nil {
+			return pendingErr
+		}
 	}
 
-	// External webhook gate: an armed sandbox waits for the registered
-	// approver's synchronous approval before runtime re-initialization
-	// delivers credentials and before CSI volumes re-mount. Errors ride the
-	// normal Initialize error path.
-	if err := externalhook.WaitForApproval(ctx, box); err != nil {
-		return fmt.Errorf("external webhook did not approve sandbox: %w", err)
-	}
-
-	// Re-init runtime
-	// TODO: check whether agent-runtime is available in sandbox, if not, we should just return and skip the initialization
-	if err := reinitRuntime(ctx, logger, box, sbxForInit, rtOpts...); err != nil {
-		return err
-	}
-
-	// Re-issue and propagate the security token before re-mounting CSI storage.
-	// Ordering mirrors the claim flow (InitRuntime -> SecurityToken -> CSIMount):
-	// the freshly recreated runtime holds no token, so the credential must be
-	// delivered before agent-identity CSI mounts below rely on it.
-	if err := reinitSecurityToken(ctx, client, sbxForInit, rtOpts...); err != nil {
-		return err
-	}
-
-	// Re-mount CSI storage (concurrent)
-	csiMountConfigRequests, err := utilruntime.GetCsiMountExtensionRequest(box)
-	if err != nil {
-		logger.Error(err, "failed to get csi mount request")
-		return fmt.Errorf("failed to get csi mount request: %w", err)
-	}
-
-	if len(csiMountConfigRequests) != 0 {
-		logger.Info("will re-mount csi storage after resume or upgrade", "count", len(csiMountConfigRequests))
-		csiMountHandler := csimountutils.NewCSIMountHandler(client, apiReader, storageRegistry, utils.DefaultSandboxDeployNamespace)
-
-		// Resolve all CSIMountConfig annotations into MountConfig (driver + publish request)
-		var mountOptionList []runtimeconfig.MountConfig
-		for _, req := range csiMountConfigRequests {
-			driverName, publishRequest, genErr := csiMountHandler.GenerateNodePublishVolumeRequest(ctx, req)
-			if genErr != nil {
-				return fmt.Errorf("failed to generate csi mount options config for sandbox, err: %v", genErr)
+	// A replay on a replacement Pod is fenced by a durable attempt record.
+	// The non-idempotent steps below run only when no attempt has started on
+	// this Pod; once they complete, a later reconcile may only republish.
+	replayPrepared := false
+	if startupRequest != nil {
+		podUID := string(sbxForInit.Status.PodInfo.PodUID)
+		if attempt := startupRequest.StartupAttempt; attempt != nil && attempt.PodUID == podUID {
+			if !attempt.Prepared || attempt.Revision != sbxForInit.Status.UpdateRevision {
+				return fmt.Errorf("%w: replay preparation on Pod %s cannot be verified", utilruntime.ErrStartupPublicationUncertain, podUID)
 			}
-			mountOptionList = append(mountOptionList, runtimeconfig.MountConfig{
-				Driver:         driverName,
-				PublishRequest: publishRequest,
-			})
+			replayPrepared = true
 		}
+	}
+	if !replayPrepared {
+		// External webhook gate: an armed sandbox waits for the registered
+		// approver's synchronous approval before recording an attempt,
+		// delivering credentials, or remounting CSI volumes. Errors ride the
+		// normal Initialize error path.
+		if err := externalhook.WaitForApproval(ctx, box); err != nil {
+			return fmt.Errorf("external webhook did not approve sandbox: %w", err)
+		}
+		if startupRequest != nil {
+			if err := utilruntime.SetStartupPreparation(ctx, sbxForInit, client, false); err != nil {
+				return err
+			}
+		}
+		if err := replayPostProcesses(ctx, logger, box, sbxForInit, client, apiReader, storageRegistry, rtOpts...); err != nil {
+			return err
+		}
+		if startupRequest != nil {
+			if err := utilruntime.SetStartupPreparation(ctx, sbxForInit, client, true); err != nil {
+				return err
+			}
+		}
+	}
 
-		// Cleanup ProcessCSIMounts for concurrent mount execution
-		duration, mountErr := utilruntime.ProcessCSIMounts(ctx, sbxForInit, runtimeconfig.CSIMountOptions{
-			MountOptionList: mountOptionList,
-		}, rtOpts...)
-		if mountErr != nil {
-			return fmt.Errorf("failed to perform ReCSIMount after resume: %w", mountErr)
-		}
-		logger.Info("ReCSIMount completed after resume or upgrade", "costTime", duration)
+	if startupRequest != nil {
+		_, err := utilruntime.DeliverStartupData(ctx, sbxForInit, client, rtOpts...)
+		return err
 	}
 	return nil
 }
@@ -271,5 +303,59 @@ func reinitSecurityToken(ctx context.Context, c client.Client, sbxForInit *agent
 		return fmt.Errorf("failed to reinitialize security token after resume: %w", err)
 	}
 	logger.Info("security token re-issued after resume or upgrade")
+	return nil
+}
+
+// replayPostProcesses repeats the non-idempotent post-processing of the
+// original delivery on a replacement Pod.
+func replayPostProcesses(ctx context.Context, logger klog.Logger, box, sbxForInit *agentsv1alpha1.Sandbox, client client.Client,
+	apiReader client.Reader, storageRegistry storages.VolumeMountProviderRegistry, rtOpts ...utilruntime.Option) error {
+	// Re-init runtime
+	// TODO: check whether agent-runtime is available in sandbox, if not, we should just return and skip the initialization
+	if err := reinitRuntime(ctx, logger, box, sbxForInit, rtOpts...); err != nil {
+		return err
+	}
+
+	// Re-issue and propagate the security token before re-mounting CSI storage.
+	// Ordering mirrors the claim flow (InitRuntime -> SecurityToken -> CSIMount):
+	// the freshly recreated runtime holds no token, so the credential must be
+	// delivered before agent-identity CSI mounts below rely on it.
+	if err := reinitSecurityToken(ctx, client, sbxForInit, rtOpts...); err != nil {
+		return err
+	}
+
+	// Re-mount CSI storage (concurrent)
+	csiMountConfigRequests, err := utilruntime.GetCsiMountExtensionRequest(box)
+	if err != nil {
+		logger.Error(err, "failed to get csi mount request")
+		return fmt.Errorf("failed to get csi mount request: %w", err)
+	}
+
+	if len(csiMountConfigRequests) != 0 {
+		logger.Info("will re-mount csi storage after resume or upgrade", "count", len(csiMountConfigRequests))
+		csiMountHandler := csimountutils.NewCSIMountHandler(client, apiReader, storageRegistry, utils.DefaultSandboxDeployNamespace)
+
+		// Resolve all CSIMountConfig annotations into MountConfig (driver + publish request)
+		var mountOptionList []runtimeconfig.MountConfig
+		for _, req := range csiMountConfigRequests {
+			driverName, publishRequest, genErr := csiMountHandler.GenerateNodePublishVolumeRequest(ctx, req)
+			if genErr != nil {
+				return fmt.Errorf("failed to generate csi mount options config for sandbox, err: %v", genErr)
+			}
+			mountOptionList = append(mountOptionList, runtimeconfig.MountConfig{
+				Driver:         driverName,
+				PublishRequest: publishRequest,
+			})
+		}
+
+		// Cleanup ProcessCSIMounts for concurrent mount execution
+		duration, mountErr := utilruntime.ProcessCSIMounts(ctx, sbxForInit, runtimeconfig.CSIMountOptions{
+			MountOptionList: mountOptionList,
+		}, rtOpts...)
+		if mountErr != nil {
+			return fmt.Errorf("failed to perform ReCSIMount after resume: %w", mountErr)
+		}
+		logger.Info("ReCSIMount completed after resume or upgrade", "costTime", duration)
+	}
 	return nil
 }
