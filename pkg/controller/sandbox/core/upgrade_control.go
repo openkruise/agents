@@ -736,6 +736,30 @@ const (
 // specify installer.timeoutSeconds.
 const defaultInstallerTimeoutSeconds = 600
 
+// upgradePodWaitRequeueInterval bounds how long an in-flight UpgradePod step
+// waits on watch events before the controller re-observes it.
+const upgradePodWaitRequeueInterval = 5 * time.Second
+
+// UpgradePodWaitRequeue returns the heartbeat delay for an in-flight UpgradePod
+// step. The step normally resumes from Pod or Sandbox events, but a missed or
+// already-consumed event must not leave the sandbox unreconciled. Terminal
+// failures and terminal initialization outcomes return zero, as do other
+// upgrade stages.
+func UpgradePodWaitRequeue(status *agentsv1alpha1.SandboxStatus) time.Duration {
+	if status == nil || status.Phase != agentsv1alpha1.SandboxUpgrading {
+		return 0
+	}
+	cond := sandboxobservation.Condition(status, string(agentsv1alpha1.SandboxConditionUpgrading))
+	if cond == nil || cond.Status != metav1.ConditionFalse ||
+		cond.Reason != agentsv1alpha1.SandboxUpgradingReasonUpgradePod {
+		return 0
+	}
+	if runtimeInitExternalWebhookTerminal(status) {
+		return 0
+	}
+	return upgradePodWaitRequeueInterval
+}
+
 // InstallerUpgradeDeadline keeps timeout evaluation and scheduled reconciliation on the same fixed deadline.
 func InstallerUpgradeDeadline(box *agentsv1alpha1.Sandbox, status *agentsv1alpha1.SandboxStatus) time.Time {
 	policy := box.Spec.UpgradePolicy

@@ -593,6 +593,10 @@ func (r *SandboxReconciler) ensurePhase(ctx context.Context, logger klog.Logger,
 				requeueAfter = earlierRequeue(requeueAfter, time.Second)
 				upgradeErr = nil
 			}
+		} else if upgradeErr == nil {
+			// An in-flight UpgradePod step resumes from watch events; keep a
+			// bounded heartbeat so a missed or consumed event cannot stall it.
+			requeueAfter = earlierRequeue(requeueAfter, core.UpgradePodWaitRequeue(args.NewStatus))
 		}
 		return requeueAfter, nil, nil, upgradeErr
 	case agentsv1alpha1.SandboxRecycling:

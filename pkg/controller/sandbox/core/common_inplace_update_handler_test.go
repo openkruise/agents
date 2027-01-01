@@ -2305,9 +2305,9 @@ func TestInplaceEngineSteps(t *testing.T) {
 		expectPodVersion       bool
 		readyAfterPatch        corev1.ConditionStatus
 	}{
-		{name: "metadata success", kind: "metadata", step: inplaceUpdateStepSucceeded},
-		{name: "metadata returns newly unready pod", kind: "metadata", readyAfterPatch: corev1.ConditionFalse, step: inplaceUpdateStepSucceeded},
-		{name: "metadata returns newly ready pod", kind: "metadata", readyAfterPatch: corev1.ConditionTrue, step: inplaceUpdateStepSucceeded},
+		{name: "metadata success", kind: "metadata", step: inplaceUpdateStepSucceeded, expectPodVersion: true},
+		{name: "metadata returns newly unready pod", kind: "metadata", readyAfterPatch: corev1.ConditionFalse, step: inplaceUpdateStepSucceeded, expectPodVersion: true},
+		{name: "metadata returns newly ready pod", kind: "metadata", readyAfterPatch: corev1.ConditionTrue, step: inplaceUpdateStepSucceeded, expectPodVersion: true},
 		{name: "pending image returns newly unready pod", kind: "image", readyAfterPatch: corev1.ConditionFalse, step: inplaceUpdateStepInProgress, expectPodVersion: true},
 		{name: "no write needed", kind: "noop", step: inplaceUpdateStepSucceeded},
 		{name: "image delivered", kind: "image", step: inplaceUpdateStepInProgress, expectPodVersion: true},
@@ -2315,7 +2315,7 @@ func TestInplaceEngineSteps(t *testing.T) {
 		{name: "resize delivered", kind: "resize", step: inplaceUpdateStepInProgress, expectPodVersion: true},
 		{name: "resources and image delivered", kind: "combined", step: inplaceUpdateStepInProgress, expectPodVersion: true},
 		{name: "resize fails observation after write", kind: "resize-written-infeasible", step: inplaceUpdateStepFailed, class: inplaceupdate.InplaceUpdateRejected, hasError: true, terminal: true, expectPodVersion: true},
-		{name: "metadata with pending image keeps observing", kind: "metadata-pending-image", step: inplaceUpdateStepInProgress},
+		{name: "metadata with pending image keeps observing", kind: "metadata-pending-image", step: inplaceUpdateStepInProgress, expectPodVersion: true},
 		{name: "metadata with pending resources and image keeps observing", kind: "metadata-pending-combined", step: inplaceUpdateStepInProgress, expectPodVersion: true},
 		{name: "untracked", kind: "untracked", step: inplaceUpdateStepFailed, class: inplaceupdate.InplaceUpdateRejected, hasError: true, terminal: true},
 		{name: "injected init container unchanged", kind: "init-injected", step: inplaceUpdateStepSucceeded},
