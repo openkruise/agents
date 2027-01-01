@@ -408,7 +408,7 @@ Every delegation read checks the state, scopes, and Access Token expiration:
 
 ## 7. Service API contract
 
-The token endpoints use HTTPS with `Content-Type: application/json`. The control-plane token responses use `requestId`; the public JSON endpoints retain `request_id`. Token endpoints also return `X-Request-ID`, and timestamps use UTC RFC 3339. The public listener serves discovery, JWKS, Principal exchange, resource lookup, and the OAuth2 callback. The control-plane listener serves only Agent Token issuance.
+The token endpoints use HTTPS with `Content-Type: application/json`. Control-plane token responses and successful Principal Token exchange responses use `requestId`. Resource lookup responses and public token endpoint errors use `request_id`. Token endpoints also return `X-Request-ID`, and timestamps use UTC RFC 3339. The public listener serves discovery, JWKS, Principal exchange, resource lookup, and the OAuth2 callback. The control-plane listener serves only Agent Token issuance.
 
 ### 7.1 Sensitive fields
 
@@ -426,13 +426,13 @@ HTTP 200 returns `requestId`, `accessToken`, and `accessTokenExpiration`. Errors
 
 The Access Token is delivered through the TLS runtime API to `/var/opt/sandbox/agent-token`, and expiry is recorded only after a successful atomic replacement. Pod metadata is an informer snapshot, not an immediate revocation guarantee. Principal exchange, resource access, and the OAuth callback do not read or watch Sandbox CRs. They use the issued AgentIdentity and recheck current identity and authorization policy.
 
-Upgrade the community control-plane caller and identity manager together. An older caller that expects a token pair cannot use the new response, and the identity manager does not serve `POST /` or `POST /agent-tokens/refresh`. Remove `--agent-envinfo-key-dir`, `--controlplane-mtls-only`, `--controlplane-service-account-audience`, and `--controlplane-admin-service-account` from existing community identity manager arguments if present. Previously signed Agent Access Tokens can still be exchanged while valid; legacy environment claims are not needed.
+Upgrade the community control-plane caller and identity manager together. An older caller that expects a token pair cannot use the new response, and the identity manager does not serve `POST /` or `POST /agent-tokens/refresh`. Remove `--agent-envinfo-key-dir`, `--controlplane-mtls-only`, `--controlplane-service-account-audience`, and `--controlplane-admin-service-account` from existing community identity manager arguments if present. Principal Token exchange requires an Agent Token with audience `agent-identity-manager`. Tokens with the former audience are not accepted, even if they have not expired.
 
 ### 7.3 ExchangePrincipalToken
 
-`POST /oauth2/exchange-principal-token` takes `Authorization: Bearer <agent-token>` and a JSON `id_token` field. The caller cannot override the Agent or Sandbox identity.
+`POST /oauth2/exchange-principal-token` takes `Authorization: Bearer <agent-token>` and a JSON `userToken` field containing the user's OIDC ID Token. The caller cannot override the Agent or Sandbox identity.
 
-Response: `principal_token`, `expires_at`, `request_id`.
+HTTP 200 returns `accessToken` (the Principal Token), `accessTokenExpiration` (its expiration time), and `requestId`.
 
 The server sets the Principal Token `aud` claim to `credential-provider`; callers cannot override it.
 
@@ -460,7 +460,7 @@ Only after the delegation is saved does the callback return a `200 OK` HTML conf
 
 ### 7.6 Error semantics
 
-Token endpoint errors return a non-sensitive `error`, a machine-readable `reason`, and `request_id`. Use the HTTP status to classify retries.
+Public token endpoint errors return a non-sensitive `error`, a machine-readable `reason`, and `request_id`. Use the HTTP status to classify retries.
 
 | HTTP status | Typical cause | Handling |
 |---|---|---|

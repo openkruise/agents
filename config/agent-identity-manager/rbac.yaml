@@ -74,6 +74,34 @@ subjects:
     name: agent-identity-manager
     namespace: sandbox-system
 ---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: agent-identity-manager-election
+  namespace: sandbox-system
+rules:
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["create"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    resourceNames: ["agent-identity-manager"]
+    verbs: ["get", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: agent-identity-manager-election
+  namespace: sandbox-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: agent-identity-manager-election
+subjects:
+  - kind: ServiceAccount
+    name: agent-identity-manager
+    namespace: sandbox-system
+---
 # OAuth records are written in the provider's own namespace. Keep the root
 # encryption keys outside Kubernetes Secrets.
 apiVersion: rbac.authorization.k8s.io/v1

@@ -52,6 +52,13 @@ import (
 // which is what stops an idle connection holding a slot open indefinitely.
 const readHeaderTimeout = 5 * time.Second
 
+// perReplicaRunnable keeps issuer serving and readiness independent of leadership.
+type perReplicaRunnable struct {
+	manager.RunnableFunc
+}
+
+func (perReplicaRunnable) NeedLeaderElection() bool { return false }
+
 // IssuerConfig is the operator-supplied configuration for token issuance.
 //
 // Every field names a path or URL the operator chose. None of it is derived
@@ -184,14 +191,14 @@ func addIssuer(mgr ctrl.Manager, cfg IssuerConfig, publicKeys *jwksCache) (*jwti
 		}); err != nil {
 			return nil, err
 		}
-		if err := mgr.Add(manager.RunnableFunc(func(ctx context.Context) error {
+		if err := mgr.Add(perReplicaRunnable{RunnableFunc: func(ctx context.Context) error {
 			if mgr.GetCache().WaitForCacheSync(ctx) {
 				ready.Store(true)
 				<-ctx.Done()
 				ready.Store(false)
 			}
 			return nil
-		})); err != nil {
+		}}); err != nil {
 			return nil, err
 		}
 	}
@@ -264,12 +271,12 @@ func addIssuerListener(mgr ctrl.Manager, address, certFile, keyFile string, hand
 		return err
 	}
 
-	if err := mgr.Add(manager.RunnableFunc(watcher.Start)); err != nil {
+	if err := mgr.Add(watcher); err != nil {
 		return nil, closeListener(fmt.Errorf("register the certificate watcher: %w", err))
 	}
-	if err := mgr.Add(manager.RunnableFunc(func(ctx context.Context) error {
+	if err := mgr.Add(perReplicaRunnable{RunnableFunc: func(ctx context.Context) error {
 		return serve(ctx, server, listener)
-	})); err != nil {
+	}}); err != nil {
 		return nil, closeListener(fmt.Errorf("register issuer endpoints: %w", err))
 	}
 	return closeListener, nil

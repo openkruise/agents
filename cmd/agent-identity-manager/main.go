@@ -40,6 +40,7 @@ import (
 	"github.com/openkruise/agents/client"
 	"github.com/openkruise/agents/pkg/agent-identity-manager"
 	"github.com/openkruise/agents/pkg/identity/aead"
+	"github.com/openkruise/agents/pkg/utils"
 )
 
 var (
@@ -56,8 +57,10 @@ func main() {
 	var metricsAddr, probeAddr string
 	var issuerCfg agentidentitymanager.IssuerConfig
 	var encryptionKeyDir string
+	var leaderElect bool
 	flag.StringVar(&metricsAddr, "metrics-bind-address", ":8080", "The address the metric endpoint binds to.")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
+	flag.BoolVar(&leaderElect, "leader-elect", true, "Use leader election for reconciliation and background maintenance. HTTPS endpoints run on all replicas.")
 
 	// JWT issuer identity and signing. The URL becomes the iss claim, and
 	// JWKS publishes the public key corresponding to the signing key.
@@ -100,6 +103,9 @@ func main() {
 	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
 	issuerCfg.PodNamespace = os.Getenv("POD_NAMESPACE")
+	if issuerCfg.PodNamespace == "" {
+		issuerCfg.PodNamespace = utils.DefaultSandboxDeployNamespace
+	}
 
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
 
@@ -113,9 +119,12 @@ func main() {
 	}
 
 	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
-		Scheme:                 scheme,
-		Metrics:                metricsserver.Options{BindAddress: metricsAddr},
-		HealthProbeBindAddress: probeAddr,
+		Scheme:                  scheme,
+		Metrics:                 metricsserver.Options{BindAddress: metricsAddr},
+		HealthProbeBindAddress:  probeAddr,
+		LeaderElection:          leaderElect,
+		LeaderElectionID:        "agent-identity-manager",
+		LeaderElectionNamespace: issuerCfg.PodNamespace,
 	})
 	if err != nil {
 		setupLog.Error(err, "unable to start manager")

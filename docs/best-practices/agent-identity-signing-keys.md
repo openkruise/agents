@@ -116,25 +116,26 @@ so it must be rolled after the new key is published.
 
 ## Step 5: Verify a minted token
 
-The claims an agent token carries, which a consumer can check without calling back to the manager:
+For an Agent Token minted by the control-plane mTLS endpoint (`POST /agent-tokens`), verify the
+signature with the public key selected by the JWT header's `kid` from the configured issuer's JWKS.
+Then verify these claims:
 
-| Claim | Meaning |
+| Claim | Expected value |
 |---|---|
-| `iss` | the issuer URL, matched exactly |
-| `sub` | `agent:<namespace>:<agent-identity-name>` |
-| `aud` | `agent-identity-manager` |
-| `token_type` | `agent` |
-| `namespace` | the sandbox's namespace |
-| `agent_identity_name` | the AgentIdentity the sandbox selected |
-| `sandbox_uid` | the sandbox's immutable UID |
-| `iat`, `nbf`, `exp` | all present; `nbf` equals `iat` |
+| `iss` | Exactly the configured issuer URL |
+| `sub` | `spiffe://agentidentity.openkruise.io/ns/<namespace>/agent/<agent-identity-name>/sandbox/<sandbox-name>` |
+| `aud` | Contains `agent-identity-manager` |
+| `tokenType` | Exactly `Agent` (case-sensitive) |
+| `tokenId` | An identifier generated for this issuance, prefixed with `agent_` |
+| `sandboxId` | A non-empty Sandbox identifier, not the Kubernetes UID |
+| `iat`, `nbf`, `exp` | All present and valid; the issuer sets `nbf` equal to `iat` |
 
-`namespace`, `agent_identity_name` and `sandbox_uid` are read by the control plane from the Sandbox
-object. A caller cannot assert them, which is why a consumer can trust them.
+The namespace and AgentIdentity name are part of `sub`, not separate claims. The endpoint checks
+that the Pod's controller owner reference matches the Sandbox name and UID in the issuance request
+before signing. The UID is not included in the JWT and is not required when verifying it.
 
-Check `token_type` and `aud` as well as the signature. The agent token and the sandbox gateway
-access token may be signed by the same key, so a consumer that validates only the signature would
-accept either one wherever it expects the other. Those two claims are what keeps them distinct.
+Check `tokenType` and `aud` as well as the signature. A valid signature alone does not establish
+that a token is an Agent Token intended for the Agent Identity Manager.
 
 ## Troubleshooting
 
