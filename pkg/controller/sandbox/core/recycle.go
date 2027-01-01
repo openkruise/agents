@@ -26,6 +26,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/record"
@@ -235,8 +236,8 @@ func (r *SandboxRecycleControl) ensureCSIResetSignal(ctx context.Context, box *a
 
 // validateRecyclePreconditions performs all pre-condition checks before the
 // recycle state machine begins: pool label, SandboxSet existence, template-hash
-// currency, and Pod health. It returns the SandboxSet (needed by later stages)
-// and an error if any check fails.
+// currency, containers matching the pool template, and Pod health. It returns the
+// SandboxSet (needed by later stages) and an error if any check fails.
 func (r *SandboxRecycleControl) validateRecyclePreconditions(ctx context.Context, args EnsureFuncArgs) (*agentsv1alpha1.SandboxSet, error) {
 	box := args.Box
 
@@ -264,6 +265,10 @@ func (r *SandboxRecycleControl) validateRecyclePreconditions(ctx context.Context
 			box.Labels[agentsv1alpha1.LabelTemplateHash], sbs.Name, sbs.Status.UpdateRevision)
 	}
 
+	if err := r.validateContainersMatchPool(ctx, box, sbs); err != nil {
+		return nil, err
+	}
+
 	// A nil Pod during recycle is an abnormal state — the sandbox should always
 	// have a running Pod. Fail immediately rather than waiting indefinitely.
 	if args.Pod == nil {
@@ -278,6 +283,35 @@ func (r *SandboxRecycleControl) validateRecyclePreconditions(ctx context.Context
 	}
 
 	return sbs, nil
+}
+
+// validateContainersMatchPool rejects a sandbox whose container images or
+// resources differ from the pool template. A claim with inplaceUpdate or a
+// SandboxUpdateOps changes them without changing the template-hash label, and
+// resetSandboxForPool does not restore them: memory cannot be lowered in place. Pod template metadata is not
+// compared because every claim changes it.
+func (r *SandboxRecycleControl) validateContainersMatchPool(ctx context.Context, box *agentsv1alpha1.Sandbox, sbs *agentsv1alpha1.SandboxSet) error {
+	template, err := utils.GetTemplateSpec(ctx, r.client, sbs.Namespace, &sbs.Spec)
+	if err != nil {
+		err = fmt.Errorf("failed to resolve the template of SandboxSet %s: %w", sbs.Name, err)
+		if apierrors.IsNotFound(err) {
+			// Fail as for a missing SandboxSet. This check runs before the recycle
+			// timeout, so retrying could keep the sandbox in Recycling forever.
+			return err
+		}
+		return &RetriableError{Err: err}
+	}
+	if template == nil || box.Spec.Template == nil {
+		return nil
+	}
+	sameContainer := func(current, desired corev1.Container) bool {
+		return current.Name == desired.Name && current.Image == desired.Image &&
+			equality.Semantic.DeepEqual(current.Resources, desired.Resources)
+	}
+	if !slices.EqualFunc(box.Spec.Template.Spec.Containers, template.Spec.Containers, sameContainer) {
+		return fmt.Errorf("sandbox container images or resources differ from the template of SandboxSet %s, sandbox cannot be recycled", sbs.Name)
+	}
+	return nil
 }
 
 func (r *SandboxRecycleControl) handleRecycleInProgress(ctx context.Context, args EnsureFuncArgs, recycleCond *metav1.Condition) (time.Duration, error) {
