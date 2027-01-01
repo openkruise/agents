@@ -226,17 +226,21 @@ func (t *tokenResponseTransport) grantedScopes(unchanged []string) ([]string, er
 		if err != nil {
 			return nil, ErrScopeNotAllowed
 		}
-		if !fields.Has("scope") {
+		scopes := fields["scope"]
+		switch len(scopes) {
+		case 0:
 			return slices.Clone(unchanged), nil
-		}
-		raw = fields.Get("scope")
-	} else {
-		var fields map[string]json.RawMessage
-		if err := json.Unmarshal(t.body.Bytes(), &fields); err != nil {
+		case 1:
+			raw = scopes[0]
+		default:
 			return nil, ErrScopeNotAllowed
 		}
-		scope, present := fields["scope"]
-		if !present {
+	} else {
+		scope, err := jsonTokenScope(t.body.Bytes())
+		if err != nil {
+			return nil, err
+		}
+		if scope == nil {
 			return slices.Clone(unchanged), nil
 		}
 		if err := json.Unmarshal(scope, &raw); err != nil {
@@ -244,6 +248,37 @@ func (t *tokenResponseTransport) grantedScopes(unchanged []string) ([]string, er
 		}
 	}
 	return parseTokenScopes(raw)
+}
+
+func jsonTokenScope(body []byte) (json.RawMessage, error) {
+	d := json.NewDecoder(bytes.NewReader(body))
+	if start, err := d.Token(); err != nil || start != json.Delim('{') {
+		return nil, ErrScopeNotAllowed
+	}
+	var scope, ignored json.RawMessage
+	for d.More() {
+		key, err := d.Token()
+		if err != nil {
+			return nil, ErrScopeNotAllowed
+		}
+		value := &ignored
+		if key == "scope" {
+			if scope != nil {
+				return nil, ErrScopeNotAllowed
+			}
+			value = &scope
+		}
+		if err := d.Decode(value); err != nil {
+			return nil, ErrScopeNotAllowed
+		}
+	}
+	if end, err := d.Token(); err != nil || end != json.Delim('}') {
+		return nil, ErrScopeNotAllowed
+	}
+	if _, err := d.Token(); !errors.Is(err, io.EOF) {
+		return nil, ErrScopeNotAllowed
+	}
+	return scope, nil
 }
 
 func (p *Provider) flowConfig(scopes []string) *oauth2.Config {

@@ -441,6 +441,14 @@ func TestToken(t *testing.T) {
 			wantUntouched: true,
 		},
 		{
+			name:          "form response with identical scope fields is refused",
+			seed:          activeDelegation(time.Minute, oldRefresh),
+			formResponse:  formTokens + "&scope=gist+repo&scope=gist+repo",
+			wantCalls:     1,
+			wantErr:       ErrOAuth2Unavailable,
+			wantUntouched: true,
+		},
+		{
 			name:          "commas are not separators",
 			seed:          activeDelegation(time.Minute, oldRefresh),
 			respond:       refreshedWith(map[string]any{"scope": "repo,gist"}),

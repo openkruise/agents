@@ -65,9 +65,16 @@ args:
   - --encryption-key-dir=/etc/agent-identity/encryption
 ```
 
-This flag enables both Principal Token exchange and GitHub delegation. Leaving it unset disables
-both without affecting Agent Token issuance. A configured but missing or invalid directory causes
-the provider to fail at startup.
+This flag enables Principal Token exchange and initializes OAuth2 user delegation. Leaving it
+unset disables both without affecting Agent Token issuance. A configured but missing or invalid
+directory causes the Agent Identity Manager to fail at startup.
+
+To allow authorization code exchange and token refresh, set `--oauth2-token-endpoints` to a
+comma-separated list of full HTTPS token endpoint URLs, such as `https://oauth.example.com/token`.
+Each `CredentialProvider`'s `spec.oauth2.discovery.tokenEndpoint` must match an entry exactly,
+including its path. A hostname alone does not match a token endpoint with a path. Entries cannot
+contain a query string, fragment, or user information. An empty list permits no token endpoint
+requests but does not disable Principal Token exchange.
 
 ## Step 3: Confirm what loaded
 
@@ -93,8 +100,8 @@ before proceeding to the next stage:
    expired and delegations sealed with it have been re-sealed or deleted.
 
 Dropping a key early makes affected Principal Tokens unusable and can require users to authorize
-again if a stored delegation can no longer be opened. It does not revoke GitHub credentials
-already issued by GitHub.
+again if a stored delegation can no longer be opened. It does not revoke tokens already issued by
+an external OAuth2 authorization server.
 
 ## A note on key lifetime
 
@@ -111,4 +118,5 @@ ceiling is a reason to rotate on a schedule rather than only after a suspected c
 | Agent Identity Manager refuses to start, complaining a key is the wrong length | A key file is not exactly 32 bytes, often from `echo` adding a newline or from base64 text rather than raw bytes |
 | Records fail to open after a rotation | The old key file was removed before everything sealed under it was re-sealed |
 | Records fail to open with no rotation involved | The record was moved between namespaces, principals, agents or providers; sealing binds a record to one address and moving it breaks authentication by design |
-| Principal Token exchange and GitHub delegation endpoints are unavailable | Check that `--encryption-key-dir` is set and the startup log reports the active key ID |
+| Principal Token exchange and OAuth2 user delegation endpoints are unavailable | Check that `--encryption-key-dir` is set and the startup log reports the active key ID |
+| Authorization code exchange or token refresh fails because the token endpoint is not allowed | Check that `--oauth2-token-endpoints` contains the provider's exact HTTPS token endpoint URL, including its path |

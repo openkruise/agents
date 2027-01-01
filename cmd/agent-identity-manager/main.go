@@ -64,6 +64,8 @@ func main() {
 
 	// JWT issuer identity and signing. The URL becomes the iss claim, and
 	// JWKS publishes the public key corresponding to the signing key.
+	// Deploy with a dedicated HTTPS origin without a path prefix, such as
+	// https://identity.example.com. OAuth2 uses that origin for /oauth2/callback.
 	flag.StringVar(&issuerCfg.IssuerURL, "issuer-url", "",
 		"Absolute HTTPS URL this issuer is reachable at. Becomes the iss claim. Required.")
 	flag.StringVar(&issuerCfg.SigningKeyFile, "signing-key-file", "",
