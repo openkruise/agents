@@ -339,6 +339,14 @@ func TestOAuth2CallbackCompletesDelegationForResourcePolling(t *testing.T) {
 	if fresh := authorizationLink(resource(second, provider.Name, []string{"read:items"}, http.StatusOK)); fresh.String() == oldLink.String() {
 		t.Fatal("replacement provider reused the old authorization attempt")
 	}
+
+	var currentSubject securityv1alpha1.AgentIdentity
+	require(t, kube.Get(t.Context(), client.ObjectKeyFromObject(subject), &currentSubject))
+	currentSubject.Status.Conditions = nil
+	require(t, kube.Update(t.Context(), &currentSubject))
+	resource(second, otherProvider.Name, []string{"read:items"}, http.StatusPreconditionFailed)
+	require(t, kube.Delete(t.Context(), &currentSubject))
+	resource(second, otherProvider.Name, []string{"read:items"}, http.StatusNotFound)
 }
 
 func encodeBrowserFixture(t *testing.T, w io.Writer, value any) {

@@ -384,9 +384,9 @@ func TestToken(t *testing.T) {
 				RefreshToken: newRefresh, Scopes: []string{"gist", "repo"}},
 		},
 		{
-			name:         "the same scopes in a different order preserve the grant",
+			name:         "more than 32 scope tokens with the same unique scopes preserve the grant",
 			seed:         activeDelegation(time.Minute, oldRefresh),
-			respond:      refreshedWith(map[string]any{"scope": "repo gist"}),
+			respond:      refreshedWith(map[string]any{"scope": strings.Repeat("repo ", 32) + "gist"}),
 			wantCalls:    1,
 			wantReturned: newAccess,
 			wantStored: &delegation.Delegation{State: delegation.DelegationActive, AccessToken: newAccess,

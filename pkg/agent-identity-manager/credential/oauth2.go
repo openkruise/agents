@@ -75,16 +75,28 @@ func (p *Provider) RequestScopes(requested []string) ([]string, error) {
 	return canonicalScopes(requested), nil
 }
 
+const maxScopeCount = 32
+
 func parseTokenScopes(value string) ([]string, error) {
-	scopes := strings.Split(value, " ")
+	var scopes []string
+	for scope := range strings.SplitSeq(value, " ") {
+		if slices.Contains(scopes, scope) {
+			continue
+		}
+		if len(scopes) == maxScopeCount {
+			return nil, ErrScopeNotAllowed
+		}
+		scopes = append(scopes, scope)
+	}
 	if !validScopes(scopes) {
 		return nil, ErrScopeNotAllowed
 	}
-	return canonicalScopes(scopes), nil
+	slices.Sort(scopes)
+	return scopes, nil
 }
 
 func validScopes(scopes []string) bool {
-	if len(scopes) == 0 || len(scopes) > 32 {
+	if len(scopes) == 0 || len(scopes) > maxScopeCount {
 		return false
 	}
 	for _, scope := range scopes {

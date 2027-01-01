@@ -40,6 +40,7 @@ import (
 )
 
 var errResourceDenied = errors.New("provider access denied")
+var errAgentNotFound = errors.New("agent identity not found")
 var errAgentNotReady = errors.New("agent identity not ready")
 
 type resourceService struct {
@@ -68,7 +69,7 @@ func (s *resourceService) access(ctx context.Context, binding jwtissuer.AgentBin
 	var identity securityv1alpha1.AgentIdentity
 	if err := s.reader.Get(ctx, client.ObjectKey{Namespace: binding.Namespace, Name: binding.AgentIdentityName}, &identity); err != nil {
 		if apierrors.IsNotFound(err) {
-			return access, errAgentNotReady
+			return access, errAgentNotFound
 		}
 		return access, err
 	}
@@ -290,6 +291,8 @@ func writeResourceError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusBadRequest, "requested scope is not allowed")
 	case errors.Is(err, credential.ErrProviderNotFound):
 		writeError(w, http.StatusNotFound, "provider not found")
+	case errors.Is(err, errAgentNotFound):
+		writeError(w, http.StatusNotFound, "agent identity not found")
 	case errors.Is(err, credential.ErrProviderNotReady), errors.Is(err, errAgentNotReady), errors.Is(err, errAuthConfigNotReady):
 		writeError(w, http.StatusPreconditionFailed, "resource authorization is not configured or ready")
 	default:
