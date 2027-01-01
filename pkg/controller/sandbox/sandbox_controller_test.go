@@ -8653,6 +8653,164 @@ func TestReconcile_InstallerUpdateDeadline(t *testing.T) {
 	}
 }
 
+// TestReconcile_UpgradePodWaitRequeue verifies that an in-flight UpgradePod
+// wait schedules a bounded heartbeat, including the metadata-only covered
+// resource case, while terminal failures stop without a requeue.
+func TestReconcile_UpgradePodWaitRequeue(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, agentsv1alpha1.AddToScheme(scheme))
+
+	tests := []struct {
+		name          string
+		mutate        func(box *agentsv1alpha1.Sandbox, pod *corev1.Pod)
+		wantReason    string
+		wantRequeue   bool
+		wantMessage   string
+		expectPatched bool
+	}{
+		{
+			name:          "metadata-only covered target waits for Pod readiness with heartbeat",
+			wantReason:    agentsv1alpha1.SandboxUpgradingReasonUpgradePod,
+			wantRequeue:   true,
+			wantMessage:   "waiting for target configuration and Pod readiness",
+			expectPatched: true,
+		},
+		{
+			name: "terminal UpgradePod failure does not requeue",
+			mutate: func(box *agentsv1alpha1.Sandbox, _ *corev1.Pod) {
+				box.Annotations[agentsv1alpha1.SandboxHashImmutablePart] = "definitely-wrong-hash"
+			},
+			wantReason:  agentsv1alpha1.SandboxUpgradingReasonUpgradePodFailed,
+			wantRequeue: false,
+		},
+	}
+
+	for i, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			start := time.Now().Truncate(time.Second)
+			box := &agentsv1alpha1.Sandbox{
+				ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("upgrade-pod-wait-%d", i), Namespace: "default"},
+				Spec: agentsv1alpha1.SandboxSpec{
+					UpgradePolicy: &agentsv1alpha1.SandboxUpgradePolicy{Type: agentsv1alpha1.SandboxUpgradePolicyInplaceUpdate},
+					EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{
+						Template: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{
+							Name:  "sandbox",
+							Image: "test:v1",
+							Resources: corev1.ResourceRequirements{
+								Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("250m")},
+								Limits:   corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("500m")},
+							},
+						}}}},
+					},
+				},
+				Status: agentsv1alpha1.SandboxStatus{
+					Phase: agentsv1alpha1.SandboxUpgrading,
+					Conditions: []metav1.Condition{{
+						Type:               string(agentsv1alpha1.SandboxConditionUpgrading),
+						Status:             metav1.ConditionFalse,
+						Reason:             agentsv1alpha1.SandboxUpgradingReasonUpgradePod,
+						LastTransitionTime: metav1.NewTime(start),
+					}},
+				},
+			}
+			box.UID = types.UID(box.Name)
+			updateRevision, immutableHash := revision.HashPodTemplate(box.Spec.Template)
+			box.Annotations = map[string]string{agentsv1alpha1.SandboxHashImmutablePart: immutableHash}
+			box.Status.UpdateRevision = updateRevision
+
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:            box.Name,
+					Namespace:       box.Namespace,
+					UID:             types.UID(box.Name + "-pod"),
+					OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(box, agentsv1alpha1.SandboxControllerKind)},
+					Labels:          map[string]string{agentsv1alpha1.PodLabelTemplateHash: "old-revision"},
+				},
+				Spec: corev1.PodSpec{Containers: []corev1.Container{{
+					Name:  "sandbox",
+					Image: "test:v1",
+					Resources: corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("500m")},
+						Limits:   corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("500m")},
+					},
+				}}},
+				Status: corev1.PodStatus{
+					Phase:      corev1.PodRunning,
+					PodIP:      "10.0.0.1",
+					Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionFalse}},
+					ContainerStatuses: []corev1.ContainerStatus{{
+						Name:  "sandbox",
+						Image: "test:v1",
+						State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+						Resources: &corev1.ResourceRequirements{
+							Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("500m")},
+							Limits:   corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("500m")},
+						},
+					}},
+				},
+			}
+			box.Status.PodInfo = agentsv1alpha1.PodInfo{Name: pod.Name, PodUID: pod.UID}
+			if tt.mutate != nil {
+				tt.mutate(box, pod)
+			}
+
+			core.ResourceVersionExpectations.Delete(box)
+			core.ResourceVersionExpectations.Delete(pod)
+			core.ScaleExpectation.DeleteExpectations(utils.GetControllerKey(box))
+			t.Cleanup(func() {
+				core.ResourceVersionExpectations.Delete(box)
+				core.ResourceVersionExpectations.Delete(pod)
+				core.ScaleExpectation.DeleteExpectations(utils.GetControllerKey(box))
+			})
+
+			cli := fake.NewClientBuilder().WithScheme(scheme).
+				WithStatusSubresource(&agentsv1alpha1.Sandbox{}).
+				WithObjects(box, pod).Build()
+			recorder := record.NewFakeRecorder(100)
+			rateLimiter := core.NewRateLimiter()
+			reconciler := &SandboxReconciler{
+				Client: cli, Scheme: scheme, recorder: recorder, rateLimiter: rateLimiter,
+				checkpointControl: core.NewCheckpointControl(cli, recorder),
+				controls: core.NewSandboxControl(core.SandboxControlArgs{
+					Client: cli, Recorder: recorder, RateLimiter: rateLimiter,
+					PodControl: core.NewPodControl(cli, recorder, core.GeneratePodFromSandbox),
+				}),
+			}
+
+			result, err := reconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(box)})
+			require.NoError(t, err)
+
+			updated := &agentsv1alpha1.Sandbox{}
+			require.NoError(t, cli.Get(t.Context(), client.ObjectKeyFromObject(box), updated))
+			cond := sandboxobservation.Condition(&updated.Status, string(agentsv1alpha1.SandboxConditionUpgrading))
+			require.NotNil(t, cond)
+			assert.Equal(t, tt.wantReason, cond.Reason)
+			if tt.wantMessage != "" {
+				assert.Contains(t, cond.Message, tt.wantMessage)
+			}
+			if tt.wantRequeue {
+				assert.Equal(t, core.UpgradePodWaitRequeue(&updated.Status), result.RequeueAfter)
+				assert.Positive(t, result.RequeueAfter)
+			} else {
+				assert.Zero(t, result.RequeueAfter)
+			}
+
+			updatedPod := &corev1.Pod{}
+			require.NoError(t, cli.Get(t.Context(), client.ObjectKeyFromObject(pod), updatedPod))
+			if tt.expectPatched {
+				assert.Equal(t, updateRevision, updatedPod.Labels[agentsv1alpha1.PodLabelTemplateHash])
+				// The covered target is delivered as a metadata-only patch
+				// without resizing the Pod.
+				assert.Equal(t, int64(500), updatedPod.Spec.Containers[0].Resources.Requests.Cpu().MilliValue())
+				assert.Equal(t, int64(500), updatedPod.Spec.Containers[0].Resources.Limits.Cpu().MilliValue())
+			} else {
+				assert.Equal(t, "old-revision", updatedPod.Labels[agentsv1alpha1.PodLabelTemplateHash])
+			}
+		})
+	}
+}
+
 // TestReconcile_ErrorPath_UpdatesSandboxStatus tests that when EnsureSandboxUpdated returns an error,
 // the error path persists sandbox status via updateSandboxStatus before returning the error.
 func TestReconcile_ErrorPath_UpdatesSandboxStatus(t *testing.T) {

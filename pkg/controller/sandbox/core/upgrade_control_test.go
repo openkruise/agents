@@ -5175,3 +5175,72 @@ func TestEnsureSandboxUpgraded_InstallerUpdate(t *testing.T) {
 		}
 	})
 }
+
+func TestUpgradePodWaitRequeue(t *testing.T) {
+	upgradingStatus := func(cond metav1.Condition) *agentsv1alpha1.SandboxStatus {
+		return &agentsv1alpha1.SandboxStatus{
+			Phase:      agentsv1alpha1.SandboxUpgrading,
+			Conditions: []metav1.Condition{cond},
+		}
+	}
+	tests := []struct {
+		name   string
+		status *agentsv1alpha1.SandboxStatus
+		want   time.Duration
+	}{
+		{name: "nil status", status: nil, want: 0},
+		{name: "other phase", status: &agentsv1alpha1.SandboxStatus{Phase: agentsv1alpha1.SandboxRunning}, want: 0},
+		{
+			name: "upgrade pod wait",
+			status: upgradingStatus(metav1.Condition{
+				Type: string(agentsv1alpha1.SandboxConditionUpgrading), Status: metav1.ConditionFalse,
+				Reason: agentsv1alpha1.SandboxUpgradingReasonUpgradePod,
+			}),
+			want: upgradePodWaitRequeueInterval,
+		},
+		{
+			name: "terminal upgrade pod failure",
+			status: upgradingStatus(metav1.Condition{
+				Type: string(agentsv1alpha1.SandboxConditionUpgrading), Status: metav1.ConditionFalse,
+				Reason: agentsv1alpha1.SandboxUpgradingReasonUpgradePodFailed,
+			}),
+			want: 0,
+		},
+		{
+			name: "upgrade pod wait condition true",
+			status: upgradingStatus(metav1.Condition{
+				Type: string(agentsv1alpha1.SandboxConditionUpgrading), Status: metav1.ConditionTrue,
+				Reason: agentsv1alpha1.SandboxUpgradingReasonUpgradePod,
+			}),
+			want: 0,
+		},
+		{
+			name: "other upgrade stage",
+			status: upgradingStatus(metav1.Condition{
+				Type: string(agentsv1alpha1.SandboxConditionUpgrading), Status: metav1.ConditionFalse,
+				Reason: agentsv1alpha1.SandboxUpgradingReasonInstalling,
+			}),
+			want: 0,
+		},
+		{
+			name: "terminal external webhook outcome",
+			status: func() *agentsv1alpha1.SandboxStatus {
+				status := upgradingStatus(metav1.Condition{
+					Type: string(agentsv1alpha1.SandboxConditionUpgrading), Status: metav1.ConditionFalse,
+					Reason: agentsv1alpha1.SandboxUpgradingReasonUpgradePod,
+				})
+				status.Conditions = append(status.Conditions, metav1.Condition{
+					Type: string(agentsv1alpha1.RuntimeInitialized), Status: metav1.ConditionFalse,
+					Reason: agentsv1alpha1.SandboxConditionRuntimeInitReasonExternalWebhookRejected,
+				})
+				return status
+			}(),
+			want: 0,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, UpgradePodWaitRequeue(tt.status))
+		})
+	}
+}
