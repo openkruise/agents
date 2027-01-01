@@ -93,7 +93,7 @@ func admissionClient(t *testing.T) client.Client {
 
 // stopEnvironment tears down the API server. envtest signals SIGTERM, which
 // Windows does not have, so there the processes are killed outright instead
-// of being left behind. Mirrors pkg/agentidentity's stopEnvironment helper.
+// of being left behind. Mirrors pkg/agent-identity-manager's stopEnvironment helper.
 func stopEnvironment(t *testing.T, env *envtest.Environment) {
 	t.Helper()
 	err := env.Stop()
@@ -281,11 +281,8 @@ func TestAgentIdentityAdmission(t *testing.T) {
 	}
 }
 
-// TestAgentRoleAdmission covers §5.7 "actions and resources" for AgentRole
-// (§5.4): each action is pinned to the resource kind it is allowed to name,
-// CredentialProvider resources may never be a wildcard, and a rule naming
-// both actions together can never be satisfied because no resource value
-// matches both kind constraints at once.
+// TestAgentRoleAdmission checks that exchange requires the single wildcard and
+// credential access requires exact provider names. Each needs a separate rule.
 func TestAgentRoleAdmission(t *testing.T) {
 	ctx := context.Background()
 	c := admissionClient(t)
@@ -304,11 +301,12 @@ func TestAgentRoleAdmission(t *testing.T) {
 			}},
 		},
 		{
-			name: "ExchangePrincipalToken with a named AgentIdentity resource",
+			name: "ExchangePrincipalToken with a named AgentIdentity resource is rejected",
 			rules: []securityv1alpha1.AgentRoleRule{{
 				Actions:   []string{"ExchangePrincipalToken"},
 				Resources: []string{"AgentIdentity/checkout-agent"},
 			}},
+			wantErr: "Invalid value",
 		},
 		{
 			name: "GetResourceOAuth2Token with a named CredentialProvider resource",
@@ -323,7 +321,7 @@ func TestAgentRoleAdmission(t *testing.T) {
 				Actions:   []string{"GetResourceOAuth2Token"},
 				Resources: []string{"AgentIdentity/checkout-agent"},
 			}},
-			wantErr: "GetResourceOAuth2Token resources must be CredentialProvider/<name>",
+			wantErr: "Invalid value",
 		},
 		{
 			name: "GetResourceOAuth2Token with a wildcard resource is rejected",
@@ -339,7 +337,15 @@ func TestAgentRoleAdmission(t *testing.T) {
 				Actions:   []string{"ExchangePrincipalToken"},
 				Resources: []string{"CredentialProvider/github-3lo"},
 			}},
-			wantErr: "ExchangePrincipalToken resources must be * or AgentIdentity/<name>",
+			wantErr: "ExchangePrincipalToken resources must contain only *",
+		},
+		{
+			name: "ExchangePrincipalToken with a wildcard and another resource is rejected",
+			rules: []securityv1alpha1.AgentRoleRule{{
+				Actions:   []string{"ExchangePrincipalToken"},
+				Resources: []string{"*", "CredentialProvider/github-3lo"},
+			}},
+			wantErr: "ExchangePrincipalToken resources must contain only *",
 		},
 		{
 			name: "both actions in one rule can never be satisfied",
@@ -470,9 +476,7 @@ func TestAgentRoleBindingAdmission(t *testing.T) {
 
 // TestCredentialProviderAdmission covers §5.7 "structure", "URLs", "actions
 // and resources" (indirectly, via AgentRole) and "OAuth2 field combinations"
-// for CredentialProvider (§5.6). The callbackBaseUrl cases in particular are
-// the kind of one-sided CEL/pattern hole the real API server, and not the
-// fake client, is needed to catch.
+// for CredentialProvider (§5.6) against the real API server.
 func TestCredentialProviderAdmission(t *testing.T) {
 	ctx := context.Background()
 	c := admissionClient(t)
@@ -480,7 +484,7 @@ func TestCredentialProviderAdmission(t *testing.T) {
 
 	validOAuth2 := func() securityv1alpha1.OAuth2Provider {
 		return securityv1alpha1.OAuth2Provider{
-			GrantType: "userFederation",
+			GrantType: "userDelegation",
 			Discovery: securityv1alpha1.OAuth2Discovery{
 				Issuer:                "https://github.com",
 				AuthorizationEndpoint: "https://github.com/login/oauth/authorize",
@@ -492,9 +496,8 @@ func TestCredentialProviderAdmission(t *testing.T) {
 					SecretKeyRef: securityv1alpha1.SecretKeySelector{Name: "github-oauth-secret", Key: "client-secret"},
 				},
 			},
-			UserFederation: &securityv1alpha1.OAuth2UserFederation{
-				CallbackBaseURL: "https://identity.example.com",
-				DefaultScopes:   []string{"repo", "read:user"},
+			UserDelegation: &securityv1alpha1.OAuth2UserDelegation{
+				AllowedScopes: []string{"repo", "read:user"},
 			},
 		}
 	}
@@ -509,12 +512,6 @@ func TestCredentialProviderAdmission(t *testing.T) {
 			mutate: func(s *securityv1alpha1.CredentialProviderSpec) {},
 		},
 		{
-			name: "valid provider with a callback path and no trailing slash",
-			mutate: func(s *securityv1alpha1.CredentialProviderSpec) {
-				s.OAuth2.UserFederation.CallbackBaseURL = "https://identity.example.com/agents"
-			},
-		},
-		{
 			name: "type oauth2 without an oauth2 block is rejected",
 			mutate: func(s *securityv1alpha1.CredentialProviderSpec) {
 				s.OAuth2 = nil
@@ -522,11 +519,11 @@ func TestCredentialProviderAdmission(t *testing.T) {
 			wantErr: "oauth2 is required when type is oauth2",
 		},
 		{
-			name: "grantType userFederation without a userFederation block is rejected",
+			name: "grantType userDelegation without a userDelegation block is rejected",
 			mutate: func(s *securityv1alpha1.CredentialProviderSpec) {
-				s.OAuth2.UserFederation = nil
+				s.OAuth2.UserDelegation = nil
 			},
-			wantErr: "userFederation is required when grantType is userFederation",
+			wantErr: "userDelegation is required when grantType is userDelegation",
 		},
 		{
 			name: "unsupported type is rejected",
@@ -557,39 +554,11 @@ func TestCredentialProviderAdmission(t *testing.T) {
 			wantErr: "tokenEndpoint",
 		},
 		{
-			name: "a callback URL with a query string is rejected",
+			name: "empty allowedScopes is rejected",
 			mutate: func(s *securityv1alpha1.CredentialProviderSpec) {
-				s.OAuth2.UserFederation.CallbackBaseURL = "https://identity.example.com/oauth2/callback?x=1"
+				s.OAuth2.UserDelegation.AllowedScopes = []string{}
 			},
-			wantErr: "callbackBaseUrl",
-		},
-		{
-			name: "a callback URL with a fragment is rejected",
-			mutate: func(s *securityv1alpha1.CredentialProviderSpec) {
-				s.OAuth2.UserFederation.CallbackBaseURL = "https://identity.example.com/callback#frag"
-			},
-			wantErr: "callbackBaseUrl",
-		},
-		{
-			name: "a callback URL carrying user information is rejected",
-			mutate: func(s *securityv1alpha1.CredentialProviderSpec) {
-				s.OAuth2.UserFederation.CallbackBaseURL = "https://attacker:secret@identity.example.com"
-			},
-			wantErr: "callbackBaseUrl",
-		},
-		{
-			name: "a non-https callback URL is rejected",
-			mutate: func(s *securityv1alpha1.CredentialProviderSpec) {
-				s.OAuth2.UserFederation.CallbackBaseURL = "http://identity.example.com"
-			},
-			wantErr: "callbackBaseUrl",
-		},
-		{
-			name: "empty defaultScopes is rejected",
-			mutate: func(s *securityv1alpha1.CredentialProviderSpec) {
-				s.OAuth2.UserFederation.DefaultScopes = []string{}
-			},
-			wantErr: "defaultScopes",
+			wantErr: "allowedScopes",
 		},
 		{
 			name: "unsupported grantType is rejected",

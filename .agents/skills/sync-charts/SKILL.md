@@ -64,7 +64,7 @@ The checker follows only `config/crd/kustomization.yaml`. In check mode, it repo
 
 Controller CRDs are byte-for-byte copies. Manager CRDs live behind the manager chart's `templates/agentio/crds.yaml` glob template, so their chart files carry a chart-owned wrapper: no leading `---` document separator and `metadata.annotations['helm.sh/resource-policy: keep']` (the annotation is chart-managed, like `helm.sh/resource-policy` elsewhere). Both `--apply-crds` and check mode operate on this wrapped form; never write the raw source bytes to `files/agentio/crds/`.
 
-The `security.agents.kruise.io_agentidentities` and `security.agents.kruise.io_agentauthenticationconfigs` CRDs are excluded by policy: they are API-only types with no controller or webhook consumer yet, and the charts deliberately do not ship them. They are recorded in `EXCLUDED_CRDS`; revisit the exclusion once a consumer exists. `security.agents.kruise.io_credentialproviders` is also excluded by policy: its only consumer is the opt-in `agent-identity-provider` component, which the charts do not ship; revisit the exclusion if the charts ever ship that component. The `security.agents.kruise.io_agentroles` and `security.agents.kruise.io_agentrolebindings` CRDs ARE shipped in the manager chart's wrapped form.
+The `security.agents.kruise.io_agentidentities` and `security.agents.kruise.io_agentauthenticationconfigs` CRDs are excluded by policy: they are API-only types with no controller or webhook consumer yet, and the charts deliberately do not ship them. They are recorded in `EXCLUDED_CRDS`; revisit the exclusion once a consumer exists. `security.agents.kruise.io_credentialproviders` is also excluded by policy: its only consumer is the opt-in `agent-identity-manager` component, which the charts do not ship; revisit the exclusion if the charts ever ship that component. The `security.agents.kruise.io_agentroles` and `security.agents.kruise.io_agentrolebindings` CRDs ARE shipped in the manager chart's wrapped form.
 
 If a future resource in `config/crd/kustomization.yaml` has no chart mapping, the checker exits `3` and blocks every `--apply-crds` copy, including mapped resources. Never manually perform a partial copy while that block exists, and never treat it as a time-pressure fast path: ask the user whether the charts should ship the new resource. Add an explicit `CHART_SPEC` mapping and update its test coverage in a separate reviewed skill change before retrying; do not make that policy decision inside a chart-sync PR. `--component` does not bypass this safeguard.
 
@@ -149,7 +149,7 @@ change set from a release-to-source comparison rather than from chart memory:
    the rename, also pass `config/manager` so the rename and its content changes
    are visible. Read the full diff of each changed Deployment manifest. A new
    overlay directory with a Deployment (for example
-   `config/agent-identity-provider`) is a new component, not a drift.
+   `config/agent-identity-manager`) is a new component, not a drift.
 3. For every changed field, draft the chart splice following the sync policy:
    keep `{{ ... }}` templates and chart helpers, prefer updating an existing
    `values.yaml` default or a derived expression over a literal, and do not

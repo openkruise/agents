@@ -22,6 +22,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -32,12 +34,16 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/wait"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	fake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
 	"github.com/openkruise/agents/pkg/identity/aead"
+	"github.com/openkruise/agents/pkg/identity/authzcode"
 )
 
 const storeNamespace = "sandbox-system"
@@ -85,20 +91,35 @@ func testSessionKey() SessionKey {
 
 func testSession(now time.Time) *Session {
 	return &Session{
-		Key:                testSessionKey(),
-		Verifier:           "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
-		AgentIdentity:      "checkout-agent",
-		SandboxName:        "sbx-1",
-		SandboxUID:         "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0",
-		UserIssuer:         "https://idp.example.com",
-		UserSubject:        "alice@example.com",
-		CredentialProvider: "github",
-		Scopes:             []string{"repo:status"},
-		RedirectURI:        "https://agents.example.com/oauth2/callback",
-		CreatedAt:          now,
-		ExpiresAt:          now.Add(10 * time.Minute),
-		Status:             StatusPending,
+		Key:                       testSessionKey(),
+		Verifier:                  "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
+		AgentIdentity:             "checkout-agent",
+		UserIssuer:                "https://idp.example.com",
+		UserSubject:               "alice@example.com",
+		CredentialProvider:        "github",
+		Scopes:                    []string{"repo:status"},
+		RedirectURI:               "https://agents.example.com/oauth2/callback",
+		AgentIdentityUID:          "agent-uid",
+		ProviderUID:               "provider-uid",
+		ProviderConfigFingerprint: "config",
+		AuthorizationURL:          "https://github.com/login/oauth/authorize",
+		ExpiresAt:                 now.Add(10 * time.Minute),
+		Status:                    StatusPending,
 	}
+}
+
+const (
+	testPrincipalID = "principal"
+	testSandboxUID  = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0"
+)
+
+func acquireTestSession(t *testing.T, ctx context.Context, store *SecretSessionStore, candidate *Session, now time.Time) *Session {
+	t.Helper()
+	session, err := store.AcquirePending(ctx, *candidate, testPrincipalID, testSandboxUID, now)
+	if err != nil {
+		t.Fatalf("AcquirePending: %v", err)
+	}
+	return session
 }
 
 func testDelegationKey() DelegationKey {
@@ -116,7 +137,6 @@ func testDelegation(now time.Time) *Delegation {
 		Key:                  testDelegationKey(),
 		AccessToken:          "gho_theAccessToken",
 		RefreshToken:         "ghr_theRefreshToken",
-		ExternalAccountID:    "octocat",
 		Scopes:               []string{"repo:status"},
 		AccessTokenExpiresAt: now.Add(time.Hour),
 		State:                DelegationActive,
@@ -131,15 +151,12 @@ func TestSessionRoundTrip(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now().Truncate(time.Second)
 
-	session := testSession(now)
-	if err := sessions.Create(ctx, session); err != nil {
-		t.Fatalf("Create: %v", err)
-	}
+	session := acquireTestSession(t, ctx, sessions, testSession(now), now)
 	if session.Version == "" {
-		t.Error("Create did not record a version")
+		t.Error("AcquirePending did not record a version")
 	}
 
-	got, err := sessions.Get(ctx, testSessionKey())
+	got, err := sessions.Get(ctx, session.Key)
 	if err != nil {
 		t.Fatalf("Get: %v", err)
 	}
@@ -148,8 +165,6 @@ func TestSessionRoundTrip(t *testing.T) {
 	for _, field := range []struct{ name, got, want string }{
 		{"verifier", got.Verifier, session.Verifier},
 		{"agentIdentity", got.AgentIdentity, session.AgentIdentity},
-		{"sandboxName", got.SandboxName, session.SandboxName},
-		{"sandboxUid", got.SandboxUID, session.SandboxUID},
 		{"userIssuer", got.UserIssuer, session.UserIssuer},
 		{"userSubject", got.UserSubject, session.UserSubject},
 		{"credentialProvider", got.CredentialProvider, session.CredentialProvider},
@@ -170,6 +185,374 @@ func TestSessionRoundTrip(t *testing.T) {
 	}
 }
 
+func pendingCandidate(at time.Time, suffix string) Session {
+	s := testSession(at)
+	s.Key.StateDigest = string(authzcode.State("state-" + suffix).Digest())
+	s.AuthorizationURL = "https://github.com/login/oauth/authorize?state=state-" + suffix
+	return *s
+}
+
+func TestPendingSlotReuseAndReplacement(t *testing.T) {
+	store, _, c := newStores(t)
+	other, err := NewSecretSessionStore(c, testKeyring(t), storeNamespace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	now := time.Now()
+	first := pendingCandidate(now, "first")
+	first.Scopes = []string{"read:user", "repo:status", "read:user"}
+	got := acquireTestSession(t, ctx, store, &first, now)
+	pending := pendingCandidate(now, "other")
+	pending.Scopes = []string{"repo:status", "read:user"}
+	reused := acquireTestSession(t, ctx, other, &pending, now)
+	if reused.Key != got.Key || reused.AuthorizationURL != first.AuthorizationURL {
+		t.Fatal("a second replica did not reuse the same authorization link")
+	}
+	key, err := store.ResolveStateDigest(ctx, got.Key.StateDigest)
+	if err != nil || key != got.Key {
+		t.Fatalf("state lookup failed: %v", err)
+	}
+	claimed, err := store.BeginCallbackExchange(ctx, key, got.Version, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inFlight := acquireTestSession(t, ctx, other, &pending, now)
+	if inFlight.Status != StatusExchanging || inFlight.AuthorizationURL != first.AuthorizationURL {
+		t.Fatal("in-flight authorization was not reused")
+	}
+	next := pendingCandidate(first.ExpiresAt, "replacement")
+	next.Scopes = pending.Scopes
+	replaced := acquireTestSession(t, ctx, other, &next, first.ExpiresAt)
+	if replaced.Key.Slot != key.Slot || replaced.Key.StateDigest == key.StateDigest {
+		t.Fatal("expired attempt was not replaced in the same slot")
+	}
+	if _, err := store.Get(ctx, key); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("old state reached the replacement: %v", err)
+	}
+	if err := store.Finish(ctx, claimed, StatusFailed); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("old callback could finish the replacement: %v", err)
+	}
+}
+
+func TestSweepOrphanedProviders(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		orphan   bool
+		checkErr error
+		uid      string
+		want     int
+	}{
+		{"deleted provider", true, nil, "old-provider", 2},
+		{"current provider", false, nil, "current-provider", 0},
+		{"confirmation unavailable", false, errors.New("unavailable"), "old-provider", 0},
+		{"unbound legacy record", true, nil, "", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithInterceptorFuncs(interceptor.Funcs{
+				Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					// The fake client does not allocate API server UIDs.
+					obj.SetUID("fixture-uid")
+					return cl.Create(ctx, obj, opts...)
+				},
+			}).Build()
+			sessions, err := NewSecretSessionStore(c, testKeyring(t), storeNamespace)
+			if err != nil {
+				t.Fatal(err)
+			}
+			records, err := NewSecretDelegationStore(c, testKeyring(t), storeNamespace)
+			if err != nil {
+				t.Fatal(err)
+			}
+			now := time.Now()
+			session := testSession(now)
+			session.CredentialProvider = strings.Repeat("a", 70)
+			session.ProviderUID = tc.uid
+			if tc.uid == "" {
+				session.ProviderUID = "provider-uid"
+			}
+			session = acquireTestSession(t, ctx, sessions, session, now)
+			if tc.uid == "" {
+				secret := &corev1.Secret{}
+				key := client.ObjectKey{Namespace: storeNamespace, Name: SessionSecretName(session.Key)}
+				if err := c.Get(ctx, key, secret); err != nil {
+					t.Fatal(err)
+				}
+				delete(secret.Annotations, providerUIDAnnotation)
+				if err := c.Update(ctx, secret); err != nil {
+					t.Fatal(err)
+				}
+			}
+			record := testDelegation(time.Now())
+			record.Key.CredentialProvider = session.CredentialProvider
+			record.ProviderUID = tc.uid
+			if err := records.Put(ctx, record); err != nil {
+				t.Fatal(err)
+			}
+			checks := 0
+			check := func(ctx context.Context, namespace, name, uid string) (bool, error) {
+				checks++
+				if namespace != "team-a" || name != session.CredentialProvider || uid != tc.uid {
+					t.Error("cleanup lost the exact namespace, provider name or UID")
+				}
+				return tc.orphan, tc.checkErr
+			}
+			one, err := sessions.SweepOrphanedProviders(ctx, check)
+			if !errors.Is(err, tc.checkErr) {
+				t.Fatalf("session sweep: %v", err)
+			}
+			two, err := records.SweepOrphanedProviders(ctx, check)
+			if !errors.Is(err, tc.checkErr) {
+				t.Fatalf("delegation sweep: %v", err)
+			}
+			if one+two != tc.want {
+				t.Fatalf("removed %d records, want %d", one+two, tc.want)
+			}
+			if tc.uid == "" && checks != 0 {
+				t.Error("unbound records must not trigger authority reads")
+			}
+			_, sessionErr := sessions.Get(ctx, session.Key)
+			_, recordErr := records.Get(ctx, record.Key)
+			if tc.want == 2 {
+				if !errors.Is(sessionErr, ErrNotFound) || !errors.Is(recordErr, ErrNotFound) {
+					t.Error("orphan records survived cleanup")
+				}
+			} else if sessionErr != nil || recordErr != nil {
+				t.Error("cleanup removed records without authoritative confirmation")
+			}
+		})
+	}
+}
+
+func TestProviderSweepPreservesConcurrentWrites(t *testing.T) {
+	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
+		t.Skip("set KUBEBUILDER_ASSETS to the local envtest binaries")
+	}
+	scheme := testScheme(t)
+	env := &envtest.Environment{Scheme: scheme}
+	config, err := env.Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := env.Stop(); err != nil {
+			t.Error(err)
+		}
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	writer, err := client.New(config, client.Options{Scheme: scheme})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: storeNamespace}}); err != nil {
+		t.Fatal(err)
+	}
+	sessions, err := NewSecretSessionStore(writer, testKeyring(t), storeNamespace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	records, err := NewSecretDelegationStore(writer, testKeyring(t), storeNamespace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, kind := range []string{"pending slot", "delegation"} {
+		for _, replacement := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/recreate=%t", kind, replacement), func(t *testing.T) {
+				now := time.Now()
+				candidate := pendingCandidate(now, "cleanup")
+				candidate.ProviderUID = "old-provider"
+				if kind == "pending slot" {
+					created, err := sessions.AcquirePending(ctx, candidate, testPrincipalID, testSandboxUID, now)
+					if err != nil {
+						t.Fatal(err)
+					}
+					candidate = *created
+				}
+				record := testDelegation(now)
+				record.ProviderUID = "old-provider"
+				if kind == "delegation" {
+					if err := records.Put(ctx, record); err != nil {
+						t.Fatal(err)
+					}
+				}
+				check := func(ctx context.Context, namespace, name, uid string) (bool, error) {
+					if namespace != "team-a" || name != "github" || uid != "old-provider" {
+						t.Error("incorrect orphan identity")
+					}
+					if replacement {
+						secretName := SessionSecretName(candidate.Key)
+						if kind == "delegation" {
+							secretName = DelegationSecretName(record.Key)
+						}
+						secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: storeNamespace, Name: secretName}}
+						if err := writer.Delete(ctx, secret); err != nil {
+							return false, err
+						}
+						candidate.ProviderUID, record.ProviderUID, record.Version = "new-provider", "new-provider", ""
+						if kind == "delegation" {
+							return true, records.Put(ctx, record)
+						}
+						_, err := sessions.AcquirePending(ctx, candidate, testPrincipalID, testSandboxUID, now)
+						return true, err
+					}
+					if kind == "delegation" {
+						record.UpdatedAt = now.Add(time.Second)
+						return true, records.Put(ctx, record)
+					}
+					_, err := sessions.BeginCallbackExchange(ctx, candidate.Key, candidate.Version, now)
+					return true, err
+				}
+				var removed int
+				if kind == "delegation" {
+					removed, err = records.SweepOrphanedProviders(ctx, check)
+				} else {
+					removed, err = sessions.SweepOrphanedProviders(ctx, check)
+				}
+				if err != nil || removed != 0 {
+					t.Fatalf("stale sweep removed a concurrently written record: count=%d error=%v", removed, err)
+				}
+				wantUID := "old-provider"
+				if replacement {
+					wantUID = "new-provider"
+				}
+				if kind == "delegation" {
+					got, err := records.Get(ctx, record.Key)
+					if err != nil || got.ProviderUID != wantUID {
+						t.Fatal("delegation replacement did not survive")
+					}
+				} else {
+					got, err := sessions.Get(ctx, candidate.Key)
+					if err != nil || got.ProviderUID != wantUID {
+						t.Fatal("session replacement did not survive")
+					}
+				}
+				gone := func(context.Context, string, string, string) (bool, error) { return true, nil }
+				if kind == "delegation" {
+					removed, err = records.SweepOrphanedProviders(ctx, gone)
+				} else {
+					removed, err = sessions.SweepOrphanedProviders(ctx, gone)
+				}
+				if err != nil || removed != 1 {
+					t.Fatalf("current sweep: count=%d error=%v", removed, err)
+				}
+			})
+		}
+	}
+}
+
+func TestPendingSlotCASAcrossInformerReplicas(t *testing.T) {
+	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
+		t.Skip("set KUBEBUILDER_ASSETS to the local envtest binaries")
+	}
+	scheme := testScheme(t)
+	env := &envtest.Environment{Scheme: scheme}
+	config, err := env.Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := env.Stop(); err != nil {
+			t.Error(err)
+		}
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	writer, err := client.New(config, client.Options{Scheme: scheme})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: storeNamespace}}); err != nil {
+		t.Fatal(err)
+	}
+	keys := testKeyring(t)
+	newReplica := func() *SecretSessionStore {
+		t.Helper()
+		reader, err := cache.New(config, cache.Options{Scheme: scheme, DefaultNamespaces: map[string]cache.Config{storeNamespace: {}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := reader.GetInformer(ctx, &corev1.Secret{}, cache.BlockUntilSynced(false)); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() { done <- reader.Start(ctx) }()
+		t.Cleanup(func() {
+			cancel()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Error(err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Error("secret informer did not stop")
+			}
+		})
+		if !reader.WaitForCacheSync(ctx) {
+			t.Fatal("secret informer did not sync")
+		}
+		c, err := client.New(config, client.Options{Scheme: scheme, Cache: &client.CacheOptions{Reader: reader}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		store, err := NewSecretSessionStore(c, keys, storeNamespace)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return store
+	}
+	first, second := newReplica(), newReplica()
+	type result struct {
+		session *Session
+		err     error
+	}
+	race := func(f func(*SecretSessionStore, int) (*Session, error)) (result, result) {
+		start := make(chan struct{})
+		outcomes := make(chan result, 2)
+		for i, store := range []*SecretSessionStore{first, second} {
+			go func() {
+				<-start
+				session, err := f(store, i)
+				outcomes <- result{session, err}
+			}()
+		}
+		close(start)
+		return <-outcomes, <-outcomes
+	}
+	now := time.Now()
+	one, two := race(func(replica *SecretSessionStore, i int) (*Session, error) {
+		return replica.AcquirePending(ctx, pendingCandidate(now, fmt.Sprint(i)), testPrincipalID, testSandboxUID, now)
+	})
+	if one.err != nil || two.err != nil || one.session.Key != two.session.Key || one.session.AuthorizationURL != two.session.AuthorizationURL {
+		t.Fatalf("replicas must return the same pending link; errors: %v, %v", one.err, two.err)
+	}
+	awaitVersion := func(replica *SecretSessionStore, want *Session) {
+		t.Helper()
+		if err := wait.PollUntilContextTimeout(ctx, 10*time.Millisecond, 5*time.Second, true, func(ctx context.Context) (bool, error) {
+			pending, err := replica.Get(ctx, want.Key)
+			if errors.Is(err, ErrNotFound) {
+				return false, nil
+			}
+			return err == nil && pending.Version == want.Version, err
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pending := one.session
+	awaitVersion(first, pending)
+	awaitVersion(second, pending)
+	one, two = race(func(replica *SecretSessionStore, _ int) (*Session, error) {
+		return replica.BeginCallbackExchange(ctx, pending.Key, pending.Version, now)
+	})
+	if one.err != nil {
+		one, two = two, one
+	}
+	if one.err != nil || one.session.Status != StatusExchanging || !errors.Is(two.err, ErrNotPending) {
+		t.Fatalf("exactly one replica must claim the exchange; errors: %v, %v", one.err, two.err)
+	}
+}
+
 // TestASessionIsCreatedPendingWhateverTheCallerAsked covers the one field the
 // store overrides. Creating a session already Exchanging would skip the
 // single-use check entirely.
@@ -177,13 +560,12 @@ func TestASessionIsCreatedPendingWhateverTheCallerAsked(t *testing.T) {
 	sessions, _, _ := newStores(t)
 	ctx := context.Background()
 
-	session := testSession(time.Now())
-	session.Status = StatusCompleted
-	if err := sessions.Create(ctx, session); err != nil {
-		t.Fatalf("Create: %v", err)
-	}
+	now := time.Now()
+	candidate := testSession(now)
+	candidate.Status = StatusCompleted
+	pending := acquireTestSession(t, ctx, sessions, candidate, now)
 
-	got, err := sessions.Get(ctx, testSessionKey())
+	got, err := sessions.Get(ctx, pending.Key)
 	if err != nil {
 		t.Fatalf("Get: %v", err)
 	}
@@ -192,20 +574,18 @@ func TestASessionIsCreatedPendingWhateverTheCallerAsked(t *testing.T) {
 	}
 }
 
-// TestBeginExchangeIsSingleUse is the property the whole store exists for. A
+// TestBeginCallbackExchangeIsSingleUse is the property the whole store exists for. A
 // replayed callback must not reach the provider's token endpoint twice.
-func TestBeginExchangeIsSingleUse(t *testing.T) {
+func TestBeginCallbackExchangeIsSingleUse(t *testing.T) {
 	sessions, _, _ := newStores(t)
 	ctx := context.Background()
 	now := time.Now()
 
-	if err := sessions.Create(ctx, testSession(now)); err != nil {
-		t.Fatalf("Create: %v", err)
-	}
+	pending := acquireTestSession(t, ctx, sessions, testSession(now), now)
 
-	claimed, err := sessions.BeginExchange(ctx, testSessionKey(), now)
+	claimed, err := sessions.BeginCallbackExchange(ctx, pending.Key, pending.Version, now)
 	if err != nil {
-		t.Fatalf("first BeginExchange: %v", err)
+		t.Fatalf("first BeginCallbackExchange: %v", err)
 	}
 	if claimed.Status != StatusExchanging {
 		t.Errorf("status is %q, want Exchanging", claimed.Status)
@@ -213,24 +593,22 @@ func TestBeginExchangeIsSingleUse(t *testing.T) {
 	// The verifier has to come back, since the caller needs it for the
 	// exchange and it is the only place it exists.
 	if claimed.Verifier == "" {
-		t.Error("BeginExchange returned no verifier")
+		t.Error("BeginCallbackExchange returned no verifier")
 	}
 
-	if _, err := sessions.BeginExchange(ctx, testSessionKey(), now); !errors.Is(err, ErrNotPending) {
-		t.Errorf("second BeginExchange returned %v, want ErrNotPending", err)
+	if _, err := sessions.BeginCallbackExchange(ctx, pending.Key, pending.Version, now); !errors.Is(err, ErrNotPending) {
+		t.Errorf("second BeginCallbackExchange returned %v, want ErrNotPending", err)
 	}
 }
 
-// TestBeginExchangeChecksExpiryBeforeStatus pins the ordering. Answering "the
+// TestBeginCallbackExchangeChecksExpiryBeforeStatus pins the ordering. Answering "the
 // state was right but you are too late" confirms a guessed state.
-func TestBeginExchangeChecksExpiryBeforeStatus(t *testing.T) {
+func TestBeginCallbackExchangeChecksExpiryBeforeStatus(t *testing.T) {
 	sessions, _, _ := newStores(t)
 	ctx := context.Background()
 	now := time.Now()
 
-	if err := sessions.Create(ctx, testSession(now)); err != nil {
-		t.Fatalf("Create: %v", err)
-	}
+	pending := acquireTestSession(t, ctx, sessions, testSession(now), now)
 
 	tests := []struct {
 		name    string
@@ -246,10 +624,8 @@ func TestBeginExchangeChecksExpiryBeforeStatus(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			// A fresh session per case, since claiming is destructive.
 			sessions, _, _ := newStores(t)
-			if err := sessions.Create(ctx, testSession(now)); err != nil {
-				t.Fatalf("Create: %v", err)
-			}
-			_, err := sessions.BeginExchange(ctx, testSessionKey(), tt.at)
+			pending := acquireTestSession(t, ctx, sessions, testSession(now), now)
+			_, err := sessions.BeginCallbackExchange(ctx, pending.Key, pending.Version, tt.at)
 			if !errors.Is(err, tt.wantErr) {
 				t.Errorf("got %v, want %v", err, tt.wantErr)
 			}
@@ -258,25 +634,11 @@ func TestBeginExchangeChecksExpiryBeforeStatus(t *testing.T) {
 
 	// An already-claimed session that has since expired reports expiry, not
 	// ErrNotPending, so the two cannot be told apart by a late caller.
-	if _, err := sessions.BeginExchange(ctx, testSessionKey(), now); err != nil {
+	if _, err := sessions.BeginCallbackExchange(ctx, pending.Key, pending.Version, now); err != nil {
 		t.Fatalf("claim: %v", err)
 	}
-	if _, err := sessions.BeginExchange(ctx, testSessionKey(), now.Add(time.Hour)); !errors.Is(err, ErrExpired) {
+	if _, err := sessions.BeginCallbackExchange(ctx, pending.Key, pending.Version, now.Add(time.Hour)); !errors.Is(err, ErrExpired) {
 		t.Errorf("a claimed, expired session returned %v, want ErrExpired", err)
-	}
-}
-
-// TestCreateRefusesADuplicateState covers a repeated state not silently
-// overwriting a session already in flight.
-func TestCreateRefusesADuplicateState(t *testing.T) {
-	sessions, _, _ := newStores(t)
-	ctx := context.Background()
-
-	if err := sessions.Create(ctx, testSession(time.Now())); err != nil {
-		t.Fatalf("first Create: %v", err)
-	}
-	if err := sessions.Create(ctx, testSession(time.Now())); !errors.Is(err, ErrConflict) {
-		t.Errorf("second Create returned %v, want ErrConflict", err)
 	}
 }
 
@@ -285,32 +647,40 @@ func TestCreateRefusesADuplicateState(t *testing.T) {
 func TestRecordsAreSealedAtRest(t *testing.T) {
 	sessions, delegations, c := newStores(t)
 	ctx := context.Background()
-	now := time.Now()
+	now := time.Date(2026, time.December, 1, 10, 0, 0, 0, time.FixedZone("UTC+8", 8*60*60))
 
-	session := testSession(now)
-	if err := sessions.Create(ctx, session); err != nil {
-		t.Fatalf("Create session: %v", err)
-	}
+	session := acquireTestSession(t, ctx, sessions, testSession(now), now)
 	record := testDelegation(now)
 	if err := delegations.Put(ctx, record); err != nil {
 		t.Fatalf("Put delegation: %v", err)
 	}
 
 	tests := []struct {
-		name    string
-		secret  string
-		secrets []string
+		name      string
+		secret    string
+		secrets   []string
+		userHash  string
+		agentHash string
+		metadata  map[string]string
 	}{
 		{
 			name:    "session",
-			secret:  SessionSecretName(testSessionKey()),
-			secrets: []string{session.Verifier, session.UserSubject, session.SandboxUID},
+			secret:  SessionSecretName(session.Key),
+			secrets: []string{session.Verifier, session.UserSubject, session.AuthorizationURL, testSandboxUID},
 		},
 		{
 			name:   "delegation",
 			secret: DelegationSecretName(testDelegationKey()),
 			secrets: []string{
-				record.AccessToken, record.RefreshToken, record.ExternalAccountID,
+				record.AccessToken, record.RefreshToken, record.Key.UserIssuer, record.Key.UserSubject,
+			},
+			userHash:  "h2i7rbk5uvpsfpfagwsiala7tokoaf72hd5an7264sdsy5db2m2a",
+			agentHash: "ahykhqotnr7yxui3yv7avoqq6wlh7oqdubd6gdt7svq2l6uc3fna",
+			metadata: map[string]string{
+				"expiresAt":   "2026-12-01T03:00:00Z",
+				"refreshedAt": "2026-12-01T02:00:00Z",
+				"scope":       "repo:status",
+				"grant":       "UserFederation",
 			},
 		},
 	}
@@ -339,6 +709,23 @@ func TestRecordsAreSealedAtRest(t *testing.T) {
 						t.Errorf("%q appears in label %s", secret, name)
 					}
 				}
+			}
+			if got := stored.Labels["identity.agents.kruise.io/user-id-hash"]; got != tt.userHash {
+				t.Error("unexpected user identity digest label")
+			}
+			if got := stored.Labels["identity.agents.kruise.io/workload-identity-hash"]; got != tt.agentHash {
+				t.Error("unexpected workload identity digest label")
+			}
+			raw, exists := stored.Data["metadata"]
+			if tt.metadata == nil {
+				if exists {
+					t.Error("session must not carry delegation diagnostics")
+				}
+				return
+			}
+			var metadata map[string]string
+			if err := json.Unmarshal(raw, &metadata); err != nil || !maps.Equal(metadata, tt.metadata) {
+				t.Error("delegation metadata does not contain exactly the expected diagnostics")
 			}
 		})
 	}
@@ -390,7 +777,7 @@ func TestARecordCannotBeMovedToAnotherAddress(t *testing.T) {
 // TestDelegationPutIsCompareAndSwap covers the §4.4 races: a callback
 // completing, a refresh rotating tokens and an invalidation clearing them.
 func TestDelegationPutIsCompareAndSwap(t *testing.T) {
-	_, delegations, _ := newStores(t)
+	_, delegations, c := newStores(t)
 	ctx := context.Background()
 	now := time.Now()
 
@@ -402,10 +789,26 @@ func TestDelegationPutIsCompareAndSwap(t *testing.T) {
 		t.Fatal("create did not record a version")
 	}
 
+	// Start the race from a legacy Secret at its original address.
+	secretKey := client.ObjectKey{Namespace: storeNamespace, Name: "user-delegation-xzjdpi5lh4bnaypy2mntzie-enqbcv1jolnwtfmo4rk"}
+	stored := &corev1.Secret{}
+	if err := c.Get(ctx, secretKey, stored); err != nil {
+		t.Fatalf("read the stored Secret at its legacy address: %v", err)
+	}
+	delete(stored.Labels, "identity.agents.kruise.io/user-id-hash")
+	delete(stored.Labels, "identity.agents.kruise.io/workload-identity-hash")
+	delete(stored.Data, "metadata")
+	if err := c.Update(ctx, stored); err != nil {
+		t.Fatalf("store the legacy Secret: %v", err)
+	}
+
 	// Two readers both see the same version.
 	first, err := delegations.Get(ctx, testDelegationKey())
 	if err != nil {
-		t.Fatalf("first read: %v", err)
+		t.Fatalf("read legacy delegation: %v", err)
+	}
+	if first.AccessToken != record.AccessToken || first.RefreshToken != record.RefreshToken {
+		t.Fatal("legacy delegation did not restore its credentials")
 	}
 	second, err := delegations.Get(ctx, testDelegationKey())
 	if err != nil {
@@ -434,6 +837,25 @@ func TestDelegationPutIsCompareAndSwap(t *testing.T) {
 	}
 	if got.State != DelegationActive {
 		t.Errorf("state is %q, want the losing writer not to have applied", got.State)
+	}
+
+	got.State = DelegationNeedsReauthorization
+	got.AccessToken, got.RefreshToken, got.AccessTokenExpiresAt = "", "", time.Time{}
+	got.UpdatedAt = now.Add(time.Minute)
+	if err := delegations.Put(ctx, got); err != nil {
+		t.Fatalf("invalidate the current delegation: %v", err)
+	}
+	if err := c.Get(ctx, secretKey, stored); err != nil {
+		t.Fatalf("read the invalidated Secret: %v", err)
+	}
+	if stored.Labels["identity.agents.kruise.io/user-id-hash"] == "" ||
+		stored.Labels["identity.agents.kruise.io/workload-identity-hash"] == "" {
+		t.Error("updating a legacy delegation did not add its identity digests")
+	}
+	var metadata map[string]string
+	want := map[string]string{"scope": "repo:status", "grant": "UserFederation"}
+	if err := json.Unmarshal(stored.Data["metadata"], &metadata); err != nil || !maps.Equal(metadata, want) {
+		t.Error("invalidated delegation must not report expiry or refresh timestamps")
 	}
 }
 
@@ -500,7 +922,7 @@ func TestKeysAreDistinctAndCollisionResistant(t *testing.T) {
 	t.Run("names are valid Secret names", func(t *testing.T) {
 		for _, name := range []string{
 			DelegationSecretName(base),
-			SessionSecretName(testSessionKey()),
+			SessionSecretName(SessionKey{Slot: digestOf("pending-slot")}),
 		} {
 			if len(name) > 253 {
 				t.Errorf("%q is %d characters, over the limit", name, len(name))
@@ -523,19 +945,18 @@ func TestMissingRecordsAreNotFound(t *testing.T) {
 	sessions, delegations, _ := newStores(t)
 	ctx := context.Background()
 
-	if _, err := sessions.Get(ctx, testSessionKey()); !errors.Is(err, ErrNotFound) {
+	key := testSessionKey()
+	key.Slot = "missing-slot"
+	if _, err := sessions.Get(ctx, key); !errors.Is(err, ErrNotFound) {
 		t.Errorf("session Get returned %v, want ErrNotFound", err)
 	}
 	if _, err := delegations.Get(ctx, testDelegationKey()); !errors.Is(err, ErrNotFound) {
 		t.Errorf("delegation Get returned %v, want ErrNotFound", err)
 	}
-	if _, err := sessions.BeginExchange(ctx, testSessionKey(), time.Now()); !errors.Is(err, ErrNotFound) {
-		t.Errorf("BeginExchange returned %v, want ErrNotFound", err)
+	if _, err := sessions.BeginCallbackExchange(ctx, key, "1", time.Now()); !errors.Is(err, ErrNotFound) {
+		t.Errorf("BeginCallbackExchange returned %v, want ErrNotFound", err)
 	}
 	// Deleting what is not there is not a failure.
-	if err := sessions.Delete(ctx, testSessionKey()); err != nil {
-		t.Errorf("session Delete on a missing record: %v", err)
-	}
 	if err := delegations.Delete(ctx, testDelegationKey()); err != nil {
 		t.Errorf("delegation Delete on a missing record: %v", err)
 	}
@@ -549,8 +970,9 @@ func TestIncompleteKeysAreRefused(t *testing.T) {
 
 	t.Run("session", func(t *testing.T) {
 		for _, key := range []SessionKey{
-			{Namespace: "", StateDigest: "d"},
-			{Namespace: "team-a", StateDigest: ""},
+			{StateDigest: "d", Slot: "slot"},
+			{Namespace: "team-a", Slot: "slot"},
+			{Namespace: "team-a", StateDigest: "d"},
 		} {
 			if _, err := sessions.Get(ctx, key); err == nil {
 				t.Errorf("Get accepted %+v", key)
@@ -604,7 +1026,7 @@ func TestFormattingARecordRedactsIt(t *testing.T) {
 
 	rendered := fmt.Sprintf("%v %s %+v", *session, *session, *record)
 	for _, secret := range []string{
-		session.Verifier, record.AccessToken, record.RefreshToken, record.ExternalAccountID,
+		session.Verifier, record.AccessToken, record.RefreshToken,
 	} {
 		if strings.Contains(rendered, secret) {
 			t.Errorf("%q appears in formatted output: %s", secret, rendered)
@@ -642,12 +1064,10 @@ func TestFinishEndsTheSession(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			sessions, _, _ := newStores(t)
-			if err := sessions.Create(ctx, testSession(now)); err != nil {
-				t.Fatalf("Create: %v", err)
-			}
-			claimed, err := sessions.BeginExchange(ctx, testSessionKey(), now)
+			pending := acquireTestSession(t, ctx, sessions, testSession(now), now)
+			claimed, err := sessions.BeginCallbackExchange(ctx, pending.Key, pending.Version, now)
 			if err != nil {
-				t.Fatalf("BeginExchange: %v", err)
+				t.Fatalf("BeginCallbackExchange: %v", err)
 			}
 
 			err = sessions.Finish(ctx, claimed, tt.status)
@@ -656,7 +1076,7 @@ func TestFinishEndsTheSession(t *testing.T) {
 					t.Fatalf("Finish accepted %q", tt.status)
 				}
 				// A refused Finish must remove nothing.
-				got, getErr := sessions.Get(ctx, testSessionKey())
+				got, getErr := sessions.Get(ctx, pending.Key)
 				if getErr != nil {
 					t.Fatalf("Get after a refused Finish: %v", getErr)
 				}
@@ -675,14 +1095,14 @@ func TestFinishEndsTheSession(t *testing.T) {
 			if claimed.Version != "" {
 				t.Errorf("a deleted session still reports version %q", claimed.Version)
 			}
-			if _, err := sessions.Get(ctx, testSessionKey()); !errors.Is(err, ErrNotFound) {
+			if _, err := sessions.Get(ctx, pending.Key); !errors.Is(err, ErrNotFound) {
 				t.Errorf("Get on a finished session returned %v, want ErrNotFound", err)
 			}
 			// A replayed callback resolves nothing and claims nothing.
-			if _, err := sessions.ResolveStateDigest(ctx, testSessionKey().StateDigest); !errors.Is(err, ErrNotFound) {
+			if _, err := sessions.ResolveStateDigest(ctx, pending.Key.StateDigest); !errors.Is(err, ErrNotFound) {
 				t.Errorf("resolving a finished session returned %v, want ErrNotFound", err)
 			}
-			if _, err := sessions.BeginExchange(ctx, testSessionKey(), now); !errors.Is(err, ErrNotFound) {
+			if _, err := sessions.BeginCallbackExchange(ctx, pending.Key, pending.Version, now); !errors.Is(err, ErrNotFound) {
 				t.Errorf("claiming a finished session returned %v, want ErrNotFound", err)
 			}
 		})
@@ -691,21 +1111,15 @@ func TestFinishEndsTheSession(t *testing.T) {
 
 // TestFinishRefusesAPendingSession covers the state machine guard directly: a
 // session that was never claimed must not be finished. Every case in
-// TestFinishEndsTheSession calls BeginExchange first, so without this, a
+// TestFinishEndsTheSession calls BeginCallbackExchange first, so without this, a
 // caller could skip straight from Pending to Completed and never pass through
-// BeginExchange's single-use check at all.
+// BeginCallbackExchange's single-use check at all.
 func TestFinishRefusesAPendingSession(t *testing.T) {
 	sessions, _, _ := newStores(t)
 	ctx := context.Background()
 	now := time.Now()
 
-	if err := sessions.Create(ctx, testSession(now)); err != nil {
-		t.Fatalf("Create: %v", err)
-	}
-	pending, err := sessions.Get(ctx, testSessionKey())
-	if err != nil {
-		t.Fatalf("Get: %v", err)
-	}
+	pending := acquireTestSession(t, ctx, sessions, testSession(now), now)
 	if pending.Status != StatusPending {
 		t.Fatalf("the session is %q, want Pending for this test to mean anything", pending.Status)
 	}
@@ -714,7 +1128,7 @@ func TestFinishRefusesAPendingSession(t *testing.T) {
 		t.Errorf("Finish on a Pending session returned %v, want ErrNotPending", err)
 	}
 
-	got, err := sessions.Get(ctx, testSessionKey())
+	got, err := sessions.Get(ctx, pending.Key)
 	if err != nil {
 		t.Fatalf("Get: %v", err)
 	}
@@ -724,7 +1138,7 @@ func TestFinishRefusesAPendingSession(t *testing.T) {
 }
 
 // TestFinishRequiresAVersion covers the other half of the same gap. Finish is
-// meant to take the Session BeginExchange just returned; without this, a
+// meant to take the Session BeginCallbackExchange just returned; without this, a
 // caller holding only a Key could skip CAS entirely; an empty Version used to
 // fall back to an unconditional write.
 func TestFinishRequiresAVersion(t *testing.T) {
@@ -732,19 +1146,17 @@ func TestFinishRequiresAVersion(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now()
 
-	if err := sessions.Create(ctx, testSession(now)); err != nil {
-		t.Fatalf("Create: %v", err)
-	}
-	if _, err := sessions.BeginExchange(ctx, testSessionKey(), now); err != nil {
-		t.Fatalf("BeginExchange: %v", err)
+	pending := acquireTestSession(t, ctx, sessions, testSession(now), now)
+	if _, err := sessions.BeginCallbackExchange(ctx, pending.Key, pending.Version, now); err != nil {
+		t.Fatalf("BeginCallbackExchange: %v", err)
 	}
 
-	bare := &Session{Key: testSessionKey()}
+	bare := &Session{Key: pending.Key}
 	if err := sessions.Finish(ctx, bare, StatusCompleted); err == nil {
 		t.Fatal("Finish accepted a Session with no Version")
 	}
 
-	got, err := sessions.Get(ctx, testSessionKey())
+	got, err := sessions.Get(ctx, pending.Key)
 	if err != nil {
 		t.Fatalf("Get: %v", err)
 	}
@@ -768,17 +1180,15 @@ func TestFinishIsCompareAndSwap(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now()
 
-	if err := sessions.Create(ctx, testSession(now)); err != nil {
-		t.Fatalf("Create: %v", err)
-	}
-	claimed, err := sessions.BeginExchange(ctx, testSessionKey(), now)
+	pending := acquireTestSession(t, ctx, sessions, testSession(now), now)
+	claimed, err := sessions.BeginCallbackExchange(ctx, pending.Key, pending.Version, now)
 	if err != nil {
-		t.Fatalf("BeginExchange: %v", err)
+		t.Fatalf("BeginCallbackExchange: %v", err)
 	}
 	stale := *claimed
 
 	current := &corev1.Secret{}
-	secretKey := client.ObjectKey{Namespace: storeNamespace, Name: SessionSecretName(testSessionKey())}
+	secretKey := client.ObjectKey{Namespace: storeNamespace, Name: SessionSecretName(pending.Key)}
 	if err := c.Get(ctx, secretKey, current); err != nil {
 		t.Fatalf("read the stored secret: %v", err)
 	}
@@ -791,7 +1201,7 @@ func TestFinishIsCompareAndSwap(t *testing.T) {
 		t.Errorf("Finish with a version made stale by an unrelated write returned %v, want ErrConflict", err)
 	}
 
-	got, err := sessions.Get(ctx, testSessionKey())
+	got, err := sessions.Get(ctx, pending.Key)
 	if err != nil {
 		t.Fatalf("Get: %v", err)
 	}
@@ -810,15 +1220,13 @@ func TestFinishDeleteIsCompareAndSwap(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now()
 
-	if err := sessions.Create(ctx, testSession(now)); err != nil {
-		t.Fatalf("Create: %v", err)
-	}
-	claimed, err := sessions.BeginExchange(ctx, testSessionKey(), now)
+	pending := acquireTestSession(t, ctx, sessions, testSession(now), now)
+	claimed, err := sessions.BeginCallbackExchange(ctx, pending.Key, pending.Version, now)
 	if err != nil {
-		t.Fatalf("BeginExchange: %v", err)
+		t.Fatalf("BeginCallbackExchange: %v", err)
 	}
 
-	secretKey := client.ObjectKey{Namespace: storeNamespace, Name: SessionSecretName(testSessionKey())}
+	secretKey := client.ObjectKey{Namespace: storeNamespace, Name: SessionSecretName(pending.Key)}
 	racing := interceptor.NewClient(c.(client.WithWatch), interceptor.Funcs{
 		Delete: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
 			// Another writer gets in first, between Finish's read and this
@@ -842,42 +1250,40 @@ func TestFinishDeleteIsCompareAndSwap(t *testing.T) {
 	if err := racingStore.Finish(ctx, claimed, StatusCompleted); !errors.Is(err, ErrConflict) {
 		t.Fatalf("Finish racing a concurrent writer returned %v, want ErrConflict", err)
 	}
-	if _, err := sessions.Get(ctx, testSessionKey()); err != nil {
+	if _, err := sessions.Get(ctx, pending.Key); err != nil {
 		t.Errorf("the losing Finish deleted the session anyway: %v", err)
 	}
 }
 
 // TestFinishPrefersConflictToAStaleStatusRead covers the gap zmberg's review
 // found: a client backed by an informer cache can still serve the
-// pre-exchange Secret to Finish even after BeginExchange's own write landed.
+// pre-exchange Secret to Finish even after BeginCallbackExchange's own write landed.
 // Checking status first would read that stale copy's Pending and refuse with
 // the terminal ErrNotPending, so a session that already exchanged its token
 // could never be finished. Checking the version first turns the same read
 // into the retryable ErrConflict.
 //
 // The lag is real here, not stood in for: an interceptor serves the copy of
-// the Secret taken before BeginExchange, exactly what a cache that has not
+// the Secret taken before BeginCallbackExchange, exactly what a cache that has not
 // caught up yet would return, while the caller holds the version
-// BeginExchange actually wrote.
+// BeginCallbackExchange actually wrote.
 func TestFinishPrefersConflictToAStaleStatusRead(t *testing.T) {
 	sessions, _, c := newStores(t)
 	ctx := context.Background()
 	now := time.Now()
 
-	if err := sessions.Create(ctx, testSession(now)); err != nil {
-		t.Fatalf("Create: %v", err)
-	}
+	pending := acquireTestSession(t, ctx, sessions, testSession(now), now)
 	preExchange := &corev1.Secret{}
-	secretKey := client.ObjectKey{Namespace: storeNamespace, Name: SessionSecretName(testSessionKey())}
+	secretKey := client.ObjectKey{Namespace: storeNamespace, Name: SessionSecretName(pending.Key)}
 	if err := c.Get(ctx, secretKey, preExchange); err != nil {
 		t.Fatalf("read the pre-exchange secret: %v", err)
 	}
-	claimed, err := sessions.BeginExchange(ctx, testSessionKey(), now)
+	claimed, err := sessions.BeginCallbackExchange(ctx, pending.Key, pending.Version, now)
 	if err != nil {
-		t.Fatalf("BeginExchange: %v", err)
+		t.Fatalf("BeginCallbackExchange: %v", err)
 	}
 	if claimed.Version == preExchange.ResourceVersion {
-		t.Fatal("BeginExchange did not move the version, so this test could not tell a stale read from a current one")
+		t.Fatal("BeginCallbackExchange did not move the version, so this test could not tell a stale read from a current one")
 	}
 
 	lagging := interceptor.NewClient(c.(client.WithWatch), interceptor.Funcs{
@@ -898,7 +1304,7 @@ func TestFinishPrefersConflictToAStaleStatusRead(t *testing.T) {
 	if err := laggingStore.Finish(ctx, claimed, StatusCompleted); !errors.Is(err, ErrConflict) {
 		t.Fatalf("Finish against a cache still serving the pre-exchange copy returned %v, want ErrConflict", err)
 	}
-	got, err := sessions.Get(ctx, testSessionKey())
+	got, err := sessions.Get(ctx, pending.Key)
 	if err != nil {
 		t.Fatalf("the refused Finish removed the session: %v", err)
 	}
@@ -937,30 +1343,15 @@ func TestSessionExpired(t *testing.T) {
 	}
 }
 
-// TestTheIssuerIsNormalisedInTheKey covers the one piece of folding the key
-// does, and the limits of it.
-//
-// Stability is the reason: a delegation is stored against the derived name, so
-// the same provider written with and without a trailing slash must not produce
-// two records, or a user loses access to an authorization they already granted.
-// Everything else is left alone, because folding too much merges two users
-// while folding too little only makes one user authorize again.
-func TestTheIssuerIsNormalisedInTheKey(t *testing.T) {
+func TestDelegationUsesExactIssuer(t *testing.T) {
 	base := testDelegationKey()
 
-	t.Run("a trailing slash on the issuer is folded", func(t *testing.T) {
-		slashed := base
-		slashed.UserIssuer = base.UserIssuer + "/"
-		if DelegationSecretName(slashed) != DelegationSecretName(base) {
-			t.Error("the same issuer with a trailing slash produced a different record")
-		}
-	})
-
-	t.Run("nothing else is folded", func(t *testing.T) {
+	t.Run("issuer and subject variants have distinct keys", func(t *testing.T) {
 		cases := []struct {
 			name   string
 			mutate func(k *DelegationKey)
 		}{
+			{"trailing slash", func(k *DelegationKey) { k.UserIssuer += "/" }},
 			{"host case", func(k *DelegationKey) { k.UserIssuer = "https://IDP.example.com" }},
 			{"scheme case", func(k *DelegationKey) { k.UserIssuer = "HTTPS://idp.example.com" }},
 			{"explicit default port", func(k *DelegationKey) { k.UserIssuer = "https://idp.example.com:443" }},
@@ -977,10 +1368,7 @@ func TestTheIssuerIsNormalisedInTheKey(t *testing.T) {
 		}
 	})
 
-	t.Run("the seal is bound to the normalised issuer too", func(t *testing.T) {
-		// Otherwise a record written under one spelling would fail to open
-		// when looked up by the other, which is the same loss by a different
-		// route.
+	t.Run("a different issuer cannot read an existing delegation", func(t *testing.T) {
 		_, delegations, _ := newStores(t)
 		ctx := context.Background()
 
@@ -990,8 +1378,16 @@ func TestTheIssuerIsNormalisedInTheKey(t *testing.T) {
 		}
 		slashed := base
 		slashed.UserIssuer = base.UserIssuer + "/"
-		if _, err := delegations.Get(ctx, slashed); err != nil {
-			t.Errorf("the record did not open under the slashed spelling: %v", err)
+		if _, err := delegations.Get(ctx, slashed); !errors.Is(err, ErrNotFound) {
+			t.Errorf("Get under a different issuer returned %v, want ErrNotFound", err)
+		}
+	})
+
+	t.Run("old folded addresses are not reused", func(t *testing.T) {
+		old := delegationNamePrefix + digestOf(base.Namespace, strings.TrimRight(base.UserIssuer, "/"),
+			base.UserSubject, base.AgentIdentity, base.CredentialProvider)
+		if DelegationSecretName(base) == old {
+			t.Fatal("exact issuer reused the legacy delegation address")
 		}
 	})
 }
@@ -1075,12 +1471,11 @@ func TestCreateAndPutUseSafeLabelValues(t *testing.T) {
 
 	t.Run("session", func(t *testing.T) {
 		sessions, _, c := newStores(t)
-		session := testSession(time.Now())
+		now := time.Now()
+		session := testSession(now)
 		session.AgentIdentity = longName
 		session.CredentialProvider = longName
-		if err := sessions.Create(ctx, session); err != nil {
-			t.Fatalf("Create: %v", err)
-		}
+		session = acquireTestSession(t, ctx, sessions, session, now)
 
 		stored := &corev1.Secret{}
 		key := client.ObjectKey{Namespace: storeNamespace, Name: SessionSecretName(session.Key)}
@@ -1122,29 +1517,20 @@ func TestCreateAndPutUseSafeLabelValues(t *testing.T) {
 
 // TestSweepExpiredSessions covers the cleanup path. Nothing else in this
 // package reclaims a session that is created and never finished, closing the
-// page, declining, or simply walking away, so without a sweep the count of
-// oauth-session Secrets would grow with every attempt whether it completes or
-// not.
+// page, declining, or simply walking away, so abandoned pending Secrets
+// would accumulate without this sweep.
 func TestSweepExpiredSessions(t *testing.T) {
 	sessions, _, c := newStores(t)
 	ctx := context.Background()
 	now := time.Now()
 
-	expiredKey := SessionKey{Namespace: "team-a", StateDigest: "expired-one"}
-	expired := testSession(now)
-	expired.Key = expiredKey
-	expired.ExpiresAt = now.Add(-time.Hour)
-	if err := sessions.Create(ctx, expired); err != nil {
-		t.Fatalf("create the expired session: %v", err)
-	}
-
-	liveKey := SessionKey{Namespace: "team-a", StateDigest: "still-live"}
-	live := testSession(now)
-	live.Key = liveKey
-	live.ExpiresAt = now.Add(time.Hour)
-	if err := sessions.Create(ctx, live); err != nil {
-		t.Fatalf("create the live session: %v", err)
-	}
+	before := now.Add(-time.Hour)
+	expired := acquireTestSession(t, ctx, sessions, testSession(before), before)
+	candidate := testSession(now)
+	candidate.Key.StateDigest = "still-live"
+	candidate.UserSubject = "another-user"
+	live := acquireTestSession(t, ctx, sessions, candidate, now)
+	expiredKey, liveKey := expired.Key, live.Key
 
 	deleted, err := sessions.SweepExpiredSessions(ctx, now)
 	if err != nil {
@@ -1205,11 +1591,7 @@ func TestExpiresAtAnnotationRoundTrips(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now().Truncate(time.Second)
 
-	session := testSession(now)
-	session.ExpiresAt = now.Add(10 * time.Minute)
-	if err := sessions.Create(ctx, session); err != nil {
-		t.Fatalf("Create: %v", err)
-	}
+	session := acquireTestSession(t, ctx, sessions, testSession(now), now)
 
 	stored := &corev1.Secret{}
 	key := client.ObjectKey{Namespace: storeNamespace, Name: SessionSecretName(session.Key)}
@@ -1230,25 +1612,35 @@ func TestExpiresAtAnnotationRoundTrips(t *testing.T) {
 }
 
 // TestResolveStateDigest covers the lookup the OAuth callback actually has
-// available: a state digest alone, with no namespace, which is what section
-// 7.5 limits a callback request to. Create is what plants the label index
-// this depends on.
+// available: a state digest alone, with no namespace. A matching label on a
+// Secret outside a pending slot must not affect resolution.
 func TestResolveStateDigest(t *testing.T) {
-	sessions, _, _ := newStores(t)
+	sessions, _, c := newStores(t)
 	ctx := context.Background()
 	now := time.Now()
 
-	original := testSession(now)
-	if err := sessions.Create(ctx, original); err != nil {
-		t.Fatalf("Create: %v", err)
+	candidate := testSession(now)
+	other := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
+		Name: "not-a-pending-slot", Namespace: storeNamespace,
+		Labels: map[string]string{
+			LabelRecordKind: sessionRecordKind, LabelSessionNamespace: candidate.Key.Namespace,
+			LabelStateDigest: opaqueDigestLabel(candidate.Key.StateDigest),
+		},
+	}}
+	if err := c.Create(ctx, other); err != nil {
+		t.Fatal(err)
 	}
+	if _, err := sessions.ResolveStateDigest(ctx, candidate.Key.StateDigest); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("non-pending record resolved: %v", err)
+	}
+	original := acquireTestSession(t, ctx, sessions, candidate, now)
 
-	resolved, err := sessions.ResolveStateDigest(ctx, testSessionKey().StateDigest)
+	resolved, err := sessions.ResolveStateDigest(ctx, original.Key.StateDigest)
 	if err != nil {
 		t.Fatalf("ResolveStateDigest: %v", err)
 	}
-	if resolved != testSessionKey() {
-		t.Errorf("ResolveStateDigest: got %+v, want %+v", resolved, testSessionKey())
+	if resolved != original.Key {
+		t.Errorf("ResolveStateDigest: got %+v, want %+v", resolved, original.Key)
 	}
 
 	// The resolved key must actually work, not just look right: it has to
@@ -1277,12 +1669,8 @@ func TestResolveStateDigestDoesNotConfuseNamespaces(t *testing.T) {
 	teamB := testSession(now)
 	teamB.Key = SessionKey{Namespace: "team-b", StateDigest: "state-digest-team-b"}
 
-	if err := sessions.Create(ctx, teamA); err != nil {
-		t.Fatalf("Create team-a: %v", err)
-	}
-	if err := sessions.Create(ctx, teamB); err != nil {
-		t.Fatalf("Create team-b: %v", err)
-	}
+	acquireTestSession(t, ctx, sessions, teamA, now)
+	acquireTestSession(t, ctx, sessions, teamB, now)
 
 	gotA, err := sessions.ResolveStateDigest(ctx, "state-digest-team-a")
 	if err != nil {
@@ -1329,7 +1717,7 @@ func TestGoStringAndJSONRedactSecrets(t *testing.T) {
 	t.Run("hash-v formatting", func(t *testing.T) {
 		rendered := fmt.Sprintf("%#v %#v", *session, *record)
 		for _, secret := range []string{
-			session.Verifier, record.AccessToken, record.RefreshToken, record.ExternalAccountID,
+			session.Verifier, record.AccessToken, record.RefreshToken,
 		} {
 			if strings.Contains(rendered, secret) {
 				t.Errorf("%q appears under hash-v formatting: %s", secret, rendered)
@@ -1348,7 +1736,7 @@ func TestGoStringAndJSONRedactSecrets(t *testing.T) {
 		}
 		rendered := string(sessionJSON) + string(recordJSON)
 		for _, secret := range []string{
-			session.Verifier, record.AccessToken, record.RefreshToken, record.ExternalAccountID,
+			session.Verifier, record.AccessToken, record.RefreshToken,
 		} {
 			if strings.Contains(rendered, secret) {
 				t.Errorf("%q appears in marshalled JSON: %s", secret, rendered)
@@ -1570,11 +1958,11 @@ func TestResealDelegations(t *testing.T) {
 			if err != nil {
 				t.Fatalf("NewSecretSessionStore: %v", err)
 			}
-			if err := sessions.Create(ctx, testSession(time.Now())); err != nil {
-				t.Fatalf("seed session: %v", err)
-			}
+			now := time.Now()
+			pending := acquireTestSession(t, ctx, sessions, testSession(now), now)
+			sessionName := SessionSecretName(pending.Key)
 			freshVersion := versionOf(DelegationSecretName(fresh))
-			sessionVersion := versionOf(SessionSecretName(testSessionKey()))
+			sessionVersion := versionOf(sessionName)
 
 			if tt.tamper {
 				secret := &corev1.Secret{}
@@ -1644,7 +2032,7 @@ func TestResealDelegations(t *testing.T) {
 			if got := versionOf(DelegationSecretName(fresh)); got != freshVersion {
 				t.Error("a delegation already under the active key was rewritten")
 			}
-			if got := versionOf(SessionSecretName(testSessionKey())); got != sessionVersion {
+			if got := versionOf(sessionName); got != sessionVersion {
 				t.Error("the sweep rewrote a session")
 			}
 		})

@@ -102,7 +102,7 @@ CHART_SPEC = {
 
 # agentidentities/agentauthenticationconfigs: API-only types with no controller
 # or webhook consumer yet. credentialproviders: consumed only by the opt-in
-# agent-identity-provider component, which the charts do not ship (user decision
+# agent-identity-manager component, which the charts do not ship (user decision
 # 2026-11-25). The charts deliberately do not ship these CRDs.
 EXCLUDED_CRDS = frozenset(
     {

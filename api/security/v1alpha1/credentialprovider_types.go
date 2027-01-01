@@ -20,12 +20,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-// CallbackPath is appended to a provider's callbackBaseUrl to form the redirect
-// URI registered with the third party.
-//
-// It is fixed rather than configurable because the third-party OAuth app
-// registration has to match the callback exactly. A per-provider path would
-// mean a separate app registration for every provider in every namespace.
+// CallbackPath is the fixed path on the identity manager's public HTTPS endpoint
+// for third-party OAuth authorization responses.
 const CallbackPath = "/oauth2/callback"
 
 // SecretKeySelector names one key of a Secret in the same namespace.
@@ -93,46 +89,34 @@ type OAuth2Client struct {
 	ClientSecret SecretKeyReference `json:"clientSecret"`
 }
 
-// OAuth2UserFederation configures the flow where a user approves an agent's
+// OAuth2UserDelegation configures the flow where a user approves an agent's
 // access to their own third-party account.
-type OAuth2UserFederation struct {
-	// CallbackBaseURL is the externally reachable base the callback is served
-	// under. The controller appends CallbackPath to form status.callbackUrl,
-	// which is what gets registered with the third party.
-	//
-	// A query, fragment or user information here would produce a redirect URI
-	// that cannot match the registration, so they are rejected rather than
-	// silently dropped.
-	// +kubebuilder:validation:Required
-	// +kubebuilder:validation:Pattern=`^https://[^/?#@]+(/[^?#]*)?$`
-	// +kubebuilder:validation:MaxLength=2048
-	CallbackBaseURL string `json:"callbackBaseUrl"`
-
-	// DefaultScopes are requested when a caller names none. A caller may request
-	// a subset but never more, so this is the ceiling on what any agent in this
-	// namespace can be granted through this provider.
+type OAuth2UserDelegation struct {
+	// AllowedScopes lists the scopes an agent may request through this provider.
+	// An explicit request must be a subset of this list. If the request omits
+	// scopes or supplies an empty list, all allowed scopes are requested.
 	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:MinItems=1
 	// +kubebuilder:validation:MaxItems=32
 	// +kubebuilder:validation:items:MinLength=1
 	// +kubebuilder:validation:items:MaxLength=256
 	// +listType=set
-	DefaultScopes []string `json:"defaultScopes"`
+	AllowedScopes []string `json:"allowedScopes"`
 }
 
 // OAuth2Provider is the OAuth2 half of a CredentialProvider spec.
 //
-// The CEL rule pairs the grant type with its configuration block. userFederation
+// The CEL rule pairs the grant type with its configuration block. userDelegation
 // is the only grant type, so without the rule every provider could be created
 // without the block describing the flow it says it uses, and the omission would
 // only surface the first time an agent needed a credential.
 //
-// +kubebuilder:validation:XValidation:rule="self.grantType != 'userFederation' || has(self.userFederation)",message="userFederation is required when grantType is userFederation"
+// +kubebuilder:validation:XValidation:rule="self.grantType != 'userDelegation' || has(self.userDelegation)",message="userDelegation is required when grantType is userDelegation"
 type OAuth2Provider struct {
-	// GrantType selects the flow. The only supported value is "userFederation":
+	// GrantType selects the flow. The only supported value is "userDelegation":
 	// a user approving an agent's access to their own account.
 	// +kubebuilder:validation:Required
-	// +kubebuilder:validation:Enum=userFederation
+	// +kubebuilder:validation:Enum=userDelegation
 	GrantType string `json:"grantType"`
 
 	// Discovery locates the provider's OAuth endpoints.
@@ -143,10 +127,10 @@ type OAuth2Provider struct {
 	// +kubebuilder:validation:Required
 	Client OAuth2Client `json:"client"`
 
-	// UserFederation configures the approval flow. Required when GrantType is
-	// userFederation.
+	// UserDelegation configures the approval flow. Required when GrantType is
+	// userDelegation.
 	// +optional
-	UserFederation *OAuth2UserFederation `json:"userFederation,omitempty"`
+	UserDelegation *OAuth2UserDelegation `json:"userDelegation,omitempty"`
 }
 
 // CredentialProviderSpec declares a third-party OAuth client.
@@ -178,10 +162,9 @@ type CredentialProviderStatus struct {
 	// +optional
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
 
-	// CallbackURL is callbackBaseUrl with CallbackPath appended. It is derived
-	// rather than configured so that what an operator registers with the third
-	// party is exactly what the server will accept, with no chance of the two
-	// drifting apart.
+	// CallbackURL is the identity manager's public OAuth callback URL to
+	// register with the third party. It is shared by providers on that manager
+	// and is reported when the provider is ready.
 	// +optional
 	CallbackURL string `json:"callbackUrl,omitempty"`
 

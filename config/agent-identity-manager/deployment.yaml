@@ -1,0 +1,135 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: agent-identity-manager
+  namespace: sandbox-system
+  labels:
+    component: agent-identity-manager
+    app.kubernetes.io/name: agent-identity-manager
+    app.kubernetes.io/managed-by: kustomize
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      component: agent-identity-manager
+      app.kubernetes.io/name: agent-identity-manager
+  template:
+    metadata:
+      annotations:
+        kubectl.kubernetes.io/default-container: identity-manager
+      labels:
+        component: agent-identity-manager
+        app.kubernetes.io/name: agent-identity-manager
+    spec:
+      serviceAccountName: agent-identity-manager
+      containers:
+        - name: identity-manager
+          image: agent-identity-manager:latest
+          imagePullPolicy: IfNotPresent
+          command:
+            - /agent-identity-manager
+          env:
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+          args:
+            - --zap-log-level=info
+            # Before deploying, set the issuer URL and configure the signing
+            # key and public TLS arguments and their volume mounts. The issuer
+            # URL must match the certificate and reach the public listener.
+            # - --issuer-url=https://identity.example.com
+            # - --signing-key-file=/etc/agent-identity/signing/tls.key
+            # - --tls-cert-file=/etc/agent-identity/serving/tls.crt
+            # - --tls-key-file=/etc/agent-identity/serving/tls.key
+            # Use a separate server certificate with the control-plane Service
+            # DNS name and a dedicated CA for the two control-plane client certs.
+            # - --controlplane-bind-address=:9444
+            # - --controlplane-tls-cert-file=/etc/agent-identity/control-plane/tls.crt
+            # - --controlplane-tls-key-file=/etc/agent-identity/control-plane/tls.key
+            # - --controlplane-client-ca-file=/etc/agent-identity/control-plane/client-ca.crt
+            # This keyring enables Principal Token exchange and GitHub delegation.
+            # It seals Principal Token userinfo and the OAuth records stored in
+            # this Pod's namespace. Configure the application's fixed HTTPS
+            # completion URL; the GitHub OAuth App callback remains
+            # https://identity.example.com/oauth2/callback.
+            # Include an "active" file beside one file per key ID.
+            # - --encryption-key-dir=/etc/agent-identity/encryption
+            # Exact HTTPS token endpoints for OAuth2 delegation (comma-separated).
+            # - --oauth2-token-endpoints=https://oauth.example.com/token
+          # volumeMounts:
+          #   - name: signing-key
+          #     mountPath: /etc/agent-identity/signing
+          #     readOnly: true
+          #   - name: serving-cert
+          #     mountPath: /etc/agent-identity/serving
+          #     readOnly: true
+          #   - name: encryption-keys
+          #     mountPath: /etc/agent-identity/encryption
+          #     readOnly: true
+          #   - name: issuer-control-plane
+          #     mountPath: /etc/agent-identity/control-plane
+          #     readOnly: true
+          ports:
+            - containerPort: 8080
+              name: metrics
+            - containerPort: 8081
+              name: health
+            - containerPort: 8443
+              name: issuer
+            - containerPort: 9444
+              name: issuer-mtls
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: health
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 10m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop:
+                - ALL
+      # volumes:
+      #   # Provision these external SecretProviderClasses out of band and do
+      #   # not sync their contents to Kubernetes Secrets.
+      #   - name: signing-key
+      #     csi:
+      #       driver: secrets-store.csi.k8s.io
+      #       readOnly: true
+      #       volumeAttributes:
+      #         secretProviderClass: identity-signing-key
+      #   - name: serving-cert
+      #     csi:
+      #       driver: secrets-store.csi.k8s.io
+      #       readOnly: true
+      #       volumeAttributes:
+      #         secretProviderClass: identity-public-serving
+      #   - name: issuer-control-plane
+      #     csi:
+      #       driver: secrets-store.csi.k8s.io
+      #       readOnly: true
+      #       volumeAttributes:
+      #         secretProviderClass: identity-control-plane-serving
+      #   - name: encryption-keys
+      #     csi:
+      #       driver: secrets-store.csi.k8s.io
+      #       readOnly: true
+      #       volumeAttributes:
+      #         secretProviderClass: identity-credential-keys
+      terminationGracePeriodSeconds: 10
