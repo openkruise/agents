@@ -357,6 +357,12 @@ func TestDecodeCursorToken(t *testing.T) {
 			expectedOK: true,
 		},
 		{
+			name:       "control character in id",
+			token:      encodeCursorToken("2024-01-01T00:00:01Z", "id\x07x"),
+			expected:   cursorToken{Key: "2024-01-01T00:00:01Z", ID: "id\x07x"},
+			expectedOK: true,
+		},
+		{
 			name:       "invalid base64 token",
 			token:      "not a base64 token",
 			expectedOK: false,

@@ -20,7 +20,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"sort"
-	"strconv"
 )
 
 type cursorToken struct {
@@ -159,8 +158,8 @@ func (p *Paginator[T]) hasStableCursor() bool {
 }
 
 func encodeCursorToken(key, id string) string {
-	raw := `{"key":` + strconv.Quote(key) + `,"id":` + strconv.Quote(id) + `}`
-	return base64.RawURLEncoding.EncodeToString([]byte(raw))
+	raw, _ := json.Marshal(cursorToken{Key: key, ID: id})
+	return base64.RawURLEncoding.EncodeToString(raw)
 }
 
 // ValidStableToken reports whether a token was encoded in the stable cursor format.
