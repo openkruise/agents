@@ -271,7 +271,7 @@ Key fields:
 - Register a confidential client that supports Authorization Code with S256 PKCE, `client_secret_basic`, and Bearer tokens. The manager does not select behavior based on the provider's name.
 - Configure the deployment's `--oauth2-token-endpoints` as a comma-separated list of exact token endpoint URLs. An empty list permits no delegation traffic and does not disable Principal Token exchange. `Ready=True` and `status.callbackUrl` report local resource and Secret readiness; they do not confirm the endpoint is allowed at runtime, that the OAuth app has registered the redirect URI, or that the authorization server supports this contract.
 - `clientSecret.secretKeyRef.name` and `key` reference a Kubernetes Secret in the same namespace.
-- The identity manager uses the public HTTPS origin from `--issuer-url` with `/oauth2/callback` appended. All providers served by that deployment use the same callback URL.
+- When `--encryption-key-dir` is set, configure `--issuer-url` as the identity manager's public HTTPS origin without a path prefix, for example `https://identity.example.com`. The manager serves `/oauth2/callback` at the root of this origin and uses the resulting URL for all providers in the deployment. The requirement applies even when `--oauth2-token-endpoints` is empty because the manager still initializes the callback at startup.
 - For a ready provider, the controller reports that URL in the read-only `status.callbackUrl` field. Register that exact URL with the third-party OAuth app.
 - `allowedScopes` must contain 1 to 32 unique values. Explicitly requested scopes must be a subset.
 
