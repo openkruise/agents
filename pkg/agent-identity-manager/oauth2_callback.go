@@ -63,7 +63,7 @@ func (s *resourceService) oauthCallback(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	pending, err := s.sessions.Get(ctx, key)
-	if err != nil || !pending.DirectCallback || pending.Status != delegation.StatusPending || pending.Expired(time.Now()) {
+	if err != nil || pending.Status != delegation.StatusPending || pending.Expired(time.Now()) {
 		browserResult(w, http.StatusBadRequest)
 		return
 	}
@@ -129,7 +129,7 @@ func (s *resourceService) completeOAuth2(ctx context.Context, session *delegatio
 		return "write_delegation", delegation.ErrExpired
 	}
 	record := &delegation.Delegation{
-		Key: key, AgentIdentityUID: session.AgentIdentityUID, ProviderUID: session.ProviderUID, ProviderConfig: session.ProviderConfig,
+		Key: key, AgentIdentityUID: session.AgentIdentityUID, ProviderUID: session.ProviderUID, ProviderConfigFingerprint: session.ProviderConfigFingerprint,
 		AccessToken: token.AccessToken, RefreshToken: token.RefreshToken, AccessTokenExpiresAt: token.Expiry, TokenType: token.Type(),
 		Scopes: granted, State: delegation.DelegationActive, UpdatedAt: time.Now(),
 	}
@@ -165,12 +165,12 @@ func oauthAuthorizationFailureReason(err error) string {
 
 func (s *resourceService) sessionAccess(ctx context.Context, session *delegation.Session) (resourceAccess, error) {
 	access, err := s.access(ctx, jwtissuer.AgentBinding{
-		Namespace: session.Key.Namespace, SandboxUID: session.SandboxUID, AgentIdentityName: session.AgentIdentity,
+		Namespace: session.Key.Namespace, AgentIdentityName: session.AgentIdentity,
 	}, session.UserIssuer, session.CredentialProvider, session.Scopes)
 	if err != nil {
 		return access, err
 	}
-	if access.identityUID != session.AgentIdentityUID || access.providerUID != session.ProviderUID || access.config != session.ProviderConfig ||
+	if access.identityUID != session.AgentIdentityUID || access.providerUID != session.ProviderUID || access.config != session.ProviderConfigFingerprint ||
 		access.callback != session.RedirectURI || !slices.Equal(access.scopes, session.Scopes) {
 		return access, errResourceDenied
 	}

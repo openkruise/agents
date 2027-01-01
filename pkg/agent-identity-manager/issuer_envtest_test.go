@@ -52,8 +52,8 @@ import (
 
 	securityv1alpha1 "github.com/openkruise/agents/api/security/v1alpha1"
 	"github.com/openkruise/agents/pkg/identity/delegation"
-	"github.com/openkruise/agents/pkg/identity/identityapi"
 	"github.com/openkruise/agents/pkg/identity/jwtissuer"
+	"github.com/openkruise/agents/pkg/identity/tokenapi"
 )
 
 func TestProviderMaintenancePreservesRecordsAheadOfCache(t *testing.T) {
@@ -94,17 +94,17 @@ func TestProviderMaintenancePreservesRecordsAheadOfCache(t *testing.T) {
 	now := time.Now()
 	candidate := delegation.Session{
 		Key:                delegation.SessionKey{Namespace: testNamespace, StateDigest: "old-state"},
-		CredentialProvider: old.Name, ProviderUID: oldUID, ProviderConfig: "config",
-		UserIssuer: "https://idp.example", UserSubject: "old-user", PrincipalID: "old-principal",
-		AgentIdentity: "agent", AgentIdentityUID: "agent-uid", SandboxUID: "sandbox-uid",
-		Verifier: "fixture-verifier", DirectCallback: true, AuthorizationURL: "https://github.com/login/oauth/authorize",
-		RedirectURI: "https://issuer.example/oauth2/callback", CreatedAt: now, ExpiresAt: now.Add(time.Hour),
+		CredentialProvider: old.Name, ProviderUID: oldUID, ProviderConfigFingerprint: "config",
+		UserIssuer: "https://idp.example", UserSubject: "old-user",
+		AgentIdentity: "agent", AgentIdentityUID: "agent-uid",
+		Verifier: "fixture-verifier", AuthorizationURL: "https://github.com/login/oauth/authorize",
+		RedirectURI: "https://issuer.example/oauth2/callback", ExpiresAt: now.Add(time.Hour),
 	}
-	pending, err := sessions.AcquirePending(ctx, candidate, now)
+	pending, err := sessions.AcquirePending(ctx, candidate, "old-principal", "sandbox-uid", now)
 	require(t, err)
 	candidate.Key.StateDigest, candidate.ProviderUID = "new-state", string(current.UID)
-	candidate.UserSubject, candidate.PrincipalID = "new-user", "new-principal"
-	liveSession, err := sessions.AcquirePending(ctx, candidate, now)
+	candidate.UserSubject = "new-user"
+	liveSession, err := sessions.AcquirePending(ctx, candidate, "new-principal", "sandbox-uid", now)
 	require(t, err)
 
 	dir := t.TempDir()
@@ -378,7 +378,7 @@ func TestExchangeAuthorizesThroughTheManagerCache(t *testing.T) {
 	if err != nil {
 		t.Fatalf("issue agent token: %v", err)
 	}
-	body, err := json.Marshal(identityapi.ExchangePrincipalTokenRequest{IDToken: identityapi.Sensitive(rawIDToken)})
+	body, err := json.Marshal(tokenapi.ExchangePrincipalTokenRequest{IDToken: tokenapi.Sensitive(rawIDToken)})
 	if err != nil {
 		t.Fatalf("marshal request body: %v", err)
 	}

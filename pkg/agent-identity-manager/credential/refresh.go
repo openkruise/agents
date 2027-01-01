@@ -171,7 +171,7 @@ func (r *Refresher) refresh(ctx context.Context, key delegation.DelegationKey) (
 		return nil, err
 	}
 	uid, fingerprint, _, err := provider.OAuth2Config()
-	if err != nil || uid != record.ProviderUID || fingerprint != record.ProviderConfig {
+	if err != nil || uid != record.ProviderUID || fingerprint != record.ProviderConfigFingerprint {
 		return nil, ErrReauthorizationRequired
 	}
 	token, err := provider.refresh(context.WithValue(ctx, oauth2.HTTPClient, r.httpClient), record.RefreshToken)
@@ -241,7 +241,7 @@ func (r *Refresher) storeRefreshed(ctx context.Context,
 	if err != nil {
 		return nil, err
 	}
-	if current.ProviderUID != refreshed.ProviderUID || current.ProviderConfig != refreshed.ProviderConfig ||
+	if current.ProviderUID != refreshed.ProviderUID || current.ProviderConfigFingerprint != refreshed.ProviderConfigFingerprint ||
 		current.AgentIdentityUID != refreshed.AgentIdentityUID {
 		return nil, delegation.ErrConflict
 	}

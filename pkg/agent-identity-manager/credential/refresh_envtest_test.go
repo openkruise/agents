@@ -220,7 +220,7 @@ func TestTokenAcrossReplicasAgainstARealAPIServer(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load provider for delegation: %v", err)
 	}
-	seeded.ProviderUID, seeded.ProviderConfig = resolved.uid, resolved.fingerprint
+	seeded.ProviderUID, seeded.ProviderConfigFingerprint = resolved.uid, resolved.fingerprint
 	if err := inspect.Put(ctx, seeded); err != nil {
 		t.Fatalf("seed delegation: %v", err)
 	}

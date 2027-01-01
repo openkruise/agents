@@ -412,7 +412,7 @@ The token endpoints use HTTPS with `Content-Type: application/json`. The control
 
 ### 7.1 Sensitive fields
 
-Go wire models wrap token and authorization URL fields in `identityapi.Sensitive` to redact formatted and structured logs. JSON intentionally carries the actual value on the wire: never log request or response bodies, bearer headers, cookies, callback query strings, or redirect locations. Responses containing credentials or authorization links are not cacheable.
+Go wire models wrap token and authorization URL fields in `tokenapi.Sensitive` to redact formatted and structured logs. JSON intentionally carries the actual value on the wire: never log request or response bodies, bearer headers, cookies, callback query strings, or redirect locations. Responses containing credentials or authorization links are not cacheable.
 
 ### 7.2 Issue Agent Tokens
 

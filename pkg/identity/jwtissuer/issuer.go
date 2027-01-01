@@ -41,7 +41,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation"
 
 	"github.com/openkruise/agents/pkg/identity/aead"
-	"github.com/openkruise/agents/pkg/identity/identityapi"
+	"github.com/openkruise/agents/pkg/identity/tokenapi"
 )
 
 // DefaultTokenLifetime is the validity stamped on a traffic access token when
@@ -340,8 +340,8 @@ type agentAccessClaims struct {
 
 // IssueControlPlaneAgentToken mints an access token after the caller has checked
 // the AgentIdentity and the Pod's Sandbox owner.
-func (i *Issuer) IssueControlPlaneAgentToken(request identityapi.IssueAgentTokenRequest) (identityapi.IssueAgentTokenResponse, error) {
-	var result identityapi.IssueAgentTokenResponse
+func (i *Issuer) IssueControlPlaneAgentToken(request tokenapi.IssueAgentTokenRequest) (tokenapi.IssueAgentTokenResponse, error) {
+	var result tokenapi.IssueAgentTokenResponse
 	issuedAt := i.now().UTC().Truncate(time.Second)
 	expiry := issuedAt.Add(i.lifetime)
 	access := agentAccessClaims{
@@ -350,7 +350,7 @@ func (i *Issuer) IssueControlPlaneAgentToken(request identityapi.IssueAgentToken
 			Audience: jwt.Audience{AgentTokenAudience}, IssuedAt: jwt.NewNumericDate(issuedAt),
 			NotBefore: jwt.NewNumericDate(issuedAt), Expiry: jwt.NewNumericDate(expiry),
 		},
-		TokenType: identityapi.AgentTokenType,
+		TokenType: tokenapi.AgentTokenType,
 		TokenID:   "agent_" + uuid.NewString(),
 		SandboxID: request.Sandbox.SandboxID,
 	}
@@ -365,24 +365,24 @@ func (i *Issuer) IssueControlPlaneAgentToken(request identityapi.IssueAgentToken
 	if err != nil {
 		return result, fmt.Errorf("sign agent access token: %w", err)
 	}
-	return identityapi.IssueAgentTokenResponse{
-		AccessToken: identityapi.Sensitive(accessJWT), AccessTokenExpiration: expiry,
+	return tokenapi.IssueAgentTokenResponse{
+		AccessToken: tokenapi.Sensitive(accessJWT), AccessTokenExpiration: expiry,
 	}, nil
 }
 
-func (claims agentAccessClaims) agentReference() (identityapi.AgentReference, error) {
+func (claims agentAccessClaims) agentReference() (tokenapi.AgentReference, error) {
 	path, ok := strings.CutPrefix(claims.Subject, agentSubjectPrefix)
 	parts := strings.Split(path, "/")
 	if !ok || len(parts) != 5 || parts[1] != "agent" || parts[3] != "sandbox" ||
 		len(validation.IsDNS1123Label(parts[0])) != 0 ||
 		len(validation.IsDNS1123Subdomain(parts[2])) != 0 ||
 		len(validation.IsDNS1123Subdomain(parts[4])) != 0 {
-		return identityapi.AgentReference{}, errors.New("invalid agent token subject")
+		return tokenapi.AgentReference{}, errors.New("invalid agent token subject")
 	}
-	if claims.TokenType != identityapi.AgentTokenType || !strings.HasPrefix(claims.TokenID, "agent_") || claims.SandboxID == "" {
-		return identityapi.AgentReference{}, errors.New("invalid agent token workload binding")
+	if claims.TokenType != tokenapi.AgentTokenType || !strings.HasPrefix(claims.TokenID, "agent_") || claims.SandboxID == "" {
+		return tokenapi.AgentReference{}, errors.New("invalid agent token workload binding")
 	}
-	return identityapi.AgentReference{Namespace: parts[0], AgentName: parts[2]}, nil
+	return tokenapi.AgentReference{Namespace: parts[0], AgentName: parts[2]}, nil
 }
 
 // AgentTokenClaims carries the workload identity the control plane derived.

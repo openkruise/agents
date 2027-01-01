@@ -36,8 +36,8 @@ import (
 
 	securityv1alpha1 "github.com/openkruise/agents/api/security/v1alpha1"
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
-	"github.com/openkruise/agents/pkg/identity/identityapi"
 	"github.com/openkruise/agents/pkg/identity/jwtissuer"
+	"github.com/openkruise/agents/pkg/identity/tokenapi"
 )
 
 const controlPlaneURI = "spiffe://agents.kruise.io/control-plane/"
@@ -57,7 +57,7 @@ func acceptsControlPlanePeer(state *tls.ConnectionState) bool {
 
 func (h agentTokenHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	id := setRequestID(w)
-	if r.URL.Path != identityapi.IssueAgentTokenPath {
+	if r.URL.Path != tokenapi.IssueAgentTokenPath {
 		writeAgentTokenError(w, http.StatusNotFound, "NotFound", "unknown path")
 		return
 	}
@@ -70,7 +70,7 @@ func (h agentTokenHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeAgentTokenError(w, http.StatusForbidden, "NoPermission", "untrusted control plane identity")
 		return
 	}
-	var body identityapi.IssueAgentTokenRequest
+	var body tokenapi.IssueAgentTokenRequest
 	if err := decodeJSONRequest(w, r, 4096, map[string]any{
 		"tokenType": &body.TokenType, "agent": &body.Agent, "sandbox": &body.Sandbox,
 	}); err != nil || !validIssueRequest(body) {
@@ -106,8 +106,8 @@ func (h agentTokenHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	writeJSONResponse(w, http.StatusOK, result)
 }
 
-func validIssueRequest(req identityapi.IssueAgentTokenRequest) bool {
-	return req.TokenType == identityapi.AgentTokenType && req.Agent.Namespace == req.Sandbox.PodNamespace &&
+func validIssueRequest(req tokenapi.IssueAgentTokenRequest) bool {
+	return req.TokenType == tokenapi.AgentTokenType && req.Agent.Namespace == req.Sandbox.PodNamespace &&
 		len(validation.IsDNS1123Label(req.Agent.Namespace)) == 0 &&
 		len(validation.IsDNS1123Subdomain(req.Agent.AgentName)) == 0 &&
 		len(validation.IsDNS1123Subdomain(req.Sandbox.PodName)) == 0 &&
@@ -123,7 +123,7 @@ func issuingPodMetadata() *metav1.PartialObjectMetadata {
 
 var errInvalidIssuingPod = errors.New("pod does not match the sandbox instance")
 
-func validateIssuingPod(ctx context.Context, reader client.Reader, sandbox identityapi.SandboxReference) error {
+func validateIssuingPod(ctx context.Context, reader client.Reader, sandbox tokenapi.SandboxReference) error {
 	pod := issuingPodMetadata()
 	if err := reader.Get(ctx, client.ObjectKey{Namespace: sandbox.PodNamespace, Name: sandbox.PodName}, pod); err != nil {
 		return err
@@ -152,7 +152,7 @@ func writeIssuingPodError(w http.ResponseWriter, err error) {
 }
 
 func writeAgentTokenError(w http.ResponseWriter, status int, code, message string) {
-	writeJSONResponse(w, status, identityapi.AgentTokenErrorResponse{
+	writeJSONResponse(w, status, tokenapi.AgentTokenErrorResponse{
 		RequestID: w.Header().Get("X-Request-ID"), Code: code, Message: message,
 	})
 }

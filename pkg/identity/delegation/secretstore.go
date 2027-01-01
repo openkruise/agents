@@ -36,7 +36,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/openkruise/agents/pkg/identity/aead"
-	"github.com/openkruise/agents/pkg/identity/authzcode"
 )
 
 // Secret types, so the two kinds of record are distinguishable at a glance and
@@ -80,8 +79,7 @@ const (
 	// long for a label value in the first place.
 	LabelSessionNamespace = "identity.agents.kruise.io/session-namespace"
 	// LabelStateDigest indexes the session by a label-safe hash of its digest.
-	LabelStateDigest  = "identity.agents.kruise.io/state-digest"
-	launchDigestLabel = "identity.agents.kruise.io/launch-digest"
+	LabelStateDigest = "identity.agents.kruise.io/state-digest"
 )
 
 // payloadKey holds the entire sealed record.
@@ -198,43 +196,34 @@ func providerAnnotations(namespace, name, uid string) map[string]string {
 // identity, credential provider, and the namespace and state digest
 // ResolveStateDigest looks it up by), and the expiry and Provider ownership annotations.
 type sessionPayload struct {
-	Verifier           string    `json:"verifier"`
-	AgentIdentity      string    `json:"agentIdentity"`
-	SandboxUID         string    `json:"sandboxUid,omitempty"`
-	UserIssuer         string    `json:"userIssuer"`
-	UserSubject        string    `json:"userSubject"`
-	CredentialProvider string    `json:"credentialProvider"`
-	Scopes             []string  `json:"scopes"`
-	RedirectURI        string    `json:"redirectUri"`
-	CreatedAt          time.Time `json:"createdAt"`
-	ExpiresAt          time.Time `json:"expiresAt"`
-	Status             string    `json:"status"`
-	StateDigest        string    `json:"stateDigest,omitempty"`
-	AgentIdentityUID   string    `json:"agentIdentityUid,omitempty"`
-	ProviderUID        string    `json:"providerUid,omitempty"`
-	ProviderConfig     string    `json:"providerConfig,omitempty"`
-	PrincipalID        string    `json:"principalId,omitempty"`
-	AuthorizationURL   string    `json:"authorizationUrl,omitempty"`
-	DirectCallback     bool      `json:"directCallback,omitempty"`
-	LaunchURL          string    `json:"launchUrl,omitempty"`
-	LaunchDigest       string    `json:"launchDigest,omitempty"`
-	BrowserDigest      string    `json:"browserDigest,omitempty"`
-	LoginNonce         string    `json:"loginNonce,omitempty"`
-	ParentLaunch       string    `json:"parentLaunch,omitempty"`
+	Verifier                  string    `json:"verifier"`
+	AgentIdentity             string    `json:"agentIdentity"`
+	UserIssuer                string    `json:"userIssuer"`
+	UserSubject               string    `json:"userSubject"`
+	CredentialProvider        string    `json:"credentialProvider"`
+	Scopes                    []string  `json:"scopes"`
+	RedirectURI               string    `json:"redirectUri"`
+	ExpiresAt                 time.Time `json:"expiresAt"`
+	Status                    string    `json:"status"`
+	StateDigest               string    `json:"stateDigest"`
+	AgentIdentityUID          string    `json:"agentIdentityUid"`
+	ProviderUID               string    `json:"providerUid"`
+	ProviderConfigFingerprint string    `json:"providerConfigFingerprint"`
+	AuthorizationURL          string    `json:"authorizationUrl"`
 }
 
 // delegationPayload is the sealed part of a delegation.
 type delegationPayload struct {
-	AccessToken          string    `json:"accessToken"`
-	RefreshToken         string    `json:"refreshToken"`
-	AgentIdentityUID     string    `json:"agentIdentityUid,omitempty"`
-	ProviderUID          string    `json:"providerUid,omitempty"`
-	ProviderConfig       string    `json:"providerConfig,omitempty"`
-	TokenType            string    `json:"tokenType,omitempty"`
-	Scopes               []string  `json:"scopes"`
-	AccessTokenExpiresAt time.Time `json:"accessTokenExpiresAt"`
-	State                string    `json:"state"`
-	UpdatedAt            time.Time `json:"updatedAt"`
+	AccessToken               string    `json:"accessToken"`
+	RefreshToken              string    `json:"refreshToken"`
+	AgentIdentityUID          string    `json:"agentIdentityUid,omitempty"`
+	ProviderUID               string    `json:"providerUid,omitempty"`
+	ProviderConfigFingerprint string    `json:"providerConfigFingerprint,omitempty"`
+	TokenType                 string    `json:"tokenType,omitempty"`
+	Scopes                    []string  `json:"scopes"`
+	AccessTokenExpiresAt      time.Time `json:"accessTokenExpiresAt"`
+	State                     string    `json:"state"`
+	UpdatedAt                 time.Time `json:"updatedAt"`
 }
 
 // SessionSecretName is the Secret name for a pending authorization slot.
@@ -329,9 +318,10 @@ func safeLabelValue(name string) string {
 
 // sessionContext is the associated data a session is sealed under.
 //
-// The seal binds the record to its business namespace and pending slot.
+// The seal binds the direct-callback record to its business namespace and
+// pending slot. Earlier session formats cannot be opened in this context.
 func sessionContext(key SessionKey) []string {
-	return []string{"pending-session-v2", key.Namespace, SessionSecretName(key)}
+	return []string{"pending-session-v3", key.Namespace, SessionSecretName(key)}
 }
 
 // delegationContext is the associated data a delegation is sealed under, for
@@ -354,29 +344,20 @@ func sessionToPayload(session *Session) sessionPayload {
 	return sessionPayload{
 		Verifier:           session.Verifier,
 		AgentIdentity:      session.AgentIdentity,
-		SandboxUID:         session.SandboxUID,
 		UserIssuer:         session.UserIssuer,
 		UserSubject:        session.UserSubject,
 		CredentialProvider: session.CredentialProvider,
 		Scopes:             session.Scopes,
 		RedirectURI:        session.RedirectURI,
-		CreatedAt:          session.CreatedAt,
 		ExpiresAt:          session.ExpiresAt,
 		// A session is always created Pending whatever the caller set, because
 		// creating one already Exchanging would skip the single-use check.
-		Status:           string(StatusPending),
-		StateDigest:      session.Key.StateDigest,
-		AgentIdentityUID: session.AgentIdentityUID,
-		ProviderUID:      session.ProviderUID,
-		ProviderConfig:   session.ProviderConfig,
-		PrincipalID:      session.PrincipalID,
-		AuthorizationURL: session.AuthorizationURL,
-		DirectCallback:   session.DirectCallback,
-		LaunchURL:        session.LaunchURL,
-		LaunchDigest:     session.LaunchDigest,
-		BrowserDigest:    session.BrowserDigest,
-		LoginNonce:       session.LoginNonce,
-		ParentLaunch:     session.ParentLaunch,
+		Status:                    string(StatusPending),
+		StateDigest:               session.Key.StateDigest,
+		AgentIdentityUID:          session.AgentIdentityUID,
+		ProviderUID:               session.ProviderUID,
+		ProviderConfigFingerprint: session.ProviderConfigFingerprint,
+		AuthorizationURL:          session.AuthorizationURL,
 	}
 }
 
@@ -405,9 +386,6 @@ func (s *SecretSessionStore) writeSession(ctx context.Context, session *Session,
 		Data: map[string][]byte{payloadKey: sealed},
 	}
 	secret.Annotations[expiresAtAnnotation] = session.ExpiresAt.UTC().Format(time.RFC3339Nano)
-	if session.LaunchDigest != "" {
-		secret.Labels[launchDigestLabel] = opaqueDigestLabel(session.LaunchDigest)
-	}
 	if version == "" {
 		err = s.client.Create(ctx, secret)
 	} else {
@@ -476,10 +454,6 @@ func (s *SecretSessionStore) BeginCallbackExchange(ctx context.Context, key Sess
 	if key.Slot == "" || key.StateDigest == "" || version == "" {
 		return nil, ErrNotPending
 	}
-	return s.beginExchange(ctx, key, now, version, "")
-}
-
-func (s *SecretSessionStore) beginExchange(ctx context.Context, key SessionKey, now time.Time, version, browserProof string) (*Session, error) {
 	if err := validateSessionKey(key); err != nil {
 		return nil, err
 	}
@@ -496,8 +470,7 @@ func (s *SecretSessionStore) beginExchange(ctx context.Context, key SessionKey, 
 	if SessionStatus(payload.Status) != StatusPending {
 		return nil, ErrNotPending
 	}
-	if secret.ResourceVersion != version || payload.DirectCallback != (browserProof == "") ||
-		(!payload.DirectCallback && !authzcode.StateDigest(payload.BrowserDigest).Matches(authzcode.State(browserProof))) {
+	if secret.ResourceVersion != version {
 		return nil, ErrNotPending
 	}
 
@@ -655,30 +628,21 @@ func (s *SecretSessionStore) readSession(ctx context.Context, key SessionKey) (*
 func sessionFrom(key SessionKey, version string, payload sessionPayload) *Session {
 	key.StateDigest = payload.StateDigest
 	return &Session{
-		Key:                key,
-		Verifier:           payload.Verifier,
-		AgentIdentity:      payload.AgentIdentity,
-		SandboxUID:         payload.SandboxUID,
-		UserIssuer:         payload.UserIssuer,
-		UserSubject:        payload.UserSubject,
-		CredentialProvider: payload.CredentialProvider,
-		Scopes:             payload.Scopes,
-		RedirectURI:        payload.RedirectURI,
-		AgentIdentityUID:   payload.AgentIdentityUID,
-		ProviderUID:        payload.ProviderUID,
-		ProviderConfig:     payload.ProviderConfig,
-		PrincipalID:        payload.PrincipalID,
-		AuthorizationURL:   payload.AuthorizationURL,
-		DirectCallback:     payload.DirectCallback,
-		LaunchURL:          payload.LaunchURL,
-		LaunchDigest:       payload.LaunchDigest,
-		BrowserDigest:      payload.BrowserDigest,
-		LoginNonce:         payload.LoginNonce,
-		ParentLaunch:       payload.ParentLaunch,
-		CreatedAt:          payload.CreatedAt,
-		ExpiresAt:          payload.ExpiresAt,
-		Status:             SessionStatus(payload.Status),
-		Version:            version,
+		Key:                       key,
+		Verifier:                  payload.Verifier,
+		AgentIdentity:             payload.AgentIdentity,
+		UserIssuer:                payload.UserIssuer,
+		UserSubject:               payload.UserSubject,
+		CredentialProvider:        payload.CredentialProvider,
+		Scopes:                    payload.Scopes,
+		RedirectURI:               payload.RedirectURI,
+		AgentIdentityUID:          payload.AgentIdentityUID,
+		ProviderUID:               payload.ProviderUID,
+		ProviderConfigFingerprint: payload.ProviderConfigFingerprint,
+		AuthorizationURL:          payload.AuthorizationURL,
+		ExpiresAt:                 payload.ExpiresAt,
+		Status:                    SessionStatus(payload.Status),
+		Version:                   version,
 	}
 }
 
@@ -700,18 +664,18 @@ func (s *SecretDelegationStore) Get(ctx context.Context, key DelegationKey) (*De
 		return nil, err
 	}
 	return &Delegation{
-		Key:                  key,
-		AccessToken:          payload.AccessToken,
-		RefreshToken:         payload.RefreshToken,
-		AgentIdentityUID:     payload.AgentIdentityUID,
-		ProviderUID:          payload.ProviderUID,
-		ProviderConfig:       payload.ProviderConfig,
-		TokenType:            payload.TokenType,
-		Scopes:               payload.Scopes,
-		AccessTokenExpiresAt: payload.AccessTokenExpiresAt,
-		State:                DelegationState(payload.State),
-		UpdatedAt:            payload.UpdatedAt,
-		Version:              secret.ResourceVersion,
+		Key:                       key,
+		AccessToken:               payload.AccessToken,
+		RefreshToken:              payload.RefreshToken,
+		AgentIdentityUID:          payload.AgentIdentityUID,
+		ProviderUID:               payload.ProviderUID,
+		ProviderConfigFingerprint: payload.ProviderConfigFingerprint,
+		TokenType:                 payload.TokenType,
+		Scopes:                    payload.Scopes,
+		AccessTokenExpiresAt:      payload.AccessTokenExpiresAt,
+		State:                     DelegationState(payload.State),
+		UpdatedAt:                 payload.UpdatedAt,
+		Version:                   secret.ResourceVersion,
 	}, nil
 }
 
@@ -720,16 +684,16 @@ func (s *SecretDelegationStore) Put(ctx context.Context, record *Delegation) err
 		return err
 	}
 	payload := delegationPayload{
-		AccessToken:          record.AccessToken,
-		RefreshToken:         record.RefreshToken,
-		AgentIdentityUID:     record.AgentIdentityUID,
-		ProviderUID:          record.ProviderUID,
-		ProviderConfig:       record.ProviderConfig,
-		TokenType:            record.TokenType,
-		Scopes:               record.Scopes,
-		AccessTokenExpiresAt: record.AccessTokenExpiresAt,
-		State:                string(record.State),
-		UpdatedAt:            record.UpdatedAt,
+		AccessToken:               record.AccessToken,
+		RefreshToken:              record.RefreshToken,
+		AgentIdentityUID:          record.AgentIdentityUID,
+		ProviderUID:               record.ProviderUID,
+		ProviderConfigFingerprint: record.ProviderConfigFingerprint,
+		TokenType:                 record.TokenType,
+		Scopes:                    record.Scopes,
+		AccessTokenExpiresAt:      record.AccessTokenExpiresAt,
+		State:                     string(record.State),
+		UpdatedAt:                 record.UpdatedAt,
 	}
 	name := DelegationSecretName(record.Key)
 	sealed, err := s.seal(payload, delegationContext(name)...)

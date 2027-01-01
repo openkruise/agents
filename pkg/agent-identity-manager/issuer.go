@@ -43,8 +43,8 @@ import (
 	"github.com/openkruise/agents/pkg/agent-identity-manager/credential"
 	"github.com/openkruise/agents/pkg/identity/aead"
 	"github.com/openkruise/agents/pkg/identity/delegation"
-	"github.com/openkruise/agents/pkg/identity/identityapi"
 	"github.com/openkruise/agents/pkg/identity/jwtissuer"
+	"github.com/openkruise/agents/pkg/identity/tokenapi"
 	"github.com/openkruise/agents/pkg/utils"
 )
 
@@ -298,7 +298,7 @@ func issuerMux(issuer *jwtissuer.Issuer, exchange http.Handler, resources ...*re
 	}
 	if len(resources) != 0 && resources[0] != nil {
 		s := resources[0]
-		mux.HandleFunc(identityapi.GetResourceOAuth2TokenPath, s.getResource)
+		mux.HandleFunc(tokenapi.GetResourceOAuth2TokenPath, s.getResource)
 		mux.HandleFunc(securityv1alpha1.CallbackPath, s.oauthCallback)
 	}
 	return mux, nil

@@ -14,8 +14,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package identityapi defines the HTTPS JSON token service contract.
-package identityapi
+// Package tokenapi defines the HTTPS JSON token service contract.
+package tokenapi
 
 import (
 	"fmt"

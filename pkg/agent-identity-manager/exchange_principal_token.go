@@ -31,9 +31,9 @@ import (
 
 	securityv1alpha1 "github.com/openkruise/agents/api/security/v1alpha1"
 	"github.com/openkruise/agents/pkg/agent-identity-manager/authorization"
-	"github.com/openkruise/agents/pkg/identity/identityapi"
 	"github.com/openkruise/agents/pkg/identity/jwtissuer"
 	"github.com/openkruise/agents/pkg/identity/oidc"
+	"github.com/openkruise/agents/pkg/identity/tokenapi"
 )
 
 // ExchangePrincipalTokenPath is where the ExchangePrincipalToken endpoint is
@@ -50,7 +50,7 @@ import (
 // issuer is ever deployed behind such a prefix, this path would need the same
 // treatment; it is not given it here because nothing in this phase deploys
 // one.
-const ExchangePrincipalTokenPath = identityapi.ExchangePrincipalTokenPath
+const ExchangePrincipalTokenPath = tokenapi.ExchangePrincipalTokenPath
 
 // maxExchangeRequestBodySize bounds the request body ExchangePrincipalToken
 // will read. The body carries exactly one ID Token; even a large one is a few
@@ -140,7 +140,7 @@ func (h *exchangePrincipalTokenHandler) ServeHTTP(w http.ResponseWriter, r *http
 	namespace, agentIdentityName, sandboxUID := agentClaims.Namespace, agentClaims.AgentIdentityName, agentClaims.SandboxUID
 	binding := jwtissuer.AgentBinding{Namespace: namespace, AgentIdentityName: agentIdentityName, SandboxUID: sandboxUID}
 
-	var body identityapi.ExchangePrincipalTokenRequest
+	var body tokenapi.ExchangePrincipalTokenRequest
 	if err := decodeJSONRequest(w, r, maxExchangeRequestBodySize, map[string]any{"userToken": &body.IDToken}); err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
@@ -223,8 +223,8 @@ func (h *exchangePrincipalTokenHandler) ServeHTTP(w http.ResponseWriter, r *http
 	klog.InfoS("ExchangePrincipalToken issued a principal token",
 		"namespace", namespace, "agentIdentity", agentIdentityName, "sandboxUID", sandboxUID,
 		"jti", tokenID, "userIssuer", verifiedID.Issuer, "expiresAt", expiresAt, "requestID", requestID)
-	writeJSONResponse(w, http.StatusOK, identityapi.ExchangePrincipalTokenResponse{
-		PrincipalToken: identityapi.Sensitive(principalToken),
+	writeJSONResponse(w, http.StatusOK, tokenapi.ExchangePrincipalTokenResponse{
+		PrincipalToken: tokenapi.Sensitive(principalToken),
 		ExpiresAt:      expiresAt.UTC(),
 		RequestID:      requestID,
 	})
@@ -309,7 +309,7 @@ func writeErrorAtLevel(w http.ResponseWriter, status int, message string, level 
 	requestID := w.Header().Get("X-Request-ID")
 	reason := strings.ReplaceAll(strings.ToLower(message), " ", "_")
 	klog.V(level).InfoS("Identity request rejected", "requestID", requestID, "status", status, "reason", reason)
-	writeJSONResponse(w, status, identityapi.ErrorResponse{Error: message, Reason: reason, RequestID: requestID})
+	writeJSONResponse(w, status, tokenapi.ErrorResponse{Error: message, Reason: reason, RequestID: requestID})
 }
 
 // writeJSONResponse writes body as the JSON response, after the status line

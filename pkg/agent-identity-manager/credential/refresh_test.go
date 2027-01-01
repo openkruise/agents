@@ -164,7 +164,7 @@ func (f *refreshFixture) seed(t *testing.T, record *delegation.Delegation) *dele
 		if seeded.ProviderUID == "" {
 			seeded.ProviderUID = provider.uid
 		}
-		seeded.ProviderConfig = provider.fingerprint
+		seeded.ProviderConfigFingerprint = provider.fingerprint
 	} else if !errors.Is(err, ErrProviderNotReady) && !errors.Is(err, ErrProviderNotFound) {
 		t.Fatalf("load provider for seed: %v", err)
 	}

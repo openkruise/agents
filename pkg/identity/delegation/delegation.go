@@ -130,31 +130,18 @@ type Session struct {
 	// full otherwise. The tag closes the json side; GoString below closes %#v.
 	Verifier string `json:"-"`
 
-	// The address this session will produce a delegation for, restored from
-	// here on callback and never taken from the request.
-	AgentIdentity string
-	SandboxUID    string
+	// The callback restores the delegation's address from the session.
+	AgentIdentity      string
+	CredentialProvider string
 
-	// UserIssuer and UserSubject are the verified user identity, read from the
-	// decrypted userinfo claim of the principal token that started this
-	// session. They are kept rather than a per-token identifier because the
-	// delegation this session completes into is keyed by them, and a token
-	// identifier changes on every issuance.
+	// The verified user identity from the initiating Principal Token.
 	UserIssuer  string
 	UserSubject string
 
-	CredentialProvider string
-	AgentIdentityUID   string
-	ProviderUID        string
-	ProviderConfig     string
-	PrincipalID        string `json:"-"`
-	AuthorizationURL   string `json:"-"`
-	DirectCallback     bool   `json:"-"`
-	LaunchURL          string `json:"-"`
-	LaunchDigest       string `json:"-"`
-	BrowserDigest      string `json:"-"`
-	LoginNonce         string `json:"-"`
-	ParentLaunch       string `json:"-"`
+	AgentIdentityUID          string
+	ProviderUID               string
+	ProviderConfigFingerprint string
+	AuthorizationURL          string `json:"-"`
 
 	// Scopes requested for this round trip. A delegation may not end up with
 	// more than these.
@@ -164,7 +151,6 @@ type Session struct {
 	// sends back the identical value.
 	RedirectURI string
 
-	CreatedAt time.Time
 	ExpiresAt time.Time
 	Status    SessionStatus
 
@@ -238,10 +224,10 @@ type Delegation struct {
 	AccessToken  string `json:"-"`
 	RefreshToken string `json:"-"`
 
-	AgentIdentityUID string
-	ProviderUID      string
-	ProviderConfig   string
-	TokenType        string
+	AgentIdentityUID          string
+	ProviderUID               string
+	ProviderConfigFingerprint string
+	TokenType                 string
 
 	// Scopes actually granted, which may be narrower than those requested.
 	Scopes []string

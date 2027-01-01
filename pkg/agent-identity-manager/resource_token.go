@@ -35,8 +35,8 @@ import (
 	"github.com/openkruise/agents/pkg/agent-identity-manager/credential"
 	"github.com/openkruise/agents/pkg/identity/authzcode"
 	"github.com/openkruise/agents/pkg/identity/delegation"
-	"github.com/openkruise/agents/pkg/identity/identityapi"
 	"github.com/openkruise/agents/pkg/identity/jwtissuer"
+	"github.com/openkruise/agents/pkg/identity/tokenapi"
 )
 
 var errResourceDenied = errors.New("provider access denied")
@@ -134,7 +134,7 @@ func (s *resourceService) getResource(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "invalid or expired principal token")
 		return
 	}
-	var req identityapi.GetResourceOAuth2TokenRequest
+	var req tokenapi.GetResourceOAuth2TokenRequest
 	if err := decodeJSONRequest(w, r, 16<<10, map[string]any{
 		"credential_provider_name": &req.CredentialProviderName, "requested_scopes": &req.RequestedScopes,
 	}); err != nil || len(validation.IsDNS1123Subdomain(req.CredentialProviderName)) != 0 {
@@ -173,7 +173,7 @@ func (s *resourceService) getResource(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		klog.InfoS("Resource token ready", "requestID", id, "namespace", key.Namespace, "agentIdentity", key.AgentIdentity, "provider", key.CredentialProvider)
-		writeJSONResponse(w, http.StatusOK, identityapi.GetResourceOAuth2TokenResponse{Ready: ready, RequestID: id})
+		writeJSONResponse(w, http.StatusOK, tokenapi.GetResourceOAuth2TokenResponse{Ready: ready, RequestID: id})
 		return
 	}
 	session, err := s.pendingResource(ctx, key, principal, access)
@@ -182,9 +182,9 @@ func (s *resourceService) getResource(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	klog.InfoS("Resource authorization required", "requestID", id, "namespace", key.Namespace, "agentIdentity", key.AgentIdentity, "provider", key.CredentialProvider)
-	writeJSONResponse(w, http.StatusOK, identityapi.GetResourceOAuth2TokenResponse{
-		RequestID: id, AuthorizationRequired: &identityapi.OAuth2AuthorizationRequired{
-			AuthorizationURL: identityapi.Sensitive(session.AuthorizationURL), ExpiresAt: session.ExpiresAt.UTC(),
+	writeJSONResponse(w, http.StatusOK, tokenapi.GetResourceOAuth2TokenResponse{
+		RequestID: id, AuthorizationRequired: &tokenapi.OAuth2AuthorizationRequired{
+			AuthorizationURL: tokenapi.Sensitive(session.AuthorizationURL), ExpiresAt: session.ExpiresAt.UTC(),
 		},
 	})
 }
@@ -205,15 +205,15 @@ func (s *resourceService) pendingResource(ctx context.Context, key delegation.De
 	}
 	return s.sessions.AcquirePending(ctx, delegation.Session{
 		Key:           delegation.SessionKey{Namespace: key.Namespace, StateDigest: string(stateDigest)},
-		AgentIdentity: key.AgentIdentity, AgentIdentityUID: access.identityUID, SandboxUID: p.Agent.SandboxUID,
-		UserIssuer: key.UserIssuer, UserSubject: key.UserSubject, PrincipalID: p.ID,
-		CredentialProvider: key.CredentialProvider, ProviderUID: access.providerUID, ProviderConfig: access.config,
-		Scopes: access.scopes, RedirectURI: access.callback, CreatedAt: now, ExpiresAt: expires, Verifier: string(verifier),
-		AuthorizationURL: access.provider.AuthorizationURL(state, verifier, access.scopes), DirectCallback: true,
-	}, now)
+		AgentIdentity: key.AgentIdentity, AgentIdentityUID: access.identityUID,
+		UserIssuer: key.UserIssuer, UserSubject: key.UserSubject,
+		CredentialProvider: key.CredentialProvider, ProviderUID: access.providerUID, ProviderConfigFingerprint: access.config,
+		Scopes: access.scopes, RedirectURI: access.callback, ExpiresAt: expires, Verifier: string(verifier),
+		AuthorizationURL: access.provider.AuthorizationURL(state, verifier, access.scopes),
+	}, p.ID, p.Agent.SandboxUID, now)
 }
 
-func (s *resourceService) resourceReady(ctx context.Context, key delegation.DelegationKey, access resourceAccess) (*identityapi.OAuth2TokenReady, error) {
+func (s *resourceService) resourceReady(ctx context.Context, key delegation.DelegationKey, access resourceAccess) (*tokenapi.OAuth2TokenReady, error) {
 	record, err := s.delegations.Get(ctx, key)
 	if errors.Is(err, delegation.ErrNotFound) {
 		return nil, nil
@@ -236,14 +236,14 @@ func (s *resourceService) resourceReady(ctx context.Context, key delegation.Dele
 		}
 		expires = &t
 	}
-	return &identityapi.OAuth2TokenReady{
-		AccessToken: identityapi.Sensitive(record.AccessToken), TokenType: "Bearer", ExpiresAt: expires, GrantedScopes: record.Scopes,
+	return &tokenapi.OAuth2TokenReady{
+		AccessToken: tokenapi.Sensitive(record.AccessToken), TokenType: "Bearer", ExpiresAt: expires, GrantedScopes: record.Scopes,
 	}, nil
 }
 
 func recordMatches(r *delegation.Delegation, a resourceAccess) bool {
 	return r != nil && r.State == delegation.DelegationActive && r.AgentIdentityUID == a.identityUID &&
-		r.ProviderUID == a.providerUID && r.ProviderConfig == a.config && strings.EqualFold(r.TokenType, "Bearer") &&
+		r.ProviderUID == a.providerUID && r.ProviderConfigFingerprint == a.config && strings.EqualFold(r.TokenType, "Bearer") &&
 		slices.Equal(a.scopes, r.Scopes)
 }
 

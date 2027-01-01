@@ -38,7 +38,7 @@ import (
 	"github.com/openkruise/agents/pkg/agent-identity-manager/credential"
 	"github.com/openkruise/agents/pkg/identity/authzcode"
 	"github.com/openkruise/agents/pkg/identity/delegation"
-	"github.com/openkruise/agents/pkg/identity/identityapi"
+	"github.com/openkruise/agents/pkg/identity/tokenapi"
 )
 
 func TestOAuth2CallbackCompletesDelegationForResourcePolling(t *testing.T) {
@@ -156,22 +156,22 @@ func TestOAuth2CallbackCompletesDelegationForResourcePolling(t *testing.T) {
 		return mux
 	}
 	first, second := newReplica(), newReplica()
-	issued, err := fixture.issuer.IssueControlPlaneAgentToken(identityapi.IssueAgentTokenRequest{
-		Agent:   identityapi.AgentReference{Namespace: testNamespace, AgentName: subject.Name},
-		Sandbox: identityapi.SandboxReference{SandboxName: "sandbox", SandboxID: "sandbox-id"},
+	issued, err := fixture.issuer.IssueControlPlaneAgentToken(tokenapi.IssueAgentTokenRequest{
+		Agent:   tokenapi.AgentReference{Namespace: testNamespace, AgentName: subject.Name},
+		Sandbox: tokenapi.SandboxReference{SandboxName: "sandbox", SandboxID: "sandbox-id"},
 	})
 	require(t, err)
 	exchange := postExchange(first, "Bearer "+string(issued.AccessToken), idTokenRequestBody(fixture))
 	if exchange.Code != http.StatusOK {
 		t.Fatalf("principal exchange: got HTTP %d", exchange.Code)
 	}
-	var principal identityapi.ExchangePrincipalTokenResponse
+	var principal tokenapi.ExchangePrincipalTokenResponse
 	require(t, json.Unmarshal(exchange.Body.Bytes(), &principal))
-	resource := func(replica http.Handler, provider string, scopes []string, want int) identityapi.GetResourceOAuth2TokenResponse {
+	resource := func(replica http.Handler, provider string, scopes []string, want int) tokenapi.GetResourceOAuth2TokenResponse {
 		t.Helper()
-		body, err := json.Marshal(identityapi.GetResourceOAuth2TokenRequest{CredentialProviderName: provider, RequestedScopes: scopes})
+		body, err := json.Marshal(tokenapi.GetResourceOAuth2TokenRequest{CredentialProviderName: provider, RequestedScopes: scopes})
 		require(t, err)
-		r := httptest.NewRequest(http.MethodPost, identityapi.GetResourceOAuth2TokenPath, strings.NewReader(string(body)))
+		r := httptest.NewRequest(http.MethodPost, tokenapi.GetResourceOAuth2TokenPath, strings.NewReader(string(body)))
 		r.Header.Set("Content-Type", "application/json")
 		r.Header.Set("Authorization", "Bearer "+string(principal.PrincipalToken))
 		w := httptest.NewRecorder()
@@ -182,13 +182,13 @@ func TestOAuth2CallbackCompletesDelegationForResourcePolling(t *testing.T) {
 		if strings.Contains(w.Body.String(), refreshToken) {
 			t.Fatal("resource endpoint exposed refresh token")
 		}
-		var response identityapi.GetResourceOAuth2TokenResponse
+		var response tokenapi.GetResourceOAuth2TokenResponse
 		if want == http.StatusOK {
 			require(t, json.Unmarshal(w.Body.Bytes(), &response))
 		}
 		return response
 	}
-	authorizationLink := func(result identityapi.GetResourceOAuth2TokenResponse) *url.URL {
+	authorizationLink := func(result tokenapi.GetResourceOAuth2TokenResponse) *url.URL {
 		t.Helper()
 		if result.Ready != nil || result.AuthorizationRequired == nil {
 			t.Fatal("expected authorization_required")

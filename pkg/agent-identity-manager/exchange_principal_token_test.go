@@ -39,8 +39,8 @@ import (
 	securityv1alpha1 "github.com/openkruise/agents/api/security/v1alpha1"
 	"github.com/openkruise/agents/pkg/agent-identity-manager/authorization"
 	"github.com/openkruise/agents/pkg/identity/aead"
-	"github.com/openkruise/agents/pkg/identity/identityapi"
 	"github.com/openkruise/agents/pkg/identity/jwtissuer"
+	"github.com/openkruise/agents/pkg/identity/tokenapi"
 )
 
 const (
@@ -357,7 +357,7 @@ func TestExchangePrincipalTokenInternalFailures(t *testing.T) {
 		handler := newExchangePrincipalTokenHandler(fc, issuerWithoutKeyring)
 		handler.keys = localJWKSCache()
 
-		body, err := json.Marshal(identityapi.ExchangePrincipalTokenRequest{IDToken: identityapi.Sensitive(rawIDToken)})
+		body, err := json.Marshal(tokenapi.ExchangePrincipalTokenRequest{IDToken: tokenapi.Sensitive(rawIDToken)})
 		if err != nil {
 			t.Fatalf("marshal request body: %v", err)
 		}
@@ -384,7 +384,7 @@ func postExchange(handler http.Handler, bearer, body string) *httptest.ResponseR
 
 func decodeErrorBody(t *testing.T, rec *httptest.ResponseRecorder) string {
 	t.Helper()
-	var body identityapi.ErrorResponse
+	var body tokenapi.ErrorResponse
 	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
 		t.Fatalf("decode error body %q: %v", rec.Body.String(), err)
 	}
@@ -444,7 +444,7 @@ func testExchangePrincipalTokenSucceeds(t *testing.T, alg jose.SignatureAlgorith
 		},
 	})
 
-	body, err := json.Marshal(identityapi.ExchangePrincipalTokenRequest{IDToken: identityapi.Sensitive(fixture.rawIDToken)})
+	body, err := json.Marshal(tokenapi.ExchangePrincipalTokenRequest{IDToken: tokenapi.Sensitive(fixture.rawIDToken)})
 	if err != nil {
 		t.Fatalf("marshal request body: %v", err)
 	}
@@ -455,9 +455,9 @@ func testExchangePrincipalTokenSucceeds(t *testing.T, alg jose.SignatureAlgorith
 	}
 
 	var response struct {
-		PrincipalToken identityapi.Sensitive `json:"accessToken"`
-		ExpiresAt      time.Time             `json:"accessTokenExpiration"`
-		RequestID      string                `json:"requestId"`
+		PrincipalToken tokenapi.Sensitive `json:"accessToken"`
+		ExpiresAt      time.Time          `json:"accessTokenExpiration"`
+		RequestID      string             `json:"requestId"`
 	}
 	decoder := json.NewDecoder(rec.Body)
 	decoder.DisallowUnknownFields()
@@ -597,7 +597,7 @@ func TestExchangePrincipalTokenFailurePaths(t *testing.T) {
 			extra:    grantingObjects,
 			bearer:   func(f *exchangeFixture) string { return "Bearer " + f.rawAgentToken },
 			body: func(*exchangeFixture) string {
-				body, _ := json.Marshal(identityapi.ExchangePrincipalTokenRequest{IDToken: "not-a-real-id-token"})
+				body, _ := json.Marshal(tokenapi.ExchangePrincipalTokenRequest{IDToken: "not-a-real-id-token"})
 				return string(body)
 			},
 			wantStatus: http.StatusUnauthorized,
@@ -682,7 +682,7 @@ func TestExchangePrincipalTokenFailurePaths(t *testing.T) {
 			extra:    grantingObjects,
 			bearer:   func(f *exchangeFixture) string { return "Bearer " + f.rawAgentToken },
 			body: func(*exchangeFixture) string {
-				body, _ := json.Marshal(identityapi.ExchangePrincipalTokenRequest{IDToken: identityapi.Sensitive(strings.Repeat("a", 32<<10))})
+				body, _ := json.Marshal(tokenapi.ExchangePrincipalTokenRequest{IDToken: tokenapi.Sensitive(strings.Repeat("a", 32<<10))})
 				return string(body)
 			},
 			wantStatus: http.StatusBadRequest,
@@ -753,6 +753,6 @@ func TestExchangePrincipalTokenFailurePaths(t *testing.T) {
 }
 
 func idTokenRequestBody(f *exchangeFixture) string {
-	body, _ := json.Marshal(identityapi.ExchangePrincipalTokenRequest{IDToken: identityapi.Sensitive(f.rawIDToken)})
+	body, _ := json.Marshal(tokenapi.ExchangePrincipalTokenRequest{IDToken: tokenapi.Sensitive(f.rawIDToken)})
 	return string(body)
 }

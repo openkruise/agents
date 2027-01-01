@@ -63,9 +63,9 @@ import (
 
 	securityv1alpha1 "github.com/openkruise/agents/api/security/v1alpha1"
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
-	"github.com/openkruise/agents/pkg/identity/identityapi"
 	"github.com/openkruise/agents/pkg/identity/jwtissuer"
 	"github.com/openkruise/agents/pkg/identity/oidc"
+	"github.com/openkruise/agents/pkg/identity/tokenapi"
 )
 
 // chain is a running control plane: a real API server with the security CRDs
@@ -464,10 +464,10 @@ func checkControlPlaneIssuance(t *testing.T, ctx context.Context, c *chain, name
 	}
 	// The fixture deliberately creates no Sandbox CR, and no kubelet makes the Pod Ready.
 	first := makePod("original-pod")
-	request := identityapi.IssueAgentTokenRequest{
-		TokenType: identityapi.AgentTokenType,
-		Agent:     identityapi.AgentReference{Namespace: namespace, AgentName: agent},
-		Sandbox:   identityapi.SandboxReference{PodNamespace: namespace, PodName: first.Name, SandboxID: "sbx-original", SandboxName: owner.Name, SandboxUID: string(owner.UID)},
+	request := tokenapi.IssueAgentTokenRequest{
+		TokenType: tokenapi.AgentTokenType,
+		Agent:     tokenapi.AgentReference{Namespace: namespace, AgentName: agent},
+		Sandbox:   tokenapi.SandboxReference{PodNamespace: namespace, PodName: first.Name, SandboxID: "sbx-original", SandboxName: owner.Name, SandboxUID: string(owner.UID)},
 	}
 
 	mtlsClient := func(cert tls.Certificate) *http.Client {
@@ -493,7 +493,7 @@ func checkControlPlaneIssuance(t *testing.T, ctx context.Context, c *chain, name
 	}
 	controller := mtlsClient(c.clientCert(t, controlPlaneURI+"agent-sandbox-controller"))
 	const issuePath, refreshPath = "/agent-tokens", "/agent-tokens/refresh"
-	issue := func() (issued identityapi.IssueAgentTokenResponse) {
+	issue := func() (issued tokenapi.IssueAgentTokenResponse) {
 		t.Helper()
 		testrequire.NoError(t, wait.PollUntilContextTimeout(ctx, 25*time.Millisecond, 5*time.Second, true, func(ctx context.Context) (bool, error) {
 			resp, err := post(ctx, controller, c.controlPlaneURL, issuePath, request)
@@ -560,7 +560,7 @@ func checkControlPlaneIssuance(t *testing.T, ctx context.Context, c *chain, name
 			testrequire.NoError(t, err)
 			defer func() { testrequire.NoError(t, resp.Body.Close()) }()
 			testrequire.Equal(t, tc.status, resp.StatusCode)
-			var failure identityapi.AgentTokenErrorResponse
+			var failure tokenapi.AgentTokenErrorResponse
 			testrequire.NoError(t, json.NewDecoder(resp.Body).Decode(&failure))
 			testrequire.NotEmpty(t, failure.Code)
 			testrequire.NotEmpty(t, failure.RequestID)

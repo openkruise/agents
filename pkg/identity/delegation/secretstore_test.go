@@ -91,30 +91,31 @@ func testSessionKey() SessionKey {
 
 func testSession(now time.Time) *Session {
 	return &Session{
-		Key:                testSessionKey(),
-		Verifier:           "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
-		AgentIdentity:      "checkout-agent",
-		SandboxUID:         "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0",
-		UserIssuer:         "https://idp.example.com",
-		UserSubject:        "alice@example.com",
-		CredentialProvider: "github",
-		Scopes:             []string{"repo:status"},
-		RedirectURI:        "https://agents.example.com/oauth2/callback",
-		AgentIdentityUID:   "agent-uid",
-		ProviderUID:        "provider-uid",
-		ProviderConfig:     "config",
-		PrincipalID:        "principal",
-		AuthorizationURL:   "https://github.com/login/oauth/authorize",
-		DirectCallback:     true,
-		CreatedAt:          now,
-		ExpiresAt:          now.Add(10 * time.Minute),
-		Status:             StatusPending,
+		Key:                       testSessionKey(),
+		Verifier:                  "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
+		AgentIdentity:             "checkout-agent",
+		UserIssuer:                "https://idp.example.com",
+		UserSubject:               "alice@example.com",
+		CredentialProvider:        "github",
+		Scopes:                    []string{"repo:status"},
+		RedirectURI:               "https://agents.example.com/oauth2/callback",
+		AgentIdentityUID:          "agent-uid",
+		ProviderUID:               "provider-uid",
+		ProviderConfigFingerprint: "config",
+		AuthorizationURL:          "https://github.com/login/oauth/authorize",
+		ExpiresAt:                 now.Add(10 * time.Minute),
+		Status:                    StatusPending,
 	}
 }
 
+const (
+	testPrincipalID = "principal"
+	testSandboxUID  = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0"
+)
+
 func acquireTestSession(t *testing.T, ctx context.Context, store *SecretSessionStore, candidate *Session, now time.Time) *Session {
 	t.Helper()
-	session, err := store.AcquirePending(ctx, *candidate, now)
+	session, err := store.AcquirePending(ctx, *candidate, testPrincipalID, testSandboxUID, now)
 	if err != nil {
 		t.Fatalf("AcquirePending: %v", err)
 	}
@@ -164,7 +165,6 @@ func TestSessionRoundTrip(t *testing.T) {
 	for _, field := range []struct{ name, got, want string }{
 		{"verifier", got.Verifier, session.Verifier},
 		{"agentIdentity", got.AgentIdentity, session.AgentIdentity},
-		{"sandboxUid", got.SandboxUID, session.SandboxUID},
 		{"userIssuer", got.UserIssuer, session.UserIssuer},
 		{"userSubject", got.UserSubject, session.UserSubject},
 		{"credentialProvider", got.CredentialProvider, session.CredentialProvider},
@@ -187,15 +187,12 @@ func TestSessionRoundTrip(t *testing.T) {
 
 func pendingCandidate(at time.Time, suffix string) Session {
 	s := testSession(at)
-	s.DirectCallback = false
-	s.Key.StateDigest = string(authzcode.State("github-" + suffix).Digest())
-	s.LaunchDigest = string(authzcode.State("launch-" + suffix).Digest())
-	s.LaunchURL = "https://agents.example.com/oauth2/start?launch=launch-" + suffix
-	s.AuthorizationURL = "https://github.com/login/oauth/authorize?state=github-" + suffix
+	s.Key.StateDigest = string(authzcode.State("state-" + suffix).Digest())
+	s.AuthorizationURL = "https://github.com/login/oauth/authorize?state=state-" + suffix
 	return *s
 }
 
-func TestPendingSlotBrowserBinding(t *testing.T) {
+func TestPendingSlotReuseAndReplacement(t *testing.T) {
 	store, _, c := newStores(t)
 	other, err := NewSecretSessionStore(c, testKeyring(t), storeNamespace)
 	if err != nil {
@@ -205,73 +202,36 @@ func TestPendingSlotBrowserBinding(t *testing.T) {
 	now := time.Now()
 	first := pendingCandidate(now, "first")
 	first.Scopes = []string{"read:user", "repo:status", "read:user"}
-	got, err := store.AcquirePending(ctx, first, now)
-	if err != nil {
-		t.Fatal(err)
-	}
+	got := acquireTestSession(t, ctx, store, &first, now)
 	pending := pendingCandidate(now, "other")
 	pending.Scopes = []string{"repo:status", "read:user"}
-	reused, err := other.AcquirePending(ctx, pending, now)
-	if err != nil || reused.Key != got.Key || reused.LaunchURL != first.LaunchURL {
-		t.Fatalf("a second replica did not reuse the same slot: %v", err)
-	}
-	found, err := other.FindPendingByLaunch(ctx, "launch-first", now)
-	if err != nil || found.Key != got.Key {
-		t.Fatalf("launch lookup failed: %v", err)
-	}
-	bound, err := other.BindBrowser(ctx, found.Key, found.Version, "browser-proof", now)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, tc := range []struct {
-		name, version string
-		proof         authzcode.State
-	}{
-		{"missing proof", bound.Version, ""},
-		{"different browser", bound.Version, "different-browser"},
-		{"stale version", found.Version, "browser-proof"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if _, err := store.BeginBoundExchange(ctx, bound.Key, tc.version, tc.proof, now); !errors.Is(err, ErrNotPending) {
-				t.Fatalf("BeginBoundExchange returned %v, want ErrNotPending", err)
-			}
-		})
-	}
-	if _, err := store.BindBrowser(ctx, bound.Key, bound.Version, "different-browser", now); !errors.Is(err, ErrNotPending) {
-		t.Fatalf("a second browser changed the binding: %v", err)
+	reused := acquireTestSession(t, ctx, other, &pending, now)
+	if reused.Key != got.Key || reused.AuthorizationURL != first.AuthorizationURL {
+		t.Fatal("a second replica did not reuse the same authorization link")
 	}
 	key, err := store.ResolveStateDigest(ctx, got.Key.StateDigest)
 	if err != nil || key != got.Key {
 		t.Fatalf("state lookup failed: %v", err)
 	}
-	if _, err := store.BeginCallbackExchange(ctx, key, bound.Version, now); !errors.Is(err, ErrNotPending) {
-		t.Fatalf("unbound exchange was accepted: %v", err)
-	}
-	claimed, err := store.BeginBoundExchange(ctx, key, bound.Version, "browser-proof", now)
+	claimed, err := store.BeginCallbackExchange(ctx, key, got.Version, now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := other.BeginBoundExchange(ctx, key, bound.Version, "browser-proof", now); !errors.Is(err, ErrNotPending) {
-		t.Fatalf("replayed exchange returned %v, want ErrNotPending", err)
-	}
-	inFlight, err := other.AcquirePending(ctx, pending, now)
-	if err != nil || inFlight.Status != StatusExchanging {
-		t.Fatalf("in-flight authorization was not reused: %v", err)
+	inFlight := acquireTestSession(t, ctx, other, &pending, now)
+	if inFlight.Status != StatusExchanging || inFlight.AuthorizationURL != first.AuthorizationURL {
+		t.Fatal("in-flight authorization was not reused")
 	}
 	next := pendingCandidate(first.ExpiresAt, "replacement")
 	next.Scopes = pending.Scopes
-	replaced, err := other.AcquirePending(ctx, next, first.ExpiresAt)
-	if err != nil || replaced.Key.Slot != key.Slot || replaced.Key.StateDigest == key.StateDigest {
-		t.Fatalf("expired attempt was not replaced in the same slot: %v", err)
+	replaced := acquireTestSession(t, ctx, other, &next, first.ExpiresAt)
+	if replaced.Key.Slot != key.Slot || replaced.Key.StateDigest == key.StateDigest {
+		t.Fatal("expired attempt was not replaced in the same slot")
 	}
 	if _, err := store.Get(ctx, key); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("old state reached the replacement: %v", err)
 	}
 	if err := store.Finish(ctx, claimed, StatusFailed); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("old callback could finish the replacement: %v", err)
-	}
-	if _, err := store.FindPendingByLaunch(ctx, "launch-first", first.ExpiresAt); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("old launch reached the replacement: %v", err)
 	}
 }
 
@@ -305,10 +265,10 @@ func TestSweepOrphanedProviders(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			session := testSession(time.Now())
+			now := time.Now()
+			session := testSession(now)
 			session.CredentialProvider = strings.Repeat("a", 70)
 			session.ProviderUID = tc.uid
-			now := session.CreatedAt
 			if tc.uid == "" {
 				session.ProviderUID = "provider-uid"
 			}
@@ -404,7 +364,7 @@ func TestProviderSweepPreservesConcurrentWrites(t *testing.T) {
 				candidate := pendingCandidate(now, "cleanup")
 				candidate.ProviderUID = "old-provider"
 				if kind == "pending slot" {
-					created, err := sessions.AcquirePending(ctx, candidate, now)
+					created, err := sessions.AcquirePending(ctx, candidate, testPrincipalID, testSandboxUID, now)
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -434,14 +394,14 @@ func TestProviderSweepPreservesConcurrentWrites(t *testing.T) {
 						if kind == "delegation" {
 							return true, records.Put(ctx, record)
 						}
-						_, err := sessions.AcquirePending(ctx, candidate, now)
+						_, err := sessions.AcquirePending(ctx, candidate, testPrincipalID, testSandboxUID, now)
 						return true, err
 					}
 					if kind == "delegation" {
 						record.UpdatedAt = now.Add(time.Second)
 						return true, records.Put(ctx, record)
 					}
-					_, err := sessions.BindBrowser(ctx, candidate.Key, candidate.Version, "proof", now)
+					_, err := sessions.BeginCallbackExchange(ctx, candidate.Key, candidate.Version, now)
 					return true, err
 				}
 				var removed int
@@ -562,9 +522,9 @@ func TestPendingSlotCASAcrossInformerReplicas(t *testing.T) {
 	}
 	now := time.Now()
 	one, two := race(func(replica *SecretSessionStore, i int) (*Session, error) {
-		return replica.AcquirePending(ctx, pendingCandidate(now, fmt.Sprint(i)), now)
+		return replica.AcquirePending(ctx, pendingCandidate(now, fmt.Sprint(i)), testPrincipalID, testSandboxUID, now)
 	})
-	if one.err != nil || two.err != nil || one.session.Key != two.session.Key || one.session.LaunchURL != two.session.LaunchURL {
+	if one.err != nil || two.err != nil || one.session.Key != two.session.Key || one.session.AuthorizationURL != two.session.AuthorizationURL {
 		t.Fatalf("replicas must return the same pending link; errors: %v, %v", one.err, two.err)
 	}
 	awaitVersion := func(replica *SecretSessionStore, want *Session) {
@@ -579,16 +539,11 @@ func TestPendingSlotCASAcrossInformerReplicas(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	awaitVersion(first, one.session)
-	const proof authzcode.State = "bound-browser"
-	bound, err := first.BindBrowser(ctx, one.session.Key, one.session.Version, proof, now)
-	if err != nil {
-		t.Fatal(err)
-	}
-	awaitVersion(first, bound)
-	awaitVersion(second, bound)
+	pending := one.session
+	awaitVersion(first, pending)
+	awaitVersion(second, pending)
 	one, two = race(func(replica *SecretSessionStore, _ int) (*Session, error) {
-		return replica.BeginBoundExchange(ctx, bound.Key, bound.Version, proof, now)
+		return replica.BeginCallbackExchange(ctx, pending.Key, pending.Version, now)
 	})
 	if one.err != nil {
 		one, two = two, one
@@ -711,7 +666,7 @@ func TestRecordsAreSealedAtRest(t *testing.T) {
 		{
 			name:    "session",
 			secret:  SessionSecretName(session.Key),
-			secrets: []string{session.Verifier, session.UserSubject, session.SandboxUID},
+			secrets: []string{session.Verifier, session.UserSubject, session.AuthorizationURL, testSandboxUID},
 		},
 		{
 			name:   "delegation",
@@ -1516,10 +1471,11 @@ func TestCreateAndPutUseSafeLabelValues(t *testing.T) {
 
 	t.Run("session", func(t *testing.T) {
 		sessions, _, c := newStores(t)
-		session := testSession(time.Now())
+		now := time.Now()
+		session := testSession(now)
 		session.AgentIdentity = longName
 		session.CredentialProvider = longName
-		session = acquireTestSession(t, ctx, sessions, session, session.CreatedAt)
+		session = acquireTestSession(t, ctx, sessions, session, now)
 
 		stored := &corev1.Secret{}
 		key := client.ObjectKey{Namespace: storeNamespace, Name: SessionSecretName(session.Key)}
