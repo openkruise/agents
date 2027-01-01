@@ -282,6 +282,7 @@ func (s *resourceService) sweepProviderRecords(ctx context.Context, authoritativ
 }
 
 func writeResourceError(w http.ResponseWriter, err error) {
+	const notReadyMessage = "resource authorization is not configured or ready"
 	switch {
 	case errors.Is(err, errIDTokenRejected):
 		writeError(w, http.StatusUnauthorized, "identity is no longer active")
@@ -294,9 +295,11 @@ func writeResourceError(w http.ResponseWriter, err error) {
 	case errors.Is(err, credential.ErrProviderNotFound):
 		writeError(w, http.StatusNotFound, "provider not found")
 	case errors.Is(err, errAgentNotFound):
-		writeError(w, http.StatusNotFound, "agent identity not found")
-	case errors.Is(err, credential.ErrProviderNotReady), errors.Is(err, errAgentNotReady), errors.Is(err, errAuthConfigNotReady):
-		writeError(w, http.StatusPreconditionFailed, "resource authorization is not configured or ready")
+		writeErrorAtLevel(w, http.StatusNotFound, "agent identity not found", 0)
+	case errors.Is(err, errAgentNotReady):
+		writeErrorAtLevel(w, http.StatusPreconditionFailed, notReadyMessage, 0)
+	case errors.Is(err, credential.ErrProviderNotReady), errors.Is(err, errAuthConfigNotReady):
+		writeError(w, http.StatusPreconditionFailed, notReadyMessage)
 	default:
 		writeError(w, http.StatusServiceUnavailable, "resource credential unavailable")
 	}
