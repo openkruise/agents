@@ -17,10 +17,13 @@ limitations under the License.
 package credential
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
@@ -69,8 +72,9 @@ func (p *Provider) RequestScopes(requested []string) ([]string, error) {
 	return canonicalScopes(requested), nil
 }
 
-// TokenScopes reads the scope sent by the authorization server. RFC 6749 lets
-// the server omit it when unchanged from the request or original grant.
+// TokenScopes reads the decoded scope. RFC 6749 lets the server omit it when
+// unchanged from the request or original grant. Callers must reject scope
+// values discarded by x/oauth2 before using this fallback.
 func TokenScopes(token *oauth2.Token, unchanged []string) ([]string, error) {
 	raw := token.Extra("scope")
 	if raw == nil {
@@ -124,19 +128,17 @@ func (p *Provider) ExchangeCode(ctx context.Context, outbound *http.Client, code
 	if outbound == nil || code == "" || verifier == "" {
 		return nil, ErrOAuth2Unavailable
 	}
-	client := *outbound
+	client, response := captureTokenResponse(outbound)
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	transport := &exchangeTransport{base: client.Transport}
-	if transport.base == nil {
-		transport.base = http.DefaultTransport
-	}
-	client.Transport = transport
 	started := time.Now()
-	token, err := p.flowConfig(nil).Exchange(context.WithValue(ctx, oauth2.HTTPClient, &client), code, oauth2.VerifierOption(string(verifier)))
+	token, err := p.flowConfig(nil).Exchange(context.WithValue(ctx, oauth2.HTTPClient, client), code, oauth2.VerifierOption(string(verifier)))
 	if err != nil || token == nil || token.AccessToken == "" || !strings.EqualFold(token.TokenType, "Bearer") {
 		return nil, &CodeExchangeError{
-			Reason: codeExchangeFailure(err), HTTPStatus: transport.status, Elapsed: time.Since(started),
+			Reason: codeExchangeFailure(err), HTTPStatus: response.status, Elapsed: time.Since(started),
 		}
+	}
+	if response.scopeWasDiscarded(token) {
+		return nil, ErrScopeNotAllowed
 	}
 	return token, nil
 }
@@ -183,17 +185,59 @@ func codeExchangeFailure(err error) string {
 	}
 }
 
-type exchangeTransport struct {
+// tokenResponseTransport is scoped to one exchange or refresh.
+type tokenResponseTransport struct {
 	base   http.RoundTripper
 	status int
+	body   bytes.Buffer
 }
 
-func (t *exchangeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	res, err := t.base.RoundTrip(req)
-	if res != nil {
-		t.status = res.StatusCode
+func captureTokenResponse(outbound *http.Client) (*http.Client, *tokenResponseTransport) {
+	client := *outbound
+	transport := &tokenResponseTransport{base: client.Transport}
+	if transport.base == nil {
+		transport.base = http.DefaultTransport
 	}
-	return res, err
+	client.Transport = transport
+	return &client, transport
+}
+
+func (t *tokenResponseTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	res, err := t.base.RoundTrip(req)
+	if err != nil || res == nil {
+		return res, err
+	}
+	t.status = res.StatusCode
+	if t.status < 200 || t.status >= 300 || res.Body == nil {
+		return res, nil
+	}
+	// Match x/oauth2's response formats, including when only the media type
+	// part of the header parses successfully.
+	mediaType, _, err := mime.ParseMediaType(res.Header.Get("Content-Type"))
+	if err == nil || errors.Is(err, mime.ErrInvalidMediaParameter) {
+		switch mediaType {
+		case "application/x-www-form-urlencoded", "text/plain":
+			return res, nil
+		}
+	}
+	// Capture only the bytes x/oauth2 reads (bounded to 1 MiB), without
+	// changing its body, error handling, or close behavior.
+	res.Body = struct {
+		io.Reader
+		io.Closer
+	}{io.TeeReader(res.Body, &t.body), res.Body}
+	return res, nil
+}
+
+// scopeWasDiscarded disambiguates nil from Extra: a present JSON scope,
+// including explicit null, must not be treated as unchanged.
+func (t *tokenResponseTransport) scopeWasDiscarded(token *oauth2.Token) bool {
+	if t.body.Len() == 0 || token.Extra("scope") != nil {
+		return false
+	}
+	var fields map[string]json.RawMessage
+	err := json.Unmarshal(t.body.Bytes(), &fields)
+	return err != nil || fields["scope"] != nil
 }
 
 func (p *Provider) flowConfig(scopes []string) *oauth2.Config {

@@ -402,6 +402,14 @@ func TestToken(t *testing.T) {
 			wantUntouched: true,
 		},
 		{
+			name:          "an explicit null scope is not an omitted scope",
+			seed:          activeDelegation(time.Minute, oldRefresh),
+			respond:       refreshedWith(map[string]any{"scope": json.RawMessage("null")}),
+			wantCalls:     1,
+			wantErr:       ErrOAuth2Unavailable,
+			wantUntouched: true,
+		},
+		{
 			name:          "commas are not separators",
 			seed:          activeDelegation(time.Minute, oldRefresh),
 			respond:       refreshedWith(map[string]any{"scope": "repo,gist"}),
@@ -510,6 +518,9 @@ func TestToken(t *testing.T) {
 				t.Errorf("returned access token: got %q, want %q", got.AccessToken, tt.wantReturned)
 			}
 			if err != nil {
+				if got != nil {
+					t.Error("refresh failure returned a delegation")
+				}
 				for _, secret := range []string{oldRefresh, newRefresh, testClientSecret} {
 					if strings.Contains(err.Error(), secret) {
 						t.Error("refresh error carries a secret")

@@ -174,7 +174,8 @@ func (r *Refresher) refresh(ctx context.Context, key delegation.DelegationKey) (
 	if err != nil || uid != record.ProviderUID || fingerprint != record.ProviderConfigFingerprint {
 		return nil, ErrReauthorizationRequired
 	}
-	token, err := provider.refresh(context.WithValue(ctx, oauth2.HTTPClient, r.httpClient), record.RefreshToken)
+	outbound, response := captureTokenResponse(r.httpClient)
+	token, err := provider.refresh(context.WithValue(ctx, oauth2.HTTPClient, outbound), record.RefreshToken)
 	if err != nil {
 		var rejected *oauth2.RetrieveError
 		if !errors.As(err, &rejected) {
@@ -192,7 +193,7 @@ func (r *Refresher) refresh(ctx context.Context, key delegation.DelegationKey) (
 		return nil, fmt.Errorf("%w: invalid refresh token response", ErrOAuth2Unavailable)
 	}
 	scopes, err := TokenScopes(token, record.Scopes)
-	if err != nil || !slices.Equal(scopes, record.Scopes) {
+	if err != nil || response.scopeWasDiscarded(token) || !slices.Equal(scopes, record.Scopes) {
 		return nil, fmt.Errorf("%w: refresh response did not preserve the previously granted scopes", ErrOAuth2Unavailable)
 	}
 

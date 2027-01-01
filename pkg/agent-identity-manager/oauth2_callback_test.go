@@ -49,6 +49,7 @@ func TestOAuth2CallbackCompletesDelegationForResourcePolling(t *testing.T) {
 	const secondCode = "fixture-code-b"
 	const rejectedCode = "fixture-code-rejected"
 	const expandedCode = "fixture-code-expanded"
+	const nullScopeCode = "fixture-code-null-scope"
 	const firstIssuer = "https://consent-a.example/tenant"
 	const secondIssuer = "https://consent-b.example"
 	const firstAccess = "fixture-access-a"
@@ -101,6 +102,8 @@ func TestOAuth2CallbackCompletesDelegationForResourcePolling(t *testing.T) {
 			encodeBrowserFixture(t, w, map[string]string{"error": "invalid_grant", "error_description": rejectedCode})
 		case expandedCode:
 			encodeBrowserFixture(t, w, map[string]string{"access_token": "must-not-be-returned", "token_type": "Bearer", "scope": "write:items read:items"})
+		case nullScopeCode:
+			encodeBrowserFixture(t, w, map[string]any{"access_token": "must-not-be-returned", "token_type": "Bearer", "scope": nil})
 		default:
 			t.Error("unexpected authorization code")
 			w.WriteHeader(http.StatusBadRequest)
@@ -274,13 +277,14 @@ func TestOAuth2CallbackCompletesDelegationForResourcePolling(t *testing.T) {
 		t.Fatal("completed delegation did not yield the requested credential")
 	}
 	// A different provider cannot use the first delegation, even with the same scopes.
-	for i, code := range []string{rejectedCode, expandedCode} {
+	failedCodes := []string{rejectedCode, expandedCode, nullScopeCode}
+	for i, code := range failedCodes {
 		secondChallenge.Store(otherLink.Query().Get("code_challenge"))
 		badAddress := callback + "?" + callbackQuery(otherLink, code, secondIssuer).Encode()
 		failed := browserFixtureRequest(first, badAddress)
 		if body := failed.Body.String(); failed.Code != http.StatusServiceUnavailable || exchanges.Load() != int32(i+2) ||
 			strings.Contains(body, "window.close()") || strings.Contains(body, code) {
-			t.Fatalf("unsafe failure or unexpected exchange: HTTP %d", failed.Code)
+			t.Fatalf("%s: unsafe failure or unexpected exchange: HTTP %d", code, failed.Code)
 		}
 		if got := browserFixtureRequest(second, badAddress); got.Code != http.StatusBadRequest || exchanges.Load() != int32(i+2) {
 			t.Fatalf("failed callback replay: HTTP %d or repeated exchange", got.Code)
@@ -301,7 +305,7 @@ func TestOAuth2CallbackCompletesDelegationForResourcePolling(t *testing.T) {
 	replacement := provider.DeepCopy()
 	replacement.UID, replacement.ResourceVersion = "replacement-provider-uid", ""
 	require(t, kube.Create(t.Context(), replacement))
-	if got := browserFixtureRequest(first, callback+"?"+callbackQuery(oldLink, firstCode, firstIssuer).Encode()); got.Code != http.StatusForbidden || exchanges.Load() != 4 {
+	if got := browserFixtureRequest(first, callback+"?"+callbackQuery(oldLink, firstCode, firstIssuer).Encode()); got.Code != http.StatusForbidden || exchanges.Load() != int32(len(failedCodes)+2) {
 		t.Fatalf("old state accepted the same-name replacement: HTTP %d or unexpected exchange", got.Code)
 	}
 	removed, err := sessions.SweepOrphanedProviders(t.Context(), func(_ context.Context, namespace, name, uid string) (bool, error) {
