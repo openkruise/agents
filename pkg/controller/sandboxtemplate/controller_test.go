@@ -122,11 +122,14 @@ func TestCommunityTemplateArtifactsAcceleration(t *testing.T) {
 	r.Options.ArtifactsAccelerator = imagePullJobAccelerator{client: r.Client}
 	for _, tt := range []struct {
 		name, pool       string
+		secrets          []string
 		enabled, capture bool
 	}{
 		{name: "all-nodes", enabled: true},
 		{name: "selected-nodes", pool: "sandbox", enabled: true},
 		{name: "same-nodes", pool: "sandbox", enabled: true},
+		{name: "pull-secret", pool: "sandbox", secrets: []string{"regcred"}, enabled: true},
+		{name: "pull-secrets", pool: "sandbox", secrets: []string{"regcred", "other-regcred"}, enabled: true},
 		{name: "opted-out", pool: "unused"},
 		{name: "checkpoint", pool: "unused", enabled: true, capture: true},
 	} {
@@ -135,6 +138,9 @@ func TestCommunityTemplateArtifactsAcceleration(t *testing.T) {
 		version.Spec.Template.Spec.Containers[0].Image = "business:v1"
 		if tt.pool != "" {
 			version.Spec.Template.Spec.NodeSelector = map[string]string{"pool": tt.pool}
+		}
+		for _, secret := range tt.secrets {
+			version.Spec.Template.Spec.ImagePullSecrets = append(version.Spec.Template.Spec.ImagePullSecrets, corev1.LocalObjectReference{Name: secret})
 		}
 		version.Spec.ArtifactsAcceleration = &api.ArtifactsAccelerationStrategy{Enable: tt.enabled}
 		version.Spec.Checkpoint = &api.CheckpointStrategy{Enable: tt.capture}
@@ -151,8 +157,10 @@ func TestCommunityTemplateArtifactsAcceleration(t *testing.T) {
 	jobs := &kruise.ImagePullJobList{}
 	require.NoError(t, r.List(ctx, jobs, client.InNamespace("default")))
 	var selectors []*kruise.ImagePullJobNodeSelector
+	var secrets [][]string
 	for _, job := range jobs.Items {
 		selectors = append(selectors, job.Spec.Selector)
+		secrets = append(secrets, job.Spec.PullSecrets)
 		require.Equal(t, "business:v1", job.Spec.Image)
 		require.Empty(t, job.OwnerReferences)
 		require.Equal(t, ptr.To[int32](3600), job.Spec.CompletionPolicy.TTLSecondsAfterFinished)
@@ -164,9 +172,12 @@ func TestCommunityTemplateArtifactsAcceleration(t *testing.T) {
 		require.NoError(t, r.Status().Update(ctx, &job))
 	}
 	scoped := &kruise.ImagePullJobNodeSelector{LabelSelector: metav1.LabelSelector{MatchLabels: map[string]string{"pool": "sandbox"}}}
-	require.ElementsMatch(t, []*kruise.ImagePullJobNodeSelector{nil, scoped}, selectors)
+	require.ElementsMatch(t, []*kruise.ImagePullJobNodeSelector{nil, scoped, scoped, scoped}, selectors)
+	require.ElementsMatch(t, [][]string{nil, nil, {"regcred"}, {"regcred", "other-regcred"}}, secrets)
 	checkAcceleration(t, r, "selected-nodes", metav1.ConditionTrue, "Succeeded", 0)
 	checkAcceleration(t, r, "same-nodes", metav1.ConditionTrue, "Succeeded", 0)
+	checkAcceleration(t, r, "pull-secret", metav1.ConditionTrue, "Succeeded", 0)
+	checkAcceleration(t, r, "pull-secrets", metav1.ConditionTrue, "Succeeded", 0)
 	events := r.Recorder.(*record.FakeRecorder).Events
 	require.Empty(t, events)
 	for range 2 {
