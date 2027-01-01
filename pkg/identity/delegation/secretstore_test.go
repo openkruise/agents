@@ -136,7 +136,6 @@ func testDelegation(now time.Time) *Delegation {
 		Key:                  testDelegationKey(),
 		AccessToken:          "gho_theAccessToken",
 		RefreshToken:         "ghr_theRefreshToken",
-		ExternalAccountID:    "octocat",
 		Scopes:               []string{"repo:status"},
 		AccessTokenExpiresAt: now.Add(time.Hour),
 		State:                DelegationActive,
@@ -718,7 +717,7 @@ func TestRecordsAreSealedAtRest(t *testing.T) {
 			name:   "delegation",
 			secret: DelegationSecretName(testDelegationKey()),
 			secrets: []string{
-				record.AccessToken, record.RefreshToken, record.ExternalAccountID, record.Key.UserIssuer, record.Key.UserSubject,
+				record.AccessToken, record.RefreshToken, record.Key.UserIssuer, record.Key.UserSubject,
 			},
 			userHash:  "h2i7rbk5uvpsfpfagwsiala7tokoaf72hd5an7264sdsy5db2m2a",
 			agentHash: "ahykhqotnr7yxui3yv7avoqq6wlh7oqdubd6gdt7svq2l6uc3fna",
@@ -1072,7 +1071,7 @@ func TestFormattingARecordRedactsIt(t *testing.T) {
 
 	rendered := fmt.Sprintf("%v %s %+v", *session, *session, *record)
 	for _, secret := range []string{
-		session.Verifier, record.AccessToken, record.RefreshToken, record.ExternalAccountID,
+		session.Verifier, record.AccessToken, record.RefreshToken,
 	} {
 		if strings.Contains(rendered, secret) {
 			t.Errorf("%q appears in formatted output: %s", secret, rendered)
@@ -1762,7 +1761,7 @@ func TestGoStringAndJSONRedactSecrets(t *testing.T) {
 	t.Run("hash-v formatting", func(t *testing.T) {
 		rendered := fmt.Sprintf("%#v %#v", *session, *record)
 		for _, secret := range []string{
-			session.Verifier, record.AccessToken, record.RefreshToken, record.ExternalAccountID,
+			session.Verifier, record.AccessToken, record.RefreshToken,
 		} {
 			if strings.Contains(rendered, secret) {
 				t.Errorf("%q appears under hash-v formatting: %s", secret, rendered)
@@ -1781,7 +1780,7 @@ func TestGoStringAndJSONRedactSecrets(t *testing.T) {
 		}
 		rendered := string(sessionJSON) + string(recordJSON)
 		for _, secret := range []string{
-			session.Verifier, record.AccessToken, record.RefreshToken, record.ExternalAccountID,
+			session.Verifier, record.AccessToken, record.RefreshToken,
 		} {
 			if strings.Contains(rendered, secret) {
 				t.Errorf("%q appears in marshalled JSON: %s", secret, rendered)

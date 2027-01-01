@@ -53,9 +53,6 @@ const (
 	// caller, because callers share it.
 	refreshTimeout = 30 * time.Second
 
-	// tokenEndpointTimeout bounds a single request to a provider.
-	tokenEndpointTimeout = 10 * time.Second
-
 	// cacheCatchUpInterval is how often a read that is known to be behind the
 	// API server is retried.
 	cacheCatchUpInterval = 50 * time.Millisecond
@@ -65,15 +62,9 @@ const (
 	defaultRefusalGrace = 2 * time.Second
 )
 
-// OAuth2 error codes meaning the refresh token itself is dead.
-const (
-	// errorInvalidGrant is RFC 6749 section 5.2's code for an expired, revoked
-	// or already-used refresh token.
-	errorInvalidGrant = "invalid_grant"
-	// errorBadRefreshToken is GitHub's code for the same thing, which it uses
-	// instead of invalid_grant.
-	errorBadRefreshToken = "bad_refresh_token"
-)
+// errorInvalidGrant is RFC 6749 section 5.2's code for an expired, revoked
+// or already-used refresh token.
+const errorInvalidGrant = "invalid_grant"
 
 // Refresher hands out delegations whose access tokens are usable, refreshing
 // them first when they are about to expire.
@@ -82,35 +73,15 @@ type Refresher struct {
 	store        delegation.DelegationStore
 	httpClient   *http.Client
 	refusalGrace time.Duration
-	githubOnly   bool
 	flights      singleflight.Group
 }
 
-// NewRefresher returns a Refresher that loads providers through reader and
-// keeps delegations in store.
-func NewRefresher(reader client.Reader, store delegation.DelegationStore) *Refresher {
-	return &Refresher{
-		reader: reader,
-		store:  store,
-		httpClient: &http.Client{
-			Timeout: tokenEndpointTimeout,
-			// A redirect is refused rather than followed. Go re-sends a POST
-			// body on a 307 or 308, and this body carries the client secret and
-			// the refresh token, so following one would hand both to wherever
-			// the token endpoint pointed.
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		},
-		refusalGrace: defaultRefusalGrace,
-	}
-}
-
-// NewGitHubRefresher restricts refreshes to the GitHub client that obtained the grant.
-func NewGitHubRefresher(reader client.Reader, store delegation.DelegationStore, outbound *http.Client) *Refresher {
-	r := NewRefresher(reader, store)
-	r.githubOnly, r.httpClient = true, outbound
-	return r
+// NewRefresher loads providers through reader, keeps delegations in store and
+// uses outbound for token requests. Refresh credentials must never follow redirects.
+func NewRefresher(reader client.Reader, store delegation.DelegationStore, outbound *http.Client) *Refresher {
+	client := *outbound
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return &Refresher{reader: reader, store: store, httpClient: &client, refusalGrace: defaultRefusalGrace}
 }
 
 // Token returns the delegation at key with an access token that stays usable
@@ -199,24 +170,30 @@ func (r *Refresher) refresh(ctx context.Context, key delegation.DelegationKey) (
 	if err != nil {
 		return nil, err
 	}
-	if r.githubOnly {
-		uid, fingerprint, _, err := provider.GitHubConfig()
-		if err != nil || uid != record.ProviderUID || fingerprint != record.ProviderConfig {
-			return nil, ErrReauthorizationRequired
-		}
+	uid, fingerprint, _, err := provider.OAuth2Config()
+	if err != nil || uid != record.ProviderUID || fingerprint != record.ProviderConfig {
+		return nil, ErrReauthorizationRequired
 	}
 	token, err := provider.refresh(context.WithValue(ctx, oauth2.HTTPClient, r.httpClient), record.RefreshToken)
 	if err != nil {
 		var rejected *oauth2.RetrieveError
 		if !errors.As(err, &rejected) {
-			return nil, fmt.Errorf("credential: refresh access token: %w", err)
+			return nil, fmt.Errorf("%w: refresh access token: %s", ErrOAuth2Unavailable, codeExchangeFailure(err))
 		}
-		if rejected.ErrorCode == errorInvalidGrant || rejected.ErrorCode == errorBadRefreshToken {
+		if rejected.ErrorCode == errorInvalidGrant {
 			return r.confirmRefusal(ctx, record)
 		}
 		// Anything else, invalid_client or a 5xx among them, says nothing about
 		// the user's grant and must not cost them their authorization.
-		return nil, fmt.Errorf("credential: refresh access token: %s", describeRejection(rejected))
+		return nil, fmt.Errorf("%w: refresh access token: %s", ErrOAuth2Unavailable, describeRejection(rejected))
+	}
+
+	if token == nil || token.AccessToken == "" || !strings.EqualFold(token.TokenType, "Bearer") {
+		return nil, fmt.Errorf("%w: invalid refresh token response", ErrOAuth2Unavailable)
+	}
+	scopes, err := TokenScopes(token, record.Scopes)
+	if err != nil || !slices.Equal(scopes, record.Scopes) {
+		return nil, fmt.Errorf("%w: refresh response did not preserve the previously granted scopes", ErrOAuth2Unavailable)
 	}
 
 	refreshed := *record
@@ -228,9 +205,7 @@ func (r *Refresher) refresh(ctx context.Context, key delegation.DelegationKey) (
 	// expire, the same reading needsRefresh gives it.
 	refreshed.AccessTokenExpiresAt = token.Expiry
 	refreshed.TokenType = token.Type()
-	if scopes := grantedScopes(token); len(scopes) > 0 {
-		refreshed.Scopes = scopes
-	}
+	refreshed.Scopes = scopes
 	refreshed.UpdatedAt = time.Now()
 	stored, err := r.storeRefreshed(ctx, &refreshed)
 	if err != nil {
@@ -248,8 +223,8 @@ func (r *Refresher) refresh(ctx context.Context, key delegation.DelegationKey) (
 // back, which is why the retry below can only update and never create. If it
 // is Active and usable, the other writer - a callback, or another replica - is
 // at least as current, and its record wins. Otherwise it is
-// NeedsReauthorization, written by a refresh that lost to this one: providers
-// such as GitHub spend a refresh token on first use, so the replica that
+// NeedsReauthorization, written by a refresh that lost to this one. With
+// refresh token rotation, the replica that
 // refreshed second was refused and marked the delegation, while this refresh
 // holds the working replacement. That replacement is written over it.
 func (r *Refresher) storeRefreshed(ctx context.Context,
@@ -266,10 +241,14 @@ func (r *Refresher) storeRefreshed(ctx context.Context,
 	if err != nil {
 		return nil, err
 	}
+	if current.ProviderUID != refreshed.ProviderUID || current.ProviderConfig != refreshed.ProviderConfig ||
+		current.AgentIdentityUID != refreshed.AgentIdentityUID {
+		return nil, delegation.ErrConflict
+	}
 	if current.State == delegation.DelegationActive && !needsRefresh(current) {
 		return current, nil
 	}
-	if r.githubOnly {
+	if current.State != delegation.DelegationNeedsReauthorization {
 		return nil, delegation.ErrConflict
 	}
 	refreshed.Version = current.Version
@@ -315,8 +294,8 @@ func (r *Refresher) requireReauthorization(ctx context.Context, record *delegati
 // confirmRefusal acts on the provider refusing record's refresh token, once
 // the refusal has been given refusalGrace to turn out to be a lost race.
 //
-// A provider that spends a refresh token on first use, as GitHub does,
-// refuses it to every replica after the one that used it, so a refusal means
+// A provider that rotates a refresh token on first use refuses it to every
+// replica after the one that used it, so a refusal means
 // either that the grant is gone or that another replica has just refreshed.
 // That replica writes its result within moments of its own response, which
 // the provider sent before this one. Marking at once would answer every caller
@@ -383,8 +362,8 @@ func (r *Refresher) readPast(ctx context.Context, key delegation.DelegationKey,
 // needsRefresh reports whether record's access token would lapse within the
 // refresh margin, or is missing outright.
 //
-// A zero expiry means the provider gave the token no lifetime, which is how
-// GitHub OAuth App tokens arrive, so it never needs refreshing.
+// A zero expiry means the provider gave no token lifetime, so there is no
+// scheduled refresh.
 //
 // The margin is refreshMargin, capped at half the token's lifetime, measured
 // from when the record was last written to when the token expires. A provider
@@ -403,22 +382,6 @@ func needsRefresh(record *delegation.Delegation) bool {
 		margin = lifetime / 2
 	}
 	return !time.Now().Add(margin).Before(record.AccessTokenExpiresAt)
-}
-
-// grantedScopes reads the scope a token response reports, or nil when it
-// reports none.
-//
-// RFC 6749 separates scopes with spaces and GitHub with commas, so both are
-// accepted. An absent or empty scope means the grant is unchanged, which RFC
-// 6749 section 5.1 allows a server to signal by leaving it out.
-func grantedScopes(token *oauth2.Token) []string {
-	raw, _ := token.Extra("scope").(string)
-	scopes := strings.FieldsFunc(raw, func(r rune) bool { return r == ' ' || r == ',' })
-	if len(scopes) == 0 {
-		return nil
-	}
-	slices.Sort(scopes)
-	return slices.Compact(scopes)
 }
 
 // describeRejection uses a canonical status and known OAuth error codes only.

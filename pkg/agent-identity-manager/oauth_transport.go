@@ -29,6 +29,7 @@ import (
 	"net/netip"
 	"net/url"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -39,6 +40,43 @@ func parseOAuthURL(raw string) (*url.URL, error) {
 		return nil, errors.New("expected an absolute HTTPS URL without query, fragment or user information")
 	}
 	return u, nil
+}
+
+// tokenEndpointPolicy limits where provider configuration can send credentials.
+// An empty policy accepts no token endpoints.
+type tokenEndpointPolicy map[string]struct{}
+
+func parseTokenEndpointPolicy(raw string) (tokenEndpointPolicy, error) {
+	allowed := make(tokenEndpointPolicy)
+	if raw == "" {
+		return allowed, nil
+	}
+	for _, part := range strings.Split(raw, ",") {
+		endpoint := strings.TrimSpace(part)
+		parsed, err := parseOAuthURL(endpoint)
+		if err != nil || parsed.String() != endpoint {
+			return nil, errors.New("--oauth2-token-endpoints must contain exact absolute HTTPS URLs without query, fragment or user information")
+		}
+		allowed[endpoint] = struct{}{}
+	}
+	return allowed, nil
+}
+
+func (p tokenEndpointPolicy) allows(endpoint string) bool {
+	_, ok := p[endpoint]
+	return ok
+}
+
+type tokenEndpointTransport struct {
+	base    http.RoundTripper
+	allowed tokenEndpointPolicy
+}
+
+func (t tokenEndpointTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if !t.allowed.allows(r.URL.String()) {
+		return nil, errors.New("OAuth2 token endpoint is not allowed")
+	}
+	return t.base.RoundTrip(r)
 }
 
 func oidcCertificateRoots(authority string) (*x509.CertPool, error) {

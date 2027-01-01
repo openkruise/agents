@@ -18,12 +18,10 @@ package agentidentitymanager
 
 import (
 	"context"
-	"crypto/sha256"
 	"errors"
 	"net/http"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -45,23 +43,15 @@ var errResourceDenied = errors.New("provider access denied")
 var errAgentNotReady = errors.New("agent identity not ready")
 
 type resourceService struct {
-	reader      client.Reader
-	issuer      *jwtissuer.Issuer
-	authorizer  *authorization.Authorizer
-	sessions    *delegation.SecretSessionStore
-	delegations *delegation.SecretDelegationStore
-	refresher   *credential.Refresher
-	callbackURL string
-	github      *http.Client
-	probeMu     sync.Mutex
-	probes      map[[sha256.Size]byte]githubProbe
-	probeEpoch  uint64
-}
-
-type githubProbe struct {
-	account string
-	scopes  []string
-	until   time.Time
+	reader         client.Reader
+	issuer         *jwtissuer.Issuer
+	authorizer     *authorization.Authorizer
+	sessions       *delegation.SecretSessionStore
+	delegations    *delegation.SecretDelegationStore
+	refresher      *credential.Refresher
+	callbackURL    string
+	oauthClient    *http.Client
+	tokenEndpoints tokenEndpointPolicy
 }
 
 type resourceAccess struct {
@@ -102,8 +92,18 @@ func (s *resourceService) access(ctx context.Context, binding jwtissuer.AgentBin
 	if err != nil {
 		return access, err
 	}
-	uid, config, callback, err := provider.GitHubConfig()
+	uid, config, callback, err := provider.OAuth2Config()
 	if err != nil || callback != s.callbackURL {
+		return access, credential.ErrProviderNotReady
+	}
+	authorizationEndpoint, tokenEndpoint := provider.Endpoints()
+	if !s.tokenEndpoints.allows(tokenEndpoint) {
+		return access, credential.ErrProviderNotReady
+	}
+	if _, err := parseOAuthURL(provider.Issuer()); err != nil {
+		return access, credential.ErrProviderNotReady
+	}
+	if _, err := parseOAuthURL(authorizationEndpoint); err != nil {
 		return access, credential.ErrProviderNotReady
 	}
 	requested, err := provider.RequestScopes(scopes)
@@ -209,7 +209,7 @@ func (s *resourceService) pendingResource(ctx context.Context, key delegation.De
 		UserIssuer: key.UserIssuer, UserSubject: key.UserSubject, PrincipalID: p.ID,
 		CredentialProvider: key.CredentialProvider, ProviderUID: access.providerUID, ProviderConfig: access.config,
 		Scopes: access.scopes, RedirectURI: access.callback, CreatedAt: now, ExpiresAt: expires, Verifier: string(verifier),
-		AuthorizationURL: access.provider.GitHubAuthorizationURL(state, verifier, access.scopes), DirectCallback: true,
+		AuthorizationURL: access.provider.AuthorizationURL(state, verifier, access.scopes), DirectCallback: true,
 	}, now)
 }
 
@@ -228,27 +228,6 @@ func (s *resourceService) resourceReady(ctx context.Context, key delegation.Dele
 	if err != nil || !recordMatches(record, access) {
 		return nil, err
 	}
-	probe, err := s.probeGitHub(ctx, record.AccessToken)
-	if errors.Is(err, credential.ErrReauthorizationRequired) {
-		record.State = delegation.DelegationNeedsReauthorization
-		record.AccessToken, record.RefreshToken, record.AccessTokenExpiresAt = "", "", time.Time{}
-		record.UpdatedAt = time.Now()
-		switch err := s.delegations.Put(ctx, record); {
-		case err == nil:
-			log.FromContext(ctx).Info("GitHub delegation invalidation", "result", "credentials_cleared",
-				"delegation", delegation.DelegationSecretName(key), "namespace", key.Namespace,
-				"agentIdentity", key.AgentIdentity, "provider", key.CredentialProvider, "reason", "github_unauthorized")
-		case !errors.Is(err, delegation.ErrNotFound):
-			return nil, err
-		}
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	if probe.account != record.ExternalAccountID || !scopesFit(access.scopes, probe.scopes) {
-		return nil, nil
-	}
 	var expires *time.Time
 	if !record.AccessTokenExpiresAt.IsZero() {
 		t := record.AccessTokenExpiresAt.UTC()
@@ -258,18 +237,14 @@ func (s *resourceService) resourceReady(ctx context.Context, key delegation.Dele
 		expires = &t
 	}
 	return &identityapi.OAuth2TokenReady{
-		AccessToken: identityapi.Sensitive(record.AccessToken), TokenType: "Bearer", ExpiresAt: expires, GrantedScopes: probe.scopes,
+		AccessToken: identityapi.Sensitive(record.AccessToken), TokenType: "Bearer", ExpiresAt: expires, GrantedScopes: record.Scopes,
 	}, nil
 }
 
 func recordMatches(r *delegation.Delegation, a resourceAccess) bool {
 	return r != nil && r.State == delegation.DelegationActive && r.AgentIdentityUID == a.identityUID &&
 		r.ProviderUID == a.providerUID && r.ProviderConfig == a.config && strings.EqualFold(r.TokenType, "Bearer") &&
-		scopesFit(a.scopes, r.Scopes)
-}
-
-func scopesFit(requested, granted []string) bool {
-	return credential.GitHubScopesCover(granted, requested) && credential.GitHubScopesCover(requested, granted)
+		slices.Equal(a.scopes, r.Scopes)
 }
 
 func (s *resourceService) sweepProviderRecords(ctx context.Context, authoritative client.Reader) (int, error) {
@@ -303,38 +278,6 @@ func (s *resourceService) sweepProviderRecords(ctx context.Context, authoritativ
 	one, sessionErr := s.sessions.SweepOrphanedProviders(ctx, orphaned)
 	two, recordErr := s.delegations.SweepOrphanedProviders(ctx, orphaned)
 	return one + two, errors.Join(sessionErr, recordErr)
-}
-
-func (s *resourceService) clearProbes() {
-	s.probeMu.Lock()
-	clear(s.probes)
-	s.probeEpoch++
-	s.probeMu.Unlock()
-}
-
-func (s *resourceService) probeGitHub(ctx context.Context, token string) (githubProbe, error) {
-	digest := sha256.Sum256([]byte(token))
-	s.probeMu.Lock()
-	cached, found := s.probes[digest]
-	epoch := s.probeEpoch
-	s.probeMu.Unlock()
-	if found && time.Now().Before(cached.until) {
-		return cached, nil
-	}
-	account, scopes, err := credential.ProbeGitHubToken(ctx, s.github, token)
-	if err != nil {
-		return githubProbe{}, err
-	}
-	result := githubProbe{account: account, scopes: slices.Clone(scopes), until: time.Now().Add(time.Minute)}
-	s.probeMu.Lock()
-	if len(s.probes) >= 2048 {
-		clear(s.probes)
-	}
-	if epoch == s.probeEpoch {
-		s.probes[digest] = result
-	}
-	s.probeMu.Unlock()
-	return result, nil
 }
 
 func writeResourceError(w http.ResponseWriter, err error) {

@@ -84,9 +84,10 @@ type IssuerConfig struct {
 	// PodNamespace is the namespace of the identity provider Pod, where it
 	// persists OAuth sessions and delegations. Empty defaults to sandbox-system.
 	PodNamespace string
-	// EncryptionKeyring enables Principal Token exchange and GitHub delegation.
-	// It seals Principal Token userinfo as well as OAuth session and delegation records.
+	// EncryptionKeyring enables Principal Token exchange and seals OAuth2 records.
 	EncryptionKeyring *aead.Keyring
+	// OAuth2TokenEndpoints lists the exact HTTPS token endpoints trusted by the deployment.
+	OAuth2TokenEndpoints string
 }
 
 // AddIssuer builds an Issuer from cfg and registers a listener serving its
@@ -298,7 +299,7 @@ func issuerMux(issuer *jwtissuer.Issuer, exchange http.Handler, resources ...*re
 	if len(resources) != 0 && resources[0] != nil {
 		s := resources[0]
 		mux.HandleFunc(identityapi.GetResourceOAuth2TokenPath, s.getResource)
-		mux.HandleFunc(securityv1alpha1.CallbackPath, s.githubCallback)
+		mux.HandleFunc(securityv1alpha1.CallbackPath, s.oauthCallback)
 	}
 	return mux, nil
 }
@@ -322,15 +323,19 @@ func addResourceService(mgr ctrl.Manager, cfg IssuerConfig, issuer *jwtissuer.Is
 	if err != nil {
 		return nil, err
 	}
-	github := oauthOutbound([]string{"github.com:443", "api.github.com:443"})
+	tokenEndpoints, err := parseTokenEndpointPolicy(cfg.OAuth2TokenEndpoints)
+	if err != nil {
+		return nil, err
+	}
+	outbound := oauthOutbound(nil)
+	outbound.Transport = tokenEndpointTransport{base: outbound.Transport, allowed: tokenEndpoints}
 	service := &resourceService{
 		reader: c, issuer: issuer, authorizer: authorization.New(c), sessions: sessions, delegations: records,
-		callbackURL: callbackURL, github: github, probes: make(map[[32]byte]githubProbe),
-		refresher: credential.NewGitHubRefresher(c, records, github),
+		callbackURL: callbackURL, oauthClient: outbound, tokenEndpoints: tokenEndpoints,
+		refresher: credential.NewRefresher(c, records, outbound),
 	}
 	providerChanged := make(chan struct{}, 1)
 	notifyProviderChange := func() {
-		service.clearProbes()
 		select {
 		case providerChanged <- struct{}{}:
 		default:

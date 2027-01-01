@@ -238,13 +238,10 @@ type Delegation struct {
 	AccessToken  string `json:"-"`
 	RefreshToken string `json:"-"`
 
-	// ExternalAccountID identifies the user at the provider. Sealed because it
-	// is a user identifier, and section 8.2 lists it alongside the tokens.
-	ExternalAccountID string `json:"-"`
-	AgentIdentityUID  string
-	ProviderUID       string
-	ProviderConfig    string
-	TokenType         string
+	AgentIdentityUID string
+	ProviderUID      string
+	ProviderConfig   string
+	TokenType        string
 
 	// Scopes actually granted, which may be narrower than those requested.
 	Scopes []string

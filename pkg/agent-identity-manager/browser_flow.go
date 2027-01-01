@@ -24,10 +24,8 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
-	"strings"
 	"time"
 
-	"golang.org/x/oauth2"
 	"k8s.io/klog/v2"
 
 	"github.com/openkruise/agents/pkg/agent-identity-manager/credential"
@@ -36,14 +34,11 @@ import (
 	"github.com/openkruise/agents/pkg/identity/jwtissuer"
 )
 
-const (
-	githubCallbackIssuer = "https://github.com/login/oauth"
-	maxGitHubCodeSize    = 1024
-)
+const maxOAuthCodeSize = 4096
 
 var errInvalidCallbackQuery = errors.New("invalid OAuth callback query")
 
-func (s *resourceService) githubCallback(w http.ResponseWriter, r *http.Request) {
+func (s *resourceService) oauthCallback(w http.ResponseWriter, r *http.Request) {
 	id := setRequestID(w)
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Referrer-Policy", "no-referrer")
@@ -54,8 +49,8 @@ func (s *resourceService) githubCallback(w http.ResponseWriter, r *http.Request)
 		browserResult(w, http.StatusMethodNotAllowed)
 		return
 	}
-	query, err := browserQuery(r, "code", "state", "error", "error_description", "iss")
-	if err != nil || !validCallbackQuery(query) || (query.Has("iss") && query.Get("iss") != githubCallbackIssuer) || query.Has("error") {
+	query, err := browserQuery(r, "code", "state", "error", "error_description", "error_uri", "iss")
+	if err != nil || !validCallbackQuery(query) || !query.Has("iss") || query.Has("error") {
 		browserResult(w, http.StatusBadRequest)
 		return
 	}
@@ -77,6 +72,12 @@ func (s *resourceService) githubCallback(w http.ResponseWriter, r *http.Request)
 		browserResult(w, http.StatusForbidden)
 		return
 	}
+	// The saved state selects the Provider; the response issuer must match that
+	// Provider before a code can be submitted to any token endpoint (RFC 9207).
+	if query.Get("iss") != access.provider.Issuer() {
+		browserResult(w, http.StatusBadRequest)
+		return
+	}
 	claimed, err := s.sessions.BeginCallbackExchange(ctx, pending.Key, pending.Version, time.Now())
 	if err != nil {
 		browserResult(w, http.StatusBadRequest)
@@ -84,16 +85,16 @@ func (s *resourceService) githubCallback(w http.ResponseWriter, r *http.Request)
 	}
 	outcome := delegation.StatusFailed
 	defer func() { s.finishAuthorization(r.Context(), id, claimed, outcome) }()
-	if stage, err := s.completeGitHub(ctx, claimed, access, query.Get("code")); err != nil {
-		fields := []any{"requestID", id, "stage", stage, "reason", githubAuthorizationFailureReason(err)}
-		var exchangeErr *credential.GitHubCodeExchangeError
+	if stage, err := s.completeOAuth2(ctx, claimed, access, query.Get("code")); err != nil {
+		fields := []any{"requestID", id, "stage", stage, "reason", oauthAuthorizationFailureReason(err)}
+		var exchangeErr *credential.CodeExchangeError
 		if errors.As(err, &exchangeErr) {
 			fields = append(fields, "exchangeFailure", exchangeErr.Reason, "exchangeDurationMs", exchangeErr.Elapsed.Milliseconds())
 			if exchangeErr.HTTPStatus != 0 {
 				fields = append(fields, "upstreamHTTPStatus", exchangeErr.HTTPStatus)
 			}
 		}
-		klog.InfoS("GitHub authorization failed", fields...)
+		klog.InfoS("OAuth2 authorization failed", fields...)
 		browserResult(w, http.StatusServiceUnavailable)
 		return
 	}
@@ -101,7 +102,7 @@ func (s *resourceService) githubCallback(w http.ResponseWriter, r *http.Request)
 	browserResult(w, http.StatusOK)
 }
 
-func (s *resourceService) completeGitHub(ctx context.Context, session *delegation.Session, access resourceAccess, code string) (string, error) {
+func (s *resourceService) completeOAuth2(ctx context.Context, session *delegation.Session, access resourceAccess, code string) (string, error) {
 	key := delegation.DelegationKey{
 		Namespace: session.Key.Namespace, AgentIdentity: session.AgentIdentity, CredentialProvider: session.CredentialProvider,
 		UserIssuer: session.UserIssuer, UserSubject: session.UserSubject,
@@ -113,15 +114,12 @@ func (s *resourceService) completeGitHub(ctx context.Context, session *delegatio
 	if session.Expired(time.Now()) {
 		return "exchange_code", delegation.ErrExpired
 	}
-	token, err := access.provider.ExchangeGitHubCode(ctx, s.github, code, authzcode.Verifier(session.Verifier))
+	token, err := access.provider.ExchangeCode(ctx, s.oauthClient, code, authzcode.Verifier(session.Verifier))
 	if err != nil {
 		return "exchange_code", err
 	}
-	probe, err := s.probeGitHub(ctx, token.AccessToken)
-	if err != nil {
-		return "probe_github_user", err
-	}
-	if !scopesFit(session.Scopes, probe.scopes) || !tokenScopesFit(token, session.Scopes) {
+	granted, err := credential.TokenScopes(token, session.Scopes)
+	if err != nil || !slices.Equal(session.Scopes, granted) {
 		return "check_scopes", credential.ErrScopeNotAllowed
 	}
 	if _, err := s.sessionAccess(ctx, session); err != nil {
@@ -133,7 +131,7 @@ func (s *resourceService) completeGitHub(ctx context.Context, session *delegatio
 	record := &delegation.Delegation{
 		Key: key, AgentIdentityUID: session.AgentIdentityUID, ProviderUID: session.ProviderUID, ProviderConfig: session.ProviderConfig,
 		AccessToken: token.AccessToken, RefreshToken: token.RefreshToken, AccessTokenExpiresAt: token.Expiry, TokenType: token.Type(),
-		ExternalAccountID: probe.account, Scopes: probe.scopes, State: delegation.DelegationActive, UpdatedAt: time.Now(),
+		Scopes: granted, State: delegation.DelegationActive, UpdatedAt: time.Now(),
 	}
 	if previous != nil {
 		record.Version = previous.Version
@@ -146,7 +144,7 @@ func (s *resourceService) completeGitHub(ctx context.Context, session *delegatio
 	return "", nil
 }
 
-func githubAuthorizationFailureReason(err error) string {
+func oauthAuthorizationFailureReason(err error) string {
 	switch {
 	case errors.Is(err, context.DeadlineExceeded):
 		return "deadline_exceeded"
@@ -158,20 +156,11 @@ func githubAuthorizationFailureReason(err error) string {
 		return "storage_conflict"
 	case errors.Is(err, credential.ErrScopeNotAllowed):
 		return "scope_not_allowed"
-	case errors.Is(err, credential.ErrGitHubUnavailable):
-		return "github_unavailable"
+	case errors.Is(err, credential.ErrOAuth2Unavailable):
+		return "oauth2_unavailable"
 	default:
 		return "operation_failed"
 	}
-}
-
-func tokenScopesFit(token *oauth2.Token, requested []string) bool {
-	raw := token.Extra("scope")
-	if raw == nil || raw == "" {
-		return true // /user is the source of truth when the token response omits scope.
-	}
-	value, ok := raw.(string)
-	return ok && scopesFit(requested, strings.Fields(strings.ReplaceAll(value, ",", " ")))
 }
 
 func (s *resourceService) sessionAccess(ctx context.Context, session *delegation.Session) (resourceAccess, error) {
@@ -194,12 +183,12 @@ func (s *resourceService) finishAuthorization(ctx context.Context, requestID str
 	for {
 		err := s.sessions.Finish(ctx, session, outcome)
 		if !errors.Is(err, delegation.ErrConflict) {
-			klog.InfoS("GitHub authorization ended", "requestID", requestID, "result", outcome, "cleaned", err == nil)
+			klog.InfoS("OAuth2 authorization ended", "requestID", requestID, "result", outcome, "cleaned", err == nil)
 			return
 		}
 		select {
 		case <-ctx.Done():
-			klog.InfoS("GitHub authorization ended", "requestID", requestID, "result", outcome, "cleaned", false)
+			klog.InfoS("OAuth2 authorization ended", "requestID", requestID, "result", outcome, "cleaned", false)
 			return
 		case <-time.After(50 * time.Millisecond):
 		}
@@ -212,13 +201,13 @@ window.setTimeout(() => window.close(), 1200);
 `
 
 func browserResult(w http.ResponseWriter, status int) {
-	body := "GitHub 授权未完成。请关闭此窗口，返回原聊天页。"
+	body := "OAuth2 授权未完成。请关闭此窗口，返回原聊天页。"
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	if status == http.StatusOK {
 		digest := sha256.Sum256([]byte(closeAuthorizationWindow))
 		w.Header().Set("Content-Security-Policy", w.Header().Get("Content-Security-Policy")+"; script-src 'sha256-"+base64.StdEncoding.EncodeToString(digest[:])+"'")
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		body = `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>GitHub 授权完成</title><p>GitHub 授权完成。若窗口没有自动关闭，请关闭此窗口，返回原聊天页。</p><script>` + closeAuthorizationWindow + `</script></html>`
+		body = `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>OAuth2 授权完成</title><p>OAuth2 授权完成。若窗口没有自动关闭，请关闭此窗口，返回原聊天页。</p><script>` + closeAuthorizationWindow + `</script></html>`
 	}
 	w.WriteHeader(status)
 	if _, err := w.Write([]byte(body)); err != nil {
@@ -234,8 +223,8 @@ func browserQuery(r *http.Request, allowed ...string) (url.Values, error) {
 	if err != nil {
 		return nil, errInvalidCallbackQuery
 	}
-	for key, values := range query {
-		if !slices.Contains(allowed, key) || len(values) != 1 || values[0] == "" {
+	for _, key := range allowed {
+		if values, present := query[key]; present && (len(values) != 1 || values[0] == "") {
 			return nil, errInvalidCallbackQuery
 		}
 	}
@@ -252,5 +241,5 @@ func validOAuthState(value string) bool {
 
 func validCallbackQuery(query url.Values) bool {
 	return validOAuthState(query.Get("state")) && (query.Has("code") != query.Has("error")) &&
-		len(query.Get("code")) <= maxGitHubCodeSize && (!query.Has("error_description") || query.Has("error"))
+		len(query.Get("code")) <= maxOAuthCodeSize && (!(query.Has("error_description") || query.Has("error_uri")) || query.Has("error"))
 }

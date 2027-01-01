@@ -88,11 +88,13 @@ func main() {
 
 	// The manager uses this shared keyring to encrypt:
 	//   - Principal Token userinfo, including the verified user ID Token.
-	//   - Pending GitHub OAuth sessions, including the PKCE verifier, before writing them to Kubernetes Secrets.
-	//   - GitHub delegation records, including the access token and any refresh token, before writing them to Kubernetes Secrets.
+	//   - Pending OAuth2 sessions, including the PKCE verifier, before writing them to Kubernetes Secrets.
+	//   - OAuth2 delegation records, including the access token and any refresh token, before writing them to Kubernetes Secrets.
 	flag.StringVar(&encryptionKeyDir, "encryption-key-dir", "",
-		"Directory of root keys sealing Principal Token userinfo and persisted GitHub delegation records, "+
-			"one file per key ID alongside an \"active\" file. Empty disables Principal Token exchange and GitHub delegation.")
+		"Directory of root keys sealing Principal Token userinfo and OAuth2 delegation records, "+
+			"one file per key ID alongside an \"active\" file. Empty disables Principal Token exchange and OAuth2 delegation.")
+	flag.StringVar(&issuerCfg.OAuth2TokenEndpoints, "oauth2-token-endpoints", "",
+		"Comma-separated exact HTTPS token endpoints allowed for user delegation. Empty allows none.")
 
 	opts := zap.Options{Development: true}
 	opts.BindFlags(flag.CommandLine)
@@ -169,7 +171,7 @@ func main() {
 }
 
 // loadEncryptionKeys loads the shared keyring for Principal Token exchange and
-// GitHub delegation. An empty path leaves both disabled.
+// OAuth2 delegation. An empty path leaves both disabled.
 //
 // Read the keys from a file mount, not the API server. A root key stored with
 // the encrypted session and delegation Secrets could be reachable by the same

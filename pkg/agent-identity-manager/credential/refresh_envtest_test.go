@@ -44,10 +44,8 @@ import (
 	"github.com/openkruise/agents/pkg/identity/delegation"
 )
 
-// rotatingTokenEndpoint behaves like GitHub's: every refresh issues a new pair
-// and spends the refresh token it was given, along with the access token
-// issued beside it, and a spent refresh token is answered with
-// bad_refresh_token in a 200.
+// rotatingTokenEndpoint issues a new pair on refresh and refuses a spent
+// refresh token with invalid_grant.
 type rotatingTokenEndpoint struct {
 	mu        sync.Mutex
 	issued    int
@@ -67,7 +65,10 @@ func (e *rotatingTokenEndpoint) ServeHTTP(w http.ResponseWriter, r *http.Request
 	w.Header().Set("Content-Type", "application/json")
 	if r.PostForm.Get("refresh_token") != e.refresh {
 		e.refusals++
-		_ = json.NewEncoder(w).Encode(map[string]any{"error": "bad_refresh_token"})
+		w.WriteHeader(http.StatusBadRequest)
+		if err := json.NewEncoder(w).Encode(map[string]any{"error": "invalid_grant"}); err != nil {
+			klog.ErrorS(err, "Write test token endpoint response")
+		}
 		return
 	}
 	e.successes++
@@ -145,7 +146,8 @@ func TestTokenAcrossReplicasAgainstARealAPIServer(t *testing.T) {
 
 	// Created through admission, so the provider is one the CRD accepts, then
 	// marked Ready the way its controller would, since none runs here.
-	provider := readyProvider(server.URL + "/login/oauth/access_token")
+	provider := readyProvider(server.URL + "/token")
+	provider.UID = "" // Let the API server assign the UID.
 	status := provider.Status
 	if err := direct.Create(ctx, provider); err != nil {
 		t.Fatalf("create provider: %v", err)
@@ -209,14 +211,16 @@ func TestTokenAcrossReplicasAgainstARealAPIServer(t *testing.T) {
 		if err != nil {
 			t.Fatalf("build replica %d's store: %v", i, err)
 		}
-		refresher := NewRefresher(mgr.GetClient(), store)
-		// The provider's certificate is the test server's own. Redirects and
-		// the timeout stay as NewRefresher set them.
-		refresher.httpClient.Transport = server.Client().Transport
+		refresher := NewRefresher(mgr.GetClient(), store, server.Client())
 		replicas[i] = replica{refresher: refresher, store: store}
 	}
 
 	seeded := activeDelegation(time.Minute, oldRefresh)
+	resolved, err := LoadProvider(ctx, direct, client.ObjectKeyFromObject(provider))
+	if err != nil {
+		t.Fatalf("load provider for delegation: %v", err)
+	}
+	seeded.ProviderUID, seeded.ProviderConfig = resolved.uid, resolved.fingerprint
 	if err := inspect.Put(ctx, seeded); err != nil {
 		t.Fatalf("seed delegation: %v", err)
 	}

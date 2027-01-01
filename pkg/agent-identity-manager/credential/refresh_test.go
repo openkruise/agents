@@ -97,6 +97,12 @@ func newRefreshFixture(t *testing.T, cfg fixtureConfig) *refreshFixture {
 	f := &refreshFixture{}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.calls.Add(1)
+		id, secret, ok := r.BasicAuth()
+		if !ok || id != testClientID || secret != testClientSecret {
+			t.Error("refresh did not use the configured HTTP Basic client credentials")
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
 		if err := r.ParseForm(); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
@@ -142,7 +148,7 @@ func newRefreshFixture(t *testing.T, cfg fixtureConfig) *refreshFixture {
 	if err != nil {
 		t.Fatalf("build delegation store: %v", err)
 	}
-	f.refresher = NewRefresher(refresherClient, store)
+	f.refresher = NewRefresher(refresherClient, store, server.Client())
 	// Long enough for a write a case schedules to land inside it, short
 	// enough that every plain refusal does not cost the default.
 	f.refresher.refusalGrace = 300 * time.Millisecond
@@ -153,6 +159,15 @@ func newRefreshFixture(t *testing.T, cfg fixtureConfig) *refreshFixture {
 func (f *refreshFixture) seed(t *testing.T, record *delegation.Delegation) *delegation.Delegation {
 	t.Helper()
 	seeded := *record
+	provider, err := LoadProvider(t.Context(), f.refresher.reader, client.ObjectKey{Namespace: testKey.Namespace, Name: testKey.CredentialProvider})
+	if err == nil {
+		if seeded.ProviderUID == "" {
+			seeded.ProviderUID = provider.uid
+		}
+		seeded.ProviderConfig = provider.fingerprint
+	} else if !errors.Is(err, ErrProviderNotReady) && !errors.Is(err, ErrProviderNotFound) {
+		t.Fatalf("load provider for seed: %v", err)
+	}
 	if err := f.other.Put(context.Background(), &seeded); err != nil {
 		t.Fatalf("seed delegation: %v", err)
 	}
@@ -195,7 +210,6 @@ func activeDelegation(expiresIn time.Duration, refreshToken string) *delegation.
 		Key:                  testKey,
 		AccessToken:          oldAccess,
 		RefreshToken:         refreshToken,
-		ExternalAccountID:    "583231",
 		Scopes:               []string{"gist", "repo"},
 		AccessTokenExpiresAt: time.Now().Add(expiresIn),
 		State:                delegation.DelegationActive,
@@ -355,22 +369,45 @@ func TestToken(t *testing.T) {
 				RefreshToken: newRefresh, Scopes: []string{"gist", "repo"}},
 		},
 		{
-			name:         "a narrower comma-separated scope replaces the stored one",
+			name:         "the same scopes in a different order preserve the grant",
 			seed:         activeDelegation(time.Minute, oldRefresh),
-			respond:      refreshedWith(map[string]any{"scope": "repo"}),
-			wantCalls:    1,
-			wantReturned: newAccess,
-			wantStored: &delegation.Delegation{State: delegation.DelegationActive, AccessToken: newAccess,
-				RefreshToken: newRefresh, Scopes: []string{"repo"}, AccessTokenExpiresAt: inEightHours},
-		},
-		{
-			name:         "an empty scope, as GitHub Apps send, leaves the grant unchanged",
-			seed:         activeDelegation(time.Minute, oldRefresh),
-			respond:      refreshedWith(map[string]any{"scope": ""}),
+			respond:      refreshedWith(map[string]any{"scope": "repo gist"}),
 			wantCalls:    1,
 			wantReturned: newAccess,
 			wantStored: &delegation.Delegation{State: delegation.DelegationActive, AccessToken: newAccess,
 				RefreshToken: newRefresh, Scopes: []string{"gist", "repo"}, AccessTokenExpiresAt: inEightHours},
+		},
+		{
+			name:          "a broader scope is not returned or saved",
+			seed:          activeDelegation(time.Minute, oldRefresh),
+			respond:       refreshedWith(map[string]any{"scope": "repo gist admin"}),
+			wantCalls:     1,
+			wantErr:       ErrOAuth2Unavailable,
+			wantUntouched: true,
+		},
+		{
+			name:          "a narrower scope is not returned or saved",
+			seed:          activeDelegation(time.Minute, oldRefresh),
+			respond:       refreshedWith(map[string]any{"scope": "repo"}),
+			wantCalls:     1,
+			wantErr:       ErrOAuth2Unavailable,
+			wantUntouched: true,
+		},
+		{
+			name:          "an explicit empty scope is not an omitted scope",
+			seed:          activeDelegation(time.Minute, oldRefresh),
+			respond:       refreshedWith(map[string]any{"scope": ""}),
+			wantCalls:     1,
+			wantErr:       ErrOAuth2Unavailable,
+			wantUntouched: true,
+		},
+		{
+			name:          "commas are not separators",
+			seed:          activeDelegation(time.Minute, oldRefresh),
+			respond:       refreshedWith(map[string]any{"scope": "repo,gist"}),
+			wantCalls:     1,
+			wantErr:       ErrOAuth2Unavailable,
+			wantUntouched: true,
 		},
 		{
 			name:    "no refresh token near expiry needs the user again",
@@ -389,13 +426,14 @@ func TestToken(t *testing.T) {
 				Scopes: []string{"gist", "repo"}},
 		},
 		{
-			name:      "GitHub's bad_refresh_token, sent with a 200, is the same refusal",
-			seed:      activeDelegation(time.Minute, oldRefresh),
-			respond:   rejectedWith(http.StatusOK, "bad_refresh_token"),
-			wantCalls: 1,
-			wantErr:   ErrReauthorizationRequired,
-			wantStored: &delegation.Delegation{State: delegation.DelegationNeedsReauthorization,
-				Scopes: []string{"gist", "repo"}},
+			name: "a stale provider binding is not refreshed",
+			seed: func() *delegation.Delegation {
+				d := activeDelegation(time.Minute, oldRefresh)
+				d.ProviderUID = "previous-provider-uid"
+				return d
+			}(),
+			wantErr:       ErrReauthorizationRequired,
+			wantUntouched: true,
 		},
 		{
 			name:          "invalid_client is the operator's problem and keeps the delegation",
@@ -428,7 +466,7 @@ func TestToken(t *testing.T) {
 				return http.StatusOK, map[string]any{"token_type": "bearer"}
 			},
 			wantCalls:     1,
-			wantErrText:   "missing access_token",
+			wantErr:       ErrOAuth2Unavailable,
 			wantUntouched: true,
 		},
 		{
@@ -487,8 +525,8 @@ func TestToken(t *testing.T) {
 				for field, want := range map[string]string{
 					"grant_type":    "refresh_token",
 					"refresh_token": oldRefresh,
-					"client_id":     testClientID,
-					"client_secret": testClientSecret,
+					"client_id":     "",
+					"client_secret": "",
 				} {
 					if got := form.Get(field); got != want {
 						t.Errorf("request %s: got %q, want %q", field, got, want)
@@ -570,7 +608,7 @@ func TestTokenSettlesLostRaces(t *testing.T) {
 					d.AccessToken, d.RefreshToken = winnerAccess, "ghr_winner_refresh_token"
 					d.AccessTokenExpiresAt = time.Now().Add(8 * time.Hour)
 				})
-				return rejectedWith(http.StatusOK, "bad_refresh_token")(f, form)
+				return rejectedWith(http.StatusBadRequest, "invalid_grant")(f, form)
 			},
 			wantReturned: winnerAccess,
 			wantStored: &delegation.Delegation{State: delegation.DelegationActive, AccessToken: winnerAccess,
@@ -589,7 +627,7 @@ func TestTokenSettlesLostRaces(t *testing.T) {
 						d.AccessTokenExpiresAt = time.Now().Add(8 * time.Hour)
 					})
 				}()
-				return rejectedWith(http.StatusOK, "bad_refresh_token")(f, form)
+				return rejectedWith(http.StatusBadRequest, "invalid_grant")(f, form)
 			},
 			wantReturned: winnerAccess,
 			wantStored: &delegation.Delegation{State: delegation.DelegationActive, AccessToken: winnerAccess,
@@ -793,7 +831,7 @@ func TestTokenRereadsBeforeEachDecision(t *testing.T) {
 					d.AccessToken, d.RefreshToken = winnerAccess, "ghr_winner_refresh_token"
 					d.AccessTokenExpiresAt = time.Now().Add(8 * time.Hour)
 				})
-				return rejectedWith(http.StatusOK, "bad_refresh_token")(f, form)
+				return rejectedWith(http.StatusBadRequest, "invalid_grant")(f, form)
 			},
 			staleReads:   []int{3, 4},
 			wantReturned: winnerAccess,
@@ -1066,27 +1104,26 @@ func TestTokenRefusesARedirectedTokenEndpoint(t *testing.T) {
 	}
 }
 
-func TestGrantedScopes(t *testing.T) {
+func TestTokenScopes(t *testing.T) {
 	tests := []struct {
-		name  string
-		extra map[string]any
-		want  []string
+		name    string
+		extra   map[string]any
+		want    []string
+		wantErr error
 	}{
-		{name: "absent", want: nil},
-		{name: "empty", extra: map[string]any{"scope": ""}, want: nil},
-		{name: "space separated, as RFC 6749 writes it",
-			extra: map[string]any{"scope": "repo read:user"}, want: []string{"read:user", "repo"}},
-		{name: "comma separated, as GitHub writes it",
-			extra: map[string]any{"scope": "repo,read:user"}, want: []string{"read:user", "repo"}},
-		{name: "repeats and stray separators", extra: map[string]any{"scope": " repo,, repo gist "},
-			want: []string{"gist", "repo"}},
-		{name: "not a string", extra: map[string]any{"scope": 42}, want: nil},
+		{name: "absent", want: []string{"read"}},
+		{name: "empty", extra: map[string]any{"scope": ""}, wantErr: ErrScopeNotAllowed},
+		{name: "space separated", extra: map[string]any{"scope": "write read read"}, want: []string{"read", "write"}},
+		{name: "comma is part of a single token", extra: map[string]any{"scope": "write,read"}, want: []string{"write,read"}},
+		{name: "stray separators", extra: map[string]any{"scope": " read  write "}, wantErr: ErrScopeNotAllowed},
+		{name: "not a string", extra: map[string]any{"scope": 42}, wantErr: ErrScopeNotAllowed},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			token := (&oauth2.Token{AccessToken: newAccess}).WithExtra(tt.extra)
-			if got := grantedScopes(token); !slices.Equal(got, tt.want) {
-				t.Errorf("got %v, want %v", got, tt.want)
+			got, err := TokenScopes(token, []string{"read"})
+			if !errors.Is(err, tt.wantErr) || !slices.Equal(got, tt.want) {
+				t.Errorf("got (%v, %v), want (%v, %v)", got, err, tt.want, tt.wantErr)
 			}
 		})
 	}

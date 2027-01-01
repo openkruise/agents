@@ -55,6 +55,8 @@ spec:
             # https://identity.example.com/oauth2/callback.
             # Include an "active" file beside one file per key ID.
             # - --encryption-key-dir=/etc/agent-identity/encryption
+            # Exact HTTPS token endpoints for OAuth2 delegation (comma-separated).
+            # - --oauth2-token-endpoints=https://oauth.example.com/token
           # volumeMounts:
           #   - name: signing-key
           #     mountPath: /etc/agent-identity/signing

@@ -140,13 +140,9 @@ func LoadProvider(ctx context.Context, reader client.Reader, key client.ObjectKe
 			Endpoint: oauth2.Endpoint{
 				AuthURL:  spec.Discovery.AuthorizationEndpoint,
 				TokenURL: spec.Discovery.TokenEndpoint,
-				// A Provider is built per call, so x/oauth2's per-Config cache of
-				// the auth style it probed for never fills, and left to detect
-				// it every request would try the token endpoint twice. GitHub,
-				// the provider this proposal is written against, takes the
-				// client credentials as POST parameters, which RFC 6749 section
-				// 2.3.1 also allows, so that style is fixed instead.
-				AuthStyle: oauth2.AuthStyleInParams,
+				// Confidential clients use client_secret_basic (RFC 6749 §2.3.1).
+				// Do not probe an alternative style by sending a second request.
+				AuthStyle: oauth2.AuthStyleInHeader,
 			},
 		},
 	}
@@ -170,7 +166,7 @@ func readyForGeneration(provider *securityv1alpha1.CredentialProvider) bool {
 //
 // The HTTP client comes from ctx through oauth2.HTTPClient. Without one,
 // x/oauth2 falls back to http.DefaultClient, which has no timeout.
-func (p Provider) refresh(ctx context.Context, refreshToken string) (*oauth2.Token, error) {
+func (p *Provider) refresh(ctx context.Context, refreshToken string) (*oauth2.Token, error) {
 	// With no access token the source treats the token as expired, so Token
 	// goes straight to the refresh grant.
 	return p.config.TokenSource(ctx, &oauth2.Token{RefreshToken: refreshToken}).Token()

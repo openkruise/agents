@@ -227,7 +227,6 @@ type sessionPayload struct {
 type delegationPayload struct {
 	AccessToken          string    `json:"accessToken"`
 	RefreshToken         string    `json:"refreshToken"`
-	ExternalAccountID    string    `json:"externalAccountId"`
 	AgentIdentityUID     string    `json:"agentIdentityUid,omitempty"`
 	ProviderUID          string    `json:"providerUid,omitempty"`
 	ProviderConfig       string    `json:"providerConfig,omitempty"`
@@ -704,7 +703,6 @@ func (s *SecretDelegationStore) Get(ctx context.Context, key DelegationKey) (*De
 		Key:                  key,
 		AccessToken:          payload.AccessToken,
 		RefreshToken:         payload.RefreshToken,
-		ExternalAccountID:    payload.ExternalAccountID,
 		AgentIdentityUID:     payload.AgentIdentityUID,
 		ProviderUID:          payload.ProviderUID,
 		ProviderConfig:       payload.ProviderConfig,
@@ -724,7 +722,6 @@ func (s *SecretDelegationStore) Put(ctx context.Context, record *Delegation) err
 	payload := delegationPayload{
 		AccessToken:          record.AccessToken,
 		RefreshToken:         record.RefreshToken,
-		ExternalAccountID:    record.ExternalAccountID,
 		AgentIdentityUID:     record.AgentIdentityUID,
 		ProviderUID:          record.ProviderUID,
 		ProviderConfig:       record.ProviderConfig,

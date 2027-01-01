@@ -39,8 +39,8 @@ import (
 
 const (
 	testNamespace    = "team-a"
-	testProvider     = "github"
-	testSecretName   = "github-oauth"
+	testProvider     = "external-oauth"
+	testSecretName   = "external-oauth-client"
 	testSecretKey    = "client-secret"
 	testClientID     = "Iv1.client-id"
 	testClientSecret = "client-secret-value-never-printed"
@@ -57,14 +57,14 @@ var scheme = func() *runtime.Scheme {
 // its current generation, pointing its token endpoint at tokenURL.
 func readyProvider(tokenURL string) *securityv1alpha1.CredentialProvider {
 	return &securityv1alpha1.CredentialProvider{
-		ObjectMeta: metav1.ObjectMeta{Name: testProvider, Namespace: testNamespace, Generation: 2},
+		ObjectMeta: metav1.ObjectMeta{Name: testProvider, Namespace: testNamespace, Generation: 2, UID: "provider-uid"},
 		Spec: securityv1alpha1.CredentialProviderSpec{
 			Type: "oauth2",
 			OAuth2: &securityv1alpha1.OAuth2Provider{
 				GrantType: "userDelegation",
 				Discovery: securityv1alpha1.OAuth2Discovery{
-					Issuer:                "https://github.com",
-					AuthorizationEndpoint: "https://github.com/login/oauth/authorize",
+					Issuer:                "https://oauth.example.com",
+					AuthorizationEndpoint: "https://oauth.example.com/login/oauth/authorize",
 					TokenEndpoint:         tokenURL,
 				},
 				Client: securityv1alpha1.OAuth2Client{
@@ -79,6 +79,7 @@ func readyProvider(tokenURL string) *securityv1alpha1.CredentialProvider {
 			},
 		},
 		Status: securityv1alpha1.CredentialProviderStatus{
+			CallbackURL:        "https://manager.example/oauth2/callback",
 			ObservedGeneration: 2,
 			Conditions: []metav1.Condition{{
 				Type:               securityv1alpha1.ConditionReady,
@@ -103,7 +104,7 @@ func usableSecret() *corev1.Secret {
 }
 
 func TestLoadProvider(t *testing.T) {
-	const tokenURL = "https://github.com/login/oauth/access_token"
+	const tokenURL = "https://oauth.example.com/token"
 	providerWith := func(mutate func(*securityv1alpha1.CredentialProvider)) *securityv1alpha1.CredentialProvider {
 		provider := readyProvider(tokenURL)
 		mutate(provider)
@@ -238,9 +239,9 @@ func TestLoadProvider(t *testing.T) {
 				ClientID:     testClientID,
 				ClientSecret: testClientSecret,
 				Endpoint: oauth2.Endpoint{
-					AuthURL:   "https://github.com/login/oauth/authorize",
+					AuthURL:   "https://oauth.example.com/login/oauth/authorize",
 					TokenURL:  tokenURL,
-					AuthStyle: oauth2.AuthStyleInParams,
+					AuthStyle: oauth2.AuthStyleInHeader,
 				},
 			}
 			if got := provider.config; got.ClientID != want.ClientID || got.ClientSecret != want.ClientSecret ||
@@ -257,7 +258,7 @@ func TestLoadProvider(t *testing.T) {
 // unless String intervenes, so the secret would otherwise appear in full.
 func TestProviderNeverPrintsItsClientSecret(t *testing.T) {
 	fc := fake.NewClientBuilder().WithScheme(scheme).
-		WithObjects(readyProvider("https://github.com/login/oauth/access_token"), usableSecret()).Build()
+		WithObjects(readyProvider("https://oauth.example.com/token"), usableSecret()).Build()
 	provider, err := LoadProvider(context.Background(), fc,
 		client.ObjectKey{Namespace: testNamespace, Name: testProvider})
 	if err != nil {
