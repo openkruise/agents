@@ -28,6 +28,7 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -1343,6 +1344,107 @@ func TestEnsureSandboxRecycled(t *testing.T) {
 				err := fakeClient.Get(context.TODO(), types.NamespacedName{Name: tt.box.Name, Namespace: tt.box.Namespace}, &agentsv1alpha1.Sandbox{})
 				assert.True(t, apierrors.IsNotFound(err), "expected sandbox to be deleted")
 			}
+		})
+	}
+}
+
+func TestEnsureSandboxRecycledContainersMatchPool(t *testing.T) {
+	newTemplate := func(image, cpu string) *corev1.PodTemplateSpec {
+		return &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{
+			Name:  "main",
+			Image: image,
+			Resources: corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse(cpu)},
+			},
+		}}}}
+	}
+	claimLabels := newTemplate("pool:v1", "1")
+	claimLabels.Labels = map[string]string{agentsv1alpha1.AnnotationOwner: "user"}
+
+	tests := []struct {
+		name            string
+		sandboxTemplate *corev1.PodTemplateSpec
+		templateRef     string
+		getTemplateErr  error
+		expectError     string
+		expectMessage   string
+		expectDeleted   bool
+	}{
+		{name: "unchanged containers", sandboxTemplate: newTemplate("pool:v1", "1")},
+		{name: "equal quantity in another format", sandboxTemplate: newTemplate("pool:v1", "1000m")},
+		{name: "claim labels on the pod template", sandboxTemplate: claimLabels},
+		{name: "image changed by claim", sandboxTemplate: newTemplate("claim:v1", "1"), expectMessage: "differ from the template", expectDeleted: true},
+		{name: "cpu changed by claim", sandboxTemplate: newTemplate("pool:v1", "4"), expectMessage: "differ from the template", expectDeleted: true},
+		{name: "templateRef with unchanged containers", templateRef: "pool-template", sandboxTemplate: newTemplate("pool:v1", "1")},
+		{name: "templateRef with image changed by claim", templateRef: "pool-template", sandboxTemplate: newTemplate("claim:v1", "1"), expectMessage: "differ from the template", expectDeleted: true},
+		{name: "templateRef not found", templateRef: "missing", sandboxTemplate: newTemplate("pool:v1", "1"), expectMessage: "failed to resolve the template", expectDeleted: true},
+		{name: "templateRef read error is retried", templateRef: "pool-template", getTemplateErr: errors.New("server unavailable"), sandboxTemplate: newTemplate("pool:v1", "1"), expectError: "server unavailable"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			box := &agentsv1alpha1.Sandbox{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-sandbox",
+					Namespace: "default",
+					Labels: map[string]string{
+						agentsv1alpha1.LabelSandboxPool:  "test-pool",
+						agentsv1alpha1.LabelTemplateHash: "hash",
+					},
+				},
+				Spec: agentsv1alpha1.SandboxSpec{
+					EmbeddedSandboxTemplate: agentsv1alpha1.EmbeddedSandboxTemplate{Template: tt.sandboxTemplate},
+				},
+			}
+			sbs := &agentsv1alpha1.SandboxSet{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-pool", Namespace: "default"},
+				Status:     agentsv1alpha1.SandboxSetStatus{UpdateRevision: "hash"},
+			}
+			objs := []client.Object{box, sbs}
+			if tt.templateRef == "" {
+				sbs.Spec.Template = newTemplate("pool:v1", "1")
+			} else {
+				sbs.Spec.TemplateRef = &agentsv1alpha1.SandboxTemplateRef{Name: tt.templateRef}
+				objs = append(objs, &agentsv1alpha1.SandboxTemplate{
+					ObjectMeta: metav1.ObjectMeta{Name: "pool-template", Namespace: "default"},
+					Spec:       agentsv1alpha1.SandboxTemplateSpec{Template: newTemplate("pool:v1", "1")},
+				})
+			}
+			recycler := &mockSandboxRecycler{}
+			control, fakeClient := newTestRecycleControl(t, objs, recycler, time.Minute, 0)
+			if tt.getTemplateErr != nil {
+				control.client = interceptor.NewClient(fakeClient.(client.WithWatch), interceptor.Funcs{
+					Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						if _, ok := obj.(*agentsv1alpha1.SandboxTemplate); ok {
+							return tt.getTemplateErr
+						}
+						return c.Get(ctx, key, obj, opts...)
+					},
+				})
+			}
+			status := &agentsv1alpha1.SandboxStatus{Phase: agentsv1alpha1.SandboxRecycling}
+			pod := &corev1.Pod{Status: corev1.PodStatus{Phase: corev1.PodRunning}}
+
+			_, err := control.ensureSandboxRecycled(t.Context(), EnsureFuncArgs{Pod: pod, Box: box, NewStatus: status})
+			cond := sandboxobservation.Condition(status, string(agentsv1alpha1.SandboxConditionRecycling))
+			getErr := fakeClient.Get(t.Context(), client.ObjectKeyFromObject(box), &agentsv1alpha1.Sandbox{})
+			if tt.expectError != "" {
+				require.ErrorContains(t, err, tt.expectError)
+				assert.Nil(t, cond)
+				assert.False(t, recycler.recycleCalled)
+				assert.NoError(t, getErr)
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, cond)
+			assert.Equal(t, !tt.expectDeleted, recycler.recycleCalled)
+			if tt.expectDeleted {
+				assert.Equal(t, agentsv1alpha1.SandboxRecyclingReasonFailed, cond.Reason)
+				assert.Contains(t, cond.Message, tt.expectMessage)
+				assert.True(t, apierrors.IsNotFound(getErr))
+				return
+			}
+			assert.Equal(t, agentsv1alpha1.SandboxRecyclingReasonStarted, cond.Reason)
+			assert.NoError(t, getErr)
 		})
 	}
 }
