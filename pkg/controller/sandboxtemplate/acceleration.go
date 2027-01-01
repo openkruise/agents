@@ -138,16 +138,30 @@ type imagePullJobAccelerator struct {
 
 // +kubebuilder:rbac:groups=apps.kruise.io,resources=imagepulljobs,verbs=create;list;watch
 
-// Jobs with the same image and node selector share a key until Kruise removes them by TTL.
+// Jobs with the same image, node selector and pull secrets share a key until Kruise removes them by TTL.
 func imagePullJobTarget(version *api.SandboxTemplate) (client.ObjectKey, string, error) {
 	container := template.BusinessContainer(version.Spec.Template)
 	if container == nil || container.Image == "" {
 		return client.ObjectKey{}, "", errors.New("missing business image")
 	}
 	selector := labels.Set(version.Spec.Template.Spec.NodeSelector)
-	hash := sha256.Sum256([]byte(container.Image + "\n" + selector.String()))
+	input := container.Image + "\n" + selector.String()
+	for _, name := range pullSecretNames(version) {
+		input += "\n" + name
+	}
+	hash := sha256.Sum256([]byte(input))
 	key := client.ObjectKey{Namespace: version.Namespace, Name: fmt.Sprintf("sandbox-prepull-%x", hash[:16])}
 	return key, container.Image, nil
+}
+
+func pullSecretNames(version *api.SandboxTemplate) []string {
+	var names []string
+	for _, secret := range version.Spec.Template.Spec.ImagePullSecrets {
+		if secret.Name != "" {
+			names = append(names, secret.Name)
+		}
+	}
+	return names
 }
 
 func (a imagePullJobAccelerator) Ensure(ctx context.Context, version *api.SandboxTemplate) error {
@@ -157,6 +171,7 @@ func (a imagePullJobAccelerator) Ensure(ctx context.Context, version *api.Sandbo
 	}
 	job := &kruise.ImagePullJob{ObjectMeta: metav1.ObjectMeta{Namespace: key.Namespace, Name: key.Name}}
 	job.Spec.Image = image
+	job.Spec.PullSecrets = pullSecretNames(version)
 	job.Spec.CompletionPolicy = kruise.CompletionPolicy{Type: kruise.Always, TTLSecondsAfterFinished: ptr.To[int32](3600)}
 	if selector := version.Spec.Template.Spec.NodeSelector; len(selector) > 0 {
 		job.Spec.Selector = &kruise.ImagePullJobNodeSelector{LabelSelector: metav1.LabelSelector{MatchLabels: maps.Clone(selector)}}

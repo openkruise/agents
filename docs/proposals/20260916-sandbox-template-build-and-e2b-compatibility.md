@@ -893,7 +893,8 @@ The community provider creates an OpenKruise
 [ImagePullJob](https://openkruise.io/docs/user-manuals/imagepulljob)
 in the Version's namespace. The Pod template's `nodeSelector` becomes
 `spec.selector.matchLabels`. An empty selector targets all nodes.
-Builds with the same image and selector share a job. `AlreadyExists`
+The Pod template's `imagePullSecrets` become `spec.pullSecrets`.
+Builds with the same image, selector and pull secrets share a job. `AlreadyExists`
 counts as a successful submission. The job has no Version owner and
 OpenKruise removes it one hour after completion.
 
@@ -1325,8 +1326,8 @@ images are approved before the actual-environment run.
 ### Artifacts acceleration
 
 - Only opted-in static Builds submit a job after the Ready write.
-- Builds in one namespace share a job for the same image and selector.
-  Reconciliation after job expiry leaves a Ready Version alone.
+- Builds in one namespace share a job for the same image, selector and
+  pull secrets. Reconciliation after job expiry leaves a Ready Version alone.
 - Each terminal failure emits one Warning. Build Sandbox cleanup continues.
 - Verify `False/InProgress`, partial failures, zero matching nodes and unavailable providers.
 - In [KruiseIntegration](../../test/e2e/template_acceleration_test.go), check
