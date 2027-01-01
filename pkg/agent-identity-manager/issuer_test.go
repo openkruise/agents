@@ -151,6 +151,47 @@ func TestAddIssuer(t *testing.T) {
 			wantErr: "issuer URL is required",
 		},
 		{
+			name: "incomplete control plane TLS configuration is refused",
+			cfg: IssuerConfig{
+				SigningKeyFile: signingKey, ControlPlaneBindAddress: "127.0.0.1:0",
+			},
+			wantErr: "control plane issuance requires",
+		},
+		{
+			name: "an unreadable control plane client CA is refused",
+			cfg: IssuerConfig{
+				IssuerURL: "https://issuer.test", SigningKeyFile: signingKey, TLSCertFile: certFile, TLSKeyFile: keyFile,
+				ControlPlaneBindAddress: "127.0.0.1:0", ControlPlaneTLSCertFile: certFile, ControlPlaneTLSKeyFile: keyFile,
+				ControlPlaneClientCAFile: filepath.Join(t.TempDir(), "missing-ca.crt"),
+			},
+			wantErr: "read control plane client CA",
+		},
+		{
+			name: "a file without certificates cannot be a control plane client CA",
+			cfg: IssuerConfig{
+				IssuerURL: "https://issuer.test", SigningKeyFile: signingKey, TLSCertFile: certFile, TLSKeyFile: keyFile,
+				ControlPlaneBindAddress: "127.0.0.1:0", ControlPlaneTLSCertFile: certFile, ControlPlaneTLSKeyFile: keyFile,
+				ControlPlaneClientCAFile: keyFile,
+			},
+			wantErr: "control plane client CA contains no PEM certificates",
+		},
+		{
+			name: "delegation requires an issuer URL without a path prefix",
+			cfg: IssuerConfig{
+				IssuerURL: "https://issuer.test/tenant", SigningKeyFile: signingKey, TLSCertFile: certFile, TLSKeyFile: keyFile,
+				EncryptionKeyring: encryptionKeys,
+			},
+			wantErr: "requires an HTTPS origin as the public issuer URL",
+		},
+		{
+			name: "delegation refuses a token endpoint with a query",
+			cfg: IssuerConfig{
+				IssuerURL: "https://issuer.test", SigningKeyFile: signingKey, TLSCertFile: certFile, TLSKeyFile: keyFile,
+				EncryptionKeyring: encryptionKeys, OAuth2TokenEndpoints: "https://oauth.example/token?tenant=one",
+			},
+			wantErr: "--oauth2-token-endpoints must contain exact absolute HTTPS URLs",
+		},
+		{
 			name: "a plaintext issuer URL is refused",
 			cfg: IssuerConfig{
 				IssuerURL:      "http://issuer.test",

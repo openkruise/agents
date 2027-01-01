@@ -1176,6 +1176,7 @@ func TestTokenScopes(t *testing.T) {
 	tests := []struct {
 		name    string
 		body    string
+		form    bool
 		want    []string
 		wantErr error
 	}{
@@ -1185,10 +1186,20 @@ func TestTokenScopes(t *testing.T) {
 		{name: "comma is part of a single token", body: `{"scope":"write,read"}`, want: []string{"write,read"}},
 		{name: "stray separators", body: `{"scope":" read  write "}`, wantErr: ErrScopeNotAllowed},
 		{name: "not a string", body: `{"scope":42}`, wantErr: ErrScopeNotAllowed},
+		{name: "top-level array", body: `[]`, wantErr: ErrScopeNotAllowed},
+		{name: "malformed key", body: `{scope:"read"}`, wantErr: ErrScopeNotAllowed},
+		{name: "malformed value", body: `{"scope":}`, wantErr: ErrScopeNotAllowed},
+		{name: "missing closing brace", body: `{"scope":"read"`, wantErr: ErrScopeNotAllowed},
+		{name: "extra object", body: `{"scope":"read"}{}`, wantErr: ErrScopeNotAllowed},
+		{name: "forbidden scope characters", body: `{"scope":"read\u0022write"}`, wantErr: ErrScopeNotAllowed},
+		{name: "too many distinct scopes", body: `{"scope":"a b c d e f g h i j k l m n o p q r s t u v w x y z aa ab ac ad ae af ag"}`, wantErr: ErrScopeNotAllowed},
+		{name: "form with invalid percent encoding", body: "scope=%zz", form: true, wantErr: ErrScopeNotAllowed},
+		{name: "form with two scope fields", body: "scope=read&scope=write", form: true, wantErr: ErrScopeNotAllowed},
+		{name: "form with explicit scopes", body: "scope=write+read", form: true, want: []string{"read", "write"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			response := tokenResponseTransport{body: []byte(tt.body)}
+			response := tokenResponseTransport{body: []byte(tt.body), formEncoded: tt.form}
 			got, err := response.grantedScopes([]string{"read"})
 			if !errors.Is(err, tt.wantErr) || !slices.Equal(got, tt.want) {
 				t.Errorf("got (%v, %v), want (%v, %v)", got, err, tt.want, tt.wantErr)

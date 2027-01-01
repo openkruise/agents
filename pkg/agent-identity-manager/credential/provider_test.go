@@ -18,9 +18,13 @@ package credential
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -248,6 +252,37 @@ func TestLoadProvider(t *testing.T) {
 				got.Endpoint != want.Endpoint {
 				t.Errorf("config: got client %q endpoint %+v, want client %q endpoint %+v",
 					got.ClientID, got.Endpoint, want.ClientID, want.Endpoint)
+			}
+		})
+	}
+}
+
+func TestCodeExchangeFailure(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{name: "standard OAuth error", err: &oauth2.RetrieveError{ErrorCode: "invalid_grant"}, want: "invalid_grant"},
+		{name: "nonstandard OAuth error", err: &oauth2.RetrieveError{ErrorCode: "provider-specific-detail"}, want: "oauth_error"},
+		{name: "HTTP failure without OAuth error", err: &oauth2.RetrieveError{}, want: "upstream_http_error"},
+		{name: "canceled request", err: context.Canceled, want: "canceled"},
+		{name: "deadline", err: context.DeadlineExceeded, want: "timeout"},
+		{name: "DNS timeout", err: &net.DNSError{IsTimeout: true}, want: "timeout"},
+		{name: "DNS failure", err: &net.DNSError{IsNotFound: true}, want: "dns_error"},
+		{name: "untrusted certificate", err: &tls.CertificateVerificationError{Err: errors.New("certificate was not trusted")}, want: "tls_certificate_error"},
+		{name: "oversized response", err: errTokenResponseTooLarge, want: "token_response_too_large"},
+		{name: "truncated response", err: io.ErrUnexpectedEOF, want: "transport_error"},
+		{name: "request failed", err: &url.Error{Op: "Post", Err: errors.New("connection failed")}, want: "transport_error"},
+		{name: "unsupported token type", want: "invalid_token_response"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			err := tt.err
+			if err != nil {
+				err = fmt.Errorf("exchange: %w", err)
+			}
+			if got := codeExchangeFailure(err); got != tt.want {
+				t.Errorf("classification: got %q, want %q", got, tt.want)
 			}
 		})
 	}

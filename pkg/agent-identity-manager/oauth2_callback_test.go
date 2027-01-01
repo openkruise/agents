@@ -191,6 +191,51 @@ func TestOAuth2CallbackCompletesDelegationForResourcePolling(t *testing.T) {
 	}
 	var principal tokenapi.ExchangePrincipalTokenResponse
 	require(t, json.Unmarshal(exchange.Body.Bytes(), &principal))
+	for _, tt := range []struct {
+		name, method, body, mediaType string
+		authorization                 []string
+		status                        int
+	}{
+		{name: "non-POST request", method: http.MethodGet, status: http.StatusMethodNotAllowed},
+		{name: "missing authorization", status: http.StatusUnauthorized},
+		{name: "duplicate authorization", authorization: []string{"Bearer first", "Bearer second"}, status: http.StatusUnauthorized},
+		{name: "invalid principal", authorization: []string{"Bearer invalid"}, status: http.StatusUnauthorized},
+		{name: "unsupported media type", body: `{}`, mediaType: "text/plain", status: http.StatusBadRequest},
+		{name: "missing JSON", status: http.StatusBadRequest},
+		{name: "JSON array", body: `[]`, status: http.StatusBadRequest},
+		{name: "invalid JSON key", body: `{name:"external"}`, status: http.StatusBadRequest},
+		{name: "invalid field type", body: `{"credential_provider_name":7}`, status: http.StatusBadRequest},
+		{name: "truncated object", body: `{"credential_provider_name":"external"`, status: http.StatusBadRequest},
+		{name: "trailing JSON object", body: `{} {}`, status: http.StatusBadRequest},
+		{name: "trailing invalid JSON", body: `{} !`, status: http.StatusBadRequest},
+		{name: "invalid provider name", body: `{"credential_provider_name":"INVALID"}`, status: http.StatusBadRequest},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			method := tt.method
+			if method == "" {
+				method = http.MethodPost
+			}
+			r := httptest.NewRequest(method, tokenapi.GetResourceOAuth2TokenPath, strings.NewReader(tt.body))
+			r.Header.Set("Content-Type", "application/json")
+			if tt.mediaType != "" {
+				r.Header.Set("Content-Type", tt.mediaType)
+			}
+			for _, value := range tt.authorization {
+				r.Header.Add("Authorization", value)
+			}
+			if tt.status == http.StatusBadRequest {
+				r.Header.Set("Authorization", "Bearer "+string(principal.PrincipalToken))
+			}
+			w := httptest.NewRecorder()
+			first.ServeHTTP(w, r)
+			if w.Code != tt.status || w.Header().Get("X-Request-ID") == "" || exchanges.Load() != 0 {
+				t.Fatalf("HTTP %d, want %d with a request ID and no upstream call", w.Code, tt.status)
+			}
+			if tt.status == http.StatusMethodNotAllowed && w.Header().Get("Allow") != http.MethodPost {
+				t.Errorf("Allow header: got %q, want POST", w.Header().Get("Allow"))
+			}
+		})
+	}
 	resource := func(replica http.Handler, provider string, scopes []string, want int) tokenapi.GetResourceOAuth2TokenResponse {
 		t.Helper()
 		body, err := json.Marshal(tokenapi.GetResourceOAuth2TokenRequest{CredentialProviderName: provider, RequestedScopes: scopes})
@@ -234,6 +279,30 @@ func TestOAuth2CallbackCompletesDelegationForResourcePolling(t *testing.T) {
 		t.Fatal("expected an authorization link for the configured provider with default scopes and S256 PKCE")
 	}
 	firstChallenge.Store(q.Get("code_challenge"))
+	for _, tt := range []struct {
+		name, method, query string
+		status              int
+	}{
+		{name: "non-GET callback", method: http.MethodPost, status: http.StatusMethodNotAllowed},
+		{name: "oversized query", method: http.MethodGet, query: "code=" + strings.Repeat("x", 8<<10), status: http.StatusBadRequest},
+		{name: "invalid query encoding", method: http.MethodGet, query: "code=%zz", status: http.StatusBadRequest},
+		{name: "invalid state length", method: http.MethodGet, query: "state=short&code=unused&iss=" + url.QueryEscape(firstIssuer), status: http.StatusBadRequest},
+		{name: "authorization denied upstream", method: http.MethodGet, query: url.Values{
+			"state": {q.Get("state")}, "iss": {firstIssuer}, "error": {"access_denied"}, "error_description": {"fixture-denial-details"},
+		}.Encode(), status: http.StatusBadRequest},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r := httptest.NewRequest(tt.method, callback+"?"+tt.query, nil)
+			w := httptest.NewRecorder()
+			first.ServeHTTP(w, r)
+			if w.Code != tt.status || exchanges.Load() != 0 {
+				t.Fatalf("HTTP %d, want %d without an upstream exchange", w.Code, tt.status)
+			}
+			if w.Header().Get("Cache-Control") != "no-store" || strings.Contains(w.Body.String(), "fixture-denial-details") {
+				t.Fatal("callback rejection must not cache or echo upstream details")
+			}
+		})
+	}
 	otherLink := authorizationLink(resource(second, otherProvider.Name, []string{"read:items"}, http.StatusOK))
 	if otherLink.Host != "consent-b.example" || otherLink.Query().Get("client_id") != "client-b" ||
 		otherLink.Query().Get("redirect_uri") != callback || otherLink.Query().Get("state") == q.Get("state") {
