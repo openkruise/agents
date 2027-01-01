@@ -217,6 +217,39 @@ func TestGenerateCommitJob_CompressionArg(t *testing.T) {
 	}
 }
 
+func TestGenerateCommitJob_ContainerdSockEnv(t *testing.T) {
+	setEnv(t, EnvAgentJobImage, "agent-job:latest")
+
+	tests := []struct {
+		name string
+		sock string
+		want string
+	}{
+		{name: "default", want: "/run/containerd/containerd.sock"},
+		{name: "override", sock: "/run/k3s/containerd/containerd.sock", want: "/run/k3s/containerd/containerd.sock"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			setEnv(t, EnvContainerdSock, tt.sock)
+
+			job, err := newTestJobGenerator().GenerateCommitJob()
+			if err != nil {
+				t.Fatalf("GenerateCommitJob() error = %v", err)
+			}
+			got := ""
+			for _, env := range job.Spec.Template.Spec.Containers[0].Env {
+				if env.Name == EnvContainerdSock {
+					got = env.Value
+				}
+			}
+			if got != tt.want {
+				t.Errorf("env %s = %q, want %q", EnvContainerdSock, got, tt.want)
+			}
+		})
+	}
+}
+
 func TestGenerateCommitJob_NilCommit(t *testing.T) {
 	g := &JobGenerator{Commit: nil, Pod: &corev1.Pod{}}
 	if _, err := g.GenerateCommitJob(); err == nil {
