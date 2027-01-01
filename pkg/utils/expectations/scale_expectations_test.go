@@ -50,3 +50,23 @@ func TestScale(t *testing.T) {
 		t.Fatalf("expected satisfied")
 	}
 }
+
+func TestSatisfiedExpectationsReturnsAllPendingActions(t *testing.T) {
+	e := NewScaleExpectations()
+	controllerKey := "default/sbx"
+	e.ExpectScale(controllerKey, Create, "pod-a")
+	e.ExpectScale(controllerKey, Delete, "cp-1")
+
+	for i := 0; i < 20; i++ {
+		ok, _, pending := e.SatisfiedExpectations(controllerKey)
+		if ok {
+			t.Fatalf("iteration %d: expected unsatisfied", i)
+		}
+		if len(pending[Create]) != 1 || pending[Create][0] != "pod-a" {
+			t.Fatalf("iteration %d: missing pending Create expectation: %+v", i, pending)
+		}
+		if len(pending[Delete]) != 1 || pending[Delete][0] != "cp-1" {
+			t.Fatalf("iteration %d: missing pending Delete expectation: %+v", i, pending)
+		}
+	}
+}
