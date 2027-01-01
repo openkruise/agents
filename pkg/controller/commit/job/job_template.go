@@ -235,6 +235,7 @@ func (g *JobGenerator) GenerateCommitJob() (*batchv1.Job, error) {
 							VolumeMounts:    volumeMounts,
 							ImagePullPolicy: Config().ImagePullPolicy(),
 							Args:            g.commitArgs(),
+							Env:             []corev1.EnvVar{{Name: EnvContainerdSock, Value: Config().ContainerdSock()}},
 							SecurityContext: &corev1.SecurityContext{
 								RunAsUser: &rootUID,
 							},
