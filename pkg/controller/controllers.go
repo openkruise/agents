@@ -43,6 +43,8 @@ type Deps struct {
 	// RuntimeTLSBundle is the client TLS bundle for reaching TLS-capable
 	// agent-runtimes. Nil disables runtime TLS for the whole process.
 	RuntimeTLSBundle *runtimeclient.TLSBundle
+	// AgentTokenIssuerConfigured enables rotation for the dedicated issuer.
+	AgentTokenIssuerConfigured bool
 	// SyncRouteWithPeers is an optional route publishing callback; nil disables active sync.
 	SyncRouteWithPeers   func(context.Context, sandboxroute.Route) error
 	TemplateBuildTimeout time.Duration
@@ -62,7 +64,7 @@ func SetupWithManager(m manager.Manager, deps Deps) error {
 	if err := sandboxupdateops.Add(m); err != nil {
 		return err
 	}
-	if err := securitytokenrefresh.Add(m, deps.RuntimeTLSBundle); err != nil {
+	if err := securitytokenrefresh.Add(m, deps.RuntimeTLSBundle, deps.AgentTokenIssuerConfigured); err != nil {
 		return err
 	}
 	if err := commit.Add(m); err != nil {

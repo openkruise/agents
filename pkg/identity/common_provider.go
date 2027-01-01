@@ -18,6 +18,7 @@ package identity
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/google/uuid"
@@ -49,7 +50,10 @@ func NewDefaultIdentityProvider() IdentityProvider {
 // non-expiring; every other kind uses the short default lifetime. The community
 // default has no signing backend, so the value carries no real credential
 // semantics: enterprise deployments register a gateway-backed provider instead.
-func (u *defaultTokenProvider) IssueToken(_ context.Context, _ *agentsv1alpha1.Sandbox, opts TokenOptions) (*TokenResponse, error) {
+func (u *defaultTokenProvider) IssueToken(_ context.Context, sbx *agentsv1alpha1.Sandbox, opts TokenOptions) (*TokenResponse, error) {
+	if opts.Kind == TokenKindIDToken && IsIDTokenRequested(sbx) {
+		return nil, errors.New("sandbox requests an agent token but the issuer is not configured")
+	}
 	expiry := time.Minute
 	if opts.Kind == TokenKindAccessToken {
 		expiry = defaultAccessTokenLifetime
