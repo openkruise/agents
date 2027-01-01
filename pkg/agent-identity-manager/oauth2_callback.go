@@ -114,13 +114,12 @@ func (s *resourceService) completeOAuth2(ctx context.Context, session *delegatio
 	if session.Expired(time.Now()) {
 		return "exchange_code", delegation.ErrExpired
 	}
-	token, err := access.provider.ExchangeCode(ctx, s.oauthClient, code, authzcode.Verifier(session.Verifier))
+	token, err := access.provider.ExchangeCode(ctx, s.oauthClient, code, authzcode.Verifier(session.Verifier), session.Scopes)
+	if errors.Is(err, credential.ErrScopeNotAllowed) {
+		return "check_scopes", err
+	}
 	if err != nil {
 		return "exchange_code", err
-	}
-	granted, err := credential.TokenScopes(token, session.Scopes)
-	if err != nil || !slices.Equal(session.Scopes, granted) {
-		return "check_scopes", credential.ErrScopeNotAllowed
 	}
 	if _, err := s.sessionAccess(ctx, session); err != nil {
 		return "recheck_access", err
@@ -131,7 +130,7 @@ func (s *resourceService) completeOAuth2(ctx context.Context, session *delegatio
 	record := &delegation.Delegation{
 		Key: key, AgentIdentityUID: session.AgentIdentityUID, ProviderUID: session.ProviderUID, ProviderConfigFingerprint: session.ProviderConfigFingerprint,
 		AccessToken: token.AccessToken, RefreshToken: token.RefreshToken, AccessTokenExpiresAt: token.Expiry, TokenType: token.Type(),
-		Scopes: granted, State: delegation.DelegationActive, UpdatedAt: time.Now(),
+		Scopes: slices.Clone(session.Scopes), State: delegation.DelegationActive, UpdatedAt: time.Now(),
 	}
 	if previous != nil {
 		record.Version = previous.Version

@@ -50,6 +50,7 @@ func TestOAuth2CallbackCompletesDelegationForResourcePolling(t *testing.T) {
 	const rejectedCode = "fixture-code-rejected"
 	const expandedCode = "fixture-code-expanded"
 	const nullScopeCode = "fixture-code-null-scope"
+	const emptyFormScopeCode = "fixture-code-empty-form-scope"
 	const firstIssuer = "https://consent-a.example/tenant"
 	const secondIssuer = "https://consent-b.example"
 	const firstAccess = "fixture-access-a"
@@ -89,7 +90,11 @@ func TestOAuth2CallbackCompletesDelegationForResourcePolling(t *testing.T) {
 			case <-r.Context().Done():
 				return
 			}
-			encodeBrowserFixture(t, w, map[string]string{"access_token": firstAccess, "token_type": "Bearer", "refresh_token": refreshToken, "scope": "write:items read:items"})
+			w.Header().Set("Content-Type", "application/x-www-form-urlencoded")
+			form := url.Values{"access_token": {firstAccess}, "token_type": {"Bearer"}, "refresh_token": {refreshToken}}
+			if _, err := io.WriteString(w, form.Encode()); err != nil {
+				t.Errorf("write token response: %v", err)
+			}
 		case secondCode:
 			if r.URL.Path != "/b/token" {
 				t.Error("second provider code sent to the wrong token endpoint")
@@ -104,6 +109,11 @@ func TestOAuth2CallbackCompletesDelegationForResourcePolling(t *testing.T) {
 			encodeBrowserFixture(t, w, map[string]string{"access_token": "must-not-be-returned", "token_type": "Bearer", "scope": "write:items read:items"})
 		case nullScopeCode:
 			encodeBrowserFixture(t, w, map[string]any{"access_token": "must-not-be-returned", "token_type": "Bearer", "scope": nil})
+		case emptyFormScopeCode:
+			w.Header().Set("Content-Type", "application/x-www-form-urlencoded")
+			if _, err := io.WriteString(w, "access_token=must-not-be-returned&token_type=Bearer&scope="); err != nil {
+				t.Errorf("write token response: %v", err)
+			}
 		default:
 			t.Error("unexpected authorization code")
 			w.WriteHeader(http.StatusBadRequest)
@@ -277,7 +287,7 @@ func TestOAuth2CallbackCompletesDelegationForResourcePolling(t *testing.T) {
 		t.Fatal("completed delegation did not yield the requested credential")
 	}
 	// A different provider cannot use the first delegation, even with the same scopes.
-	failedCodes := []string{rejectedCode, expandedCode, nullScopeCode}
+	failedCodes := []string{rejectedCode, expandedCode, nullScopeCode, emptyFormScopeCode}
 	for i, code := range failedCodes {
 		secondChallenge.Store(otherLink.Query().Get("code_challenge"))
 		badAddress := callback + "?" + callbackQuery(otherLink, code, secondIssuer).Encode()

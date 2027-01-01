@@ -72,18 +72,7 @@ func (p *Provider) RequestScopes(requested []string) ([]string, error) {
 	return canonicalScopes(requested), nil
 }
 
-// TokenScopes reads the decoded scope. RFC 6749 lets the server omit it when
-// unchanged from the request or original grant. Callers must reject scope
-// values discarded by x/oauth2 before using this fallback.
-func TokenScopes(token *oauth2.Token, unchanged []string) ([]string, error) {
-	raw := token.Extra("scope")
-	if raw == nil {
-		return slices.Clone(unchanged), nil
-	}
-	value, ok := raw.(string)
-	if !ok {
-		return nil, ErrScopeNotAllowed
-	}
+func parseTokenScopes(value string) ([]string, error) {
 	scopes := strings.Split(value, " ")
 	if !validScopes(scopes) {
 		return nil, ErrScopeNotAllowed
@@ -120,8 +109,8 @@ func (p *Provider) AuthorizationURL(state authzcode.State, verifier authzcode.Ve
 	return p.flowConfig(scopes).AuthCodeURL(string(state), oauth2.S256ChallengeOption(string(verifier)))
 }
 
-// ExchangeCode exchanges one code without retaining upstream response text.
-func (p *Provider) ExchangeCode(ctx context.Context, outbound *http.Client, code string, verifier authzcode.Verifier) (*oauth2.Token, error) {
+// ExchangeCode exchanges one code and checks that the token has the requested scopes.
+func (p *Provider) ExchangeCode(ctx context.Context, outbound *http.Client, code string, verifier authzcode.Verifier, requested []string) (*oauth2.Token, error) {
 	if _, _, _, err := p.OAuth2Config(); err != nil {
 		return nil, err
 	}
@@ -137,7 +126,8 @@ func (p *Provider) ExchangeCode(ctx context.Context, outbound *http.Client, code
 			Reason: codeExchangeFailure(err), HTTPStatus: response.status, Elapsed: time.Since(started),
 		}
 	}
-	if response.scopeWasDiscarded(token) {
+	granted, err := response.grantedScopes(requested)
+	if err != nil || !slices.Equal(requested, granted) {
 		return nil, ErrScopeNotAllowed
 	}
 	return token, nil
@@ -187,9 +177,10 @@ func codeExchangeFailure(err error) string {
 
 // tokenResponseTransport is scoped to one exchange or refresh.
 type tokenResponseTransport struct {
-	base   http.RoundTripper
-	status int
-	body   bytes.Buffer
+	base        http.RoundTripper
+	status      int
+	formEncoded bool
+	body        bytes.Buffer
 }
 
 func captureTokenResponse(outbound *http.Client) (*http.Client, *tokenResponseTransport) {
@@ -214,12 +205,8 @@ func (t *tokenResponseTransport) RoundTrip(req *http.Request) (*http.Response, e
 	// Match x/oauth2's response formats, including when only the media type
 	// part of the header parses successfully.
 	mediaType, _, err := mime.ParseMediaType(res.Header.Get("Content-Type"))
-	if err == nil || errors.Is(err, mime.ErrInvalidMediaParameter) {
-		switch mediaType {
-		case "application/x-www-form-urlencoded", "text/plain":
-			return res, nil
-		}
-	}
+	t.formEncoded = (err == nil || errors.Is(err, mime.ErrInvalidMediaParameter)) &&
+		(mediaType == "application/x-www-form-urlencoded" || mediaType == "text/plain")
 	// Capture only the bytes x/oauth2 reads (bounded to 1 MiB), without
 	// changing its body, error handling, or close behavior.
 	res.Body = struct {
@@ -229,15 +216,34 @@ func (t *tokenResponseTransport) RoundTrip(req *http.Request) (*http.Response, e
 	return res, nil
 }
 
-// scopeWasDiscarded disambiguates nil from Extra: a present JSON scope,
-// including explicit null, must not be treated as unchanged.
-func (t *tokenResponseTransport) scopeWasDiscarded(token *oauth2.Token) bool {
-	if t.body.Len() == 0 || token.Extra("scope") != nil {
-		return false
+// grantedScopes reads the original field because x/oauth2's Extra does not
+// distinguish a missing scope from an empty form value or JSON null.
+// RFC 6749 permits omission when the scope is unchanged.
+func (t *tokenResponseTransport) grantedScopes(unchanged []string) ([]string, error) {
+	var raw string
+	if t.formEncoded {
+		fields, err := url.ParseQuery(t.body.String())
+		if err != nil {
+			return nil, ErrScopeNotAllowed
+		}
+		if !fields.Has("scope") {
+			return slices.Clone(unchanged), nil
+		}
+		raw = fields.Get("scope")
+	} else {
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(t.body.Bytes(), &fields); err != nil {
+			return nil, ErrScopeNotAllowed
+		}
+		scope, present := fields["scope"]
+		if !present {
+			return slices.Clone(unchanged), nil
+		}
+		if err := json.Unmarshal(scope, &raw); err != nil {
+			return nil, ErrScopeNotAllowed
+		}
 	}
-	var fields map[string]json.RawMessage
-	err := json.Unmarshal(t.body.Bytes(), &fields)
-	return err != nil || fields["scope"] != nil
+	return parseTokenScopes(raw)
 }
 
 func (p *Provider) flowConfig(scopes []string) *oauth2.Config {

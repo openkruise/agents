@@ -192,8 +192,8 @@ func (r *Refresher) refresh(ctx context.Context, key delegation.DelegationKey) (
 	if token == nil || token.AccessToken == "" || !strings.EqualFold(token.TokenType, "Bearer") {
 		return nil, fmt.Errorf("%w: invalid refresh token response", ErrOAuth2Unavailable)
 	}
-	scopes, err := TokenScopes(token, record.Scopes)
-	if err != nil || response.scopeWasDiscarded(token) || !slices.Equal(scopes, record.Scopes) {
+	scopes, err := response.grantedScopes(record.Scopes)
+	if err != nil || !slices.Equal(scopes, record.Scopes) {
 		return nil, fmt.Errorf("%w: refresh response did not preserve the previously granted scopes", ErrOAuth2Unavailable)
 	}
 

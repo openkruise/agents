@@ -17,10 +17,12 @@ limitations under the License.
 package credential
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -31,7 +33,6 @@ import (
 	"testing"
 	"time"
 
-	"golang.org/x/oauth2"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -66,9 +67,10 @@ var testKey = delegation.DelegationKey{
 type respondFunc func(f *refreshFixture, form url.Values) (int, map[string]any)
 
 type fixtureConfig struct {
-	// respond answers the token endpoint. Nil means a refresh is not expected,
-	// and a request fails the test.
-	respond respondFunc
+	// respond provides a JSON token response; formResponse provides a form
+	// response instead. If neither is set, a token request fails the test.
+	respond      respondFunc
+	formResponse string
 	// objects builds the cluster around the token endpoint URL. Nil means a
 	// Ready provider and its client secret.
 	objects func(tokenURL string) []client.Object
@@ -110,6 +112,13 @@ func newRefreshFixture(t *testing.T, cfg fixtureConfig) *refreshFixture {
 		f.mu.Lock()
 		f.forms = append(f.forms, r.PostForm)
 		f.mu.Unlock()
+		if cfg.formResponse != "" {
+			w.Header().Set("Content-Type", "application/x-www-form-urlencoded")
+			if _, err := io.WriteString(w, cfg.formResponse); err != nil {
+				t.Errorf("write token response: %v", err)
+			}
+			return
+		}
 		if cfg.respond == nil {
 			t.Errorf("the token endpoint was called, want no refresh")
 			w.WriteHeader(http.StatusInternalServerError)
@@ -245,6 +254,10 @@ func rejectedWith(status int, code string) respondFunc {
 
 func TestToken(t *testing.T) {
 	inEightHours := time.Now().Add(8 * time.Hour)
+	formTokens := url.Values{
+		"access_token": {newAccess}, "refresh_token": {newRefresh},
+		"token_type": {"Bearer"}, "expires_in": {"28800"},
+	}.Encode()
 	notReady := func(tokenURL string) []client.Object {
 		provider := readyProvider(tokenURL)
 		provider.Status.Conditions[0].Status = metav1.ConditionFalse
@@ -253,10 +266,11 @@ func TestToken(t *testing.T) {
 	noProvider := func(string) []client.Object { return []client.Object{usableSecret()} }
 
 	tests := []struct {
-		name    string
-		seed    *delegation.Delegation
-		objects func(string) []client.Object
-		respond respondFunc
+		name         string
+		seed         *delegation.Delegation
+		objects      func(string) []client.Object
+		respond      respondFunc
+		formResponse string
 
 		wantErr       error
 		wantErrText   string
@@ -410,6 +424,23 @@ func TestToken(t *testing.T) {
 			wantUntouched: true,
 		},
 		{
+			name:         "form response without scope preserves the grant",
+			seed:         activeDelegation(time.Minute, oldRefresh),
+			formResponse: formTokens,
+			wantCalls:    1,
+			wantReturned: newAccess,
+			wantStored: &delegation.Delegation{State: delegation.DelegationActive, AccessToken: newAccess,
+				RefreshToken: newRefresh, Scopes: []string{"gist", "repo"}, AccessTokenExpiresAt: inEightHours},
+		},
+		{
+			name:          "form response with empty scope is not an omission",
+			seed:          activeDelegation(time.Minute, oldRefresh),
+			formResponse:  formTokens + "&scope=",
+			wantCalls:     1,
+			wantErr:       ErrOAuth2Unavailable,
+			wantUntouched: true,
+		},
+		{
 			name:          "commas are not separators",
 			seed:          activeDelegation(time.Minute, oldRefresh),
 			respond:       refreshedWith(map[string]any{"scope": "repo,gist"}),
@@ -495,7 +526,7 @@ func TestToken(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			f := newRefreshFixture(t, fixtureConfig{respond: tt.respond, objects: tt.objects})
+			f := newRefreshFixture(t, fixtureConfig{respond: tt.respond, formResponse: tt.formResponse, objects: tt.objects})
 			var seeded *delegation.Delegation
 			if tt.seed != nil {
 				seeded = f.seed(t, tt.seed)
@@ -1118,21 +1149,21 @@ func TestTokenRefusesARedirectedTokenEndpoint(t *testing.T) {
 func TestTokenScopes(t *testing.T) {
 	tests := []struct {
 		name    string
-		extra   map[string]any
+		body    string
 		want    []string
 		wantErr error
 	}{
-		{name: "absent", want: []string{"read"}},
-		{name: "empty", extra: map[string]any{"scope": ""}, wantErr: ErrScopeNotAllowed},
-		{name: "space separated", extra: map[string]any{"scope": "write read read"}, want: []string{"read", "write"}},
-		{name: "comma is part of a single token", extra: map[string]any{"scope": "write,read"}, want: []string{"write,read"}},
-		{name: "stray separators", extra: map[string]any{"scope": " read  write "}, wantErr: ErrScopeNotAllowed},
-		{name: "not a string", extra: map[string]any{"scope": 42}, wantErr: ErrScopeNotAllowed},
+		{name: "absent", body: `{}`, want: []string{"read"}},
+		{name: "empty", body: `{"scope":""}`, wantErr: ErrScopeNotAllowed},
+		{name: "space separated", body: `{"scope":"write read read"}`, want: []string{"read", "write"}},
+		{name: "comma is part of a single token", body: `{"scope":"write,read"}`, want: []string{"write,read"}},
+		{name: "stray separators", body: `{"scope":" read  write "}`, wantErr: ErrScopeNotAllowed},
+		{name: "not a string", body: `{"scope":42}`, wantErr: ErrScopeNotAllowed},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			token := (&oauth2.Token{AccessToken: newAccess}).WithExtra(tt.extra)
-			got, err := TokenScopes(token, []string{"read"})
+			response := tokenResponseTransport{body: *bytes.NewBufferString(tt.body)}
+			got, err := response.grantedScopes([]string{"read"})
 			if !errors.Is(err, tt.wantErr) || !slices.Equal(got, tt.want) {
 				t.Errorf("got (%v, %v), want (%v, %v)", got, err, tt.want, tt.wantErr)
 			}
