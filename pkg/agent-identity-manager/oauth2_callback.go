@@ -44,14 +44,27 @@ func (s *resourceService) oauthCallback(w http.ResponseWriter, r *http.Request) 
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	reject := func(status int, reason string) {
+		// Log only fixed reasons, never callback parameters or underlying errors.
+		klog.InfoS("OAuth2 callback rejected", "requestID", id, "reason", reason, "httpStatus", status)
+		browserResult(w, status)
+	}
 	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", http.MethodGet)
-		browserResult(w, http.StatusMethodNotAllowed)
+		reject(http.StatusMethodNotAllowed, "method_not_allowed")
 		return
 	}
 	query, err := browserQuery(r, "code", "state", "error", "error_description", "error_uri", "iss")
-	if err != nil || !validCallbackQuery(query) || !query.Has("iss") || query.Has("error") {
-		browserResult(w, http.StatusBadRequest)
+	if err != nil || !validCallbackQuery(query) {
+		reject(http.StatusBadRequest, "invalid_query")
+		return
+	}
+	if !query.Has("iss") {
+		reject(http.StatusBadRequest, "missing_issuer")
+		return
+	}
+	if query.Has("error") {
+		reject(http.StatusBadRequest, "authorization_server_error")
 		return
 	}
 	digest := string(authzcode.State(query.Get("state")).Digest())
@@ -59,28 +72,28 @@ func (s *resourceService) oauthCallback(w http.ResponseWriter, r *http.Request) 
 	defer cancel()
 	key, err := s.sessions.ResolveStateDigest(ctx, digest)
 	if err != nil {
-		browserResult(w, http.StatusBadRequest)
+		reject(http.StatusBadRequest, "state_resolution_failed")
 		return
 	}
 	pending, err := s.sessions.Get(ctx, key)
 	if err != nil || pending.Status != delegation.StatusPending || pending.Expired(time.Now()) {
-		browserResult(w, http.StatusBadRequest)
+		reject(http.StatusBadRequest, "session_unavailable")
 		return
 	}
 	access, err := s.sessionAccess(ctx, pending)
 	if err != nil {
-		browserResult(w, http.StatusForbidden)
+		reject(http.StatusForbidden, "session_access_denied")
 		return
 	}
 	// The saved state selects the Provider; the response issuer must match that
 	// Provider before a code can be submitted to any token endpoint (RFC 9207).
 	if query.Get("iss") != access.provider.Issuer() {
-		browserResult(w, http.StatusBadRequest)
+		reject(http.StatusBadRequest, "issuer_mismatch")
 		return
 	}
 	claimed, err := s.sessions.BeginCallbackExchange(ctx, pending.Key, pending.Version, time.Now())
 	if err != nil {
-		browserResult(w, http.StatusBadRequest)
+		reject(http.StatusBadRequest, "session_claim_failed")
 		return
 	}
 	outcome := delegation.StatusFailed
