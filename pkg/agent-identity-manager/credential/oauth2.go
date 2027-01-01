@@ -36,8 +36,11 @@ import (
 	"github.com/openkruise/agents/pkg/identity/authzcode"
 )
 
+const maxTokenResponseSize = 1 << 20
+
 var ErrScopeNotAllowed = errors.New("credential: scope is not allowed")
 var ErrOAuth2Unavailable = errors.New("credential: OAuth2 server is unavailable")
+var errTokenResponseTooLarge = errors.New("OAuth2 token response exceeds size limit")
 
 // OAuth2Config identifies the client configuration without exposing its secret.
 func (p *Provider) OAuth2Config() (uid, fingerprint, callback string, err error) {
@@ -168,6 +171,8 @@ func codeExchangeFailure(err error) string {
 		return "dns_error"
 	case errors.As(err, &certErr):
 		return "tls_certificate_error"
+	case errors.Is(err, errTokenResponseTooLarge):
+		return "token_response_too_large"
 	case errors.Is(err, io.ErrUnexpectedEOF), errors.As(err, &requestErr):
 		return "transport_error"
 	default:
@@ -180,7 +185,7 @@ type tokenResponseTransport struct {
 	base        http.RoundTripper
 	status      int
 	formEncoded bool
-	body        bytes.Buffer
+	body        []byte
 }
 
 func captureTokenResponse(outbound *http.Client) (*http.Client, *tokenResponseTransport) {
@@ -199,20 +204,27 @@ func (t *tokenResponseTransport) RoundTrip(req *http.Request) (*http.Response, e
 		return res, err
 	}
 	t.status = res.StatusCode
-	if t.status < 200 || t.status >= 300 || res.Body == nil {
+	if res.Body == nil {
 		return res, nil
 	}
-	// Match x/oauth2's response formats, including when only the media type
-	// part of the header parses successfully.
-	mediaType, _, err := mime.ParseMediaType(res.Header.Get("Content-Type"))
-	t.formEncoded = (err == nil || errors.Is(err, mime.ErrInvalidMediaParameter)) &&
-		(mediaType == "application/x-www-form-urlencoded" || mediaType == "text/plain")
-	// Capture only the bytes x/oauth2 reads (bounded to 1 MiB), without
-	// changing its body, error handling, or close behavior.
-	res.Body = struct {
-		io.Reader
-		io.Closer
-	}{io.TeeReader(res.Body, &t.body), res.Body}
+	// x/oauth2 silently truncates at 1 MiB. Read one extra byte so its parser
+	// never mistakes a truncated response for a complete one.
+	body, readErr := io.ReadAll(io.LimitReader(res.Body, maxTokenResponseSize+1))
+	if err := errors.Join(readErr, res.Body.Close()); err != nil {
+		return nil, err
+	}
+	if len(body) > maxTokenResponseSize {
+		return nil, errTokenResponseTooLarge
+	}
+	res.Body = io.NopCloser(bytes.NewReader(body))
+	if t.status >= 200 && t.status < 300 {
+		// Match x/oauth2's response formats, including when only the media type
+		// part of the header parses successfully.
+		mediaType, _, err := mime.ParseMediaType(res.Header.Get("Content-Type"))
+		t.formEncoded = (err == nil || errors.Is(err, mime.ErrInvalidMediaParameter)) &&
+			(mediaType == "application/x-www-form-urlencoded" || mediaType == "text/plain")
+		t.body = body
+	}
 	return res, nil
 }
 
@@ -222,7 +234,7 @@ func (t *tokenResponseTransport) RoundTrip(req *http.Request) (*http.Response, e
 func (t *tokenResponseTransport) grantedScopes(unchanged []string) ([]string, error) {
 	var raw string
 	if t.formEncoded {
-		fields, err := url.ParseQuery(t.body.String())
+		fields, err := url.ParseQuery(string(t.body))
 		if err != nil {
 			return nil, ErrScopeNotAllowed
 		}
@@ -236,7 +248,7 @@ func (t *tokenResponseTransport) grantedScopes(unchanged []string) ([]string, er
 			return nil, ErrScopeNotAllowed
 		}
 	} else {
-		scope, err := jsonTokenScope(t.body.Bytes())
+		scope, err := jsonTokenScope(t.body)
 		if err != nil {
 			return nil, err
 		}

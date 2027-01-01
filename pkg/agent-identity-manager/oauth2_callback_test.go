@@ -52,6 +52,7 @@ func TestOAuth2CallbackCompletesDelegationForResourcePolling(t *testing.T) {
 	const nullScopeCode = "fixture-code-null-scope"
 	const emptyFormScopeCode = "fixture-code-empty-form-scope"
 	const repeatedJSONScopeCode = "fixture-code-repeated-json-scope"
+	const oversizedResponseCode = "fixture-code-oversized-response"
 	const firstIssuer = "https://consent-a.example/tenant"
 	const secondIssuer = "https://consent-b.example"
 	const firstAccess = "fixture-access-a"
@@ -117,6 +118,11 @@ func TestOAuth2CallbackCompletesDelegationForResourcePolling(t *testing.T) {
 			}
 		case repeatedJSONScopeCode:
 			if _, err := io.WriteString(w, `{"access_token":"must-not-be-returned","token_type":"Bearer","scope":null,"\u0073cope":"read:items"}`); err != nil {
+				t.Errorf("write token response: %v", err)
+			}
+		case oversizedResponseCode:
+			w.Header().Set("Content-Type", "application/x-www-form-urlencoded")
+			if _, err := io.WriteString(w, "access_token=must-not-be-returned&token_type=Bearer&extension="+strings.Repeat("x", 1<<20)); err != nil {
 				t.Errorf("write token response: %v", err)
 			}
 		default:
@@ -292,7 +298,7 @@ func TestOAuth2CallbackCompletesDelegationForResourcePolling(t *testing.T) {
 		t.Fatal("completed delegation did not yield the requested credential")
 	}
 	// A different provider cannot use the first delegation, even with the same scopes.
-	failedCodes := []string{rejectedCode, expandedCode, nullScopeCode, emptyFormScopeCode, repeatedJSONScopeCode}
+	failedCodes := []string{rejectedCode, expandedCode, nullScopeCode, emptyFormScopeCode, repeatedJSONScopeCode, oversizedResponseCode}
 	for i, code := range failedCodes {
 		secondChallenge.Store(otherLink.Query().Get("code_challenge"))
 		badAddress := callback + "?" + callbackQuery(otherLink, code, secondIssuer).Encode()

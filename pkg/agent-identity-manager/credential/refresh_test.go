@@ -17,7 +17,6 @@ limitations under the License.
 package credential
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -258,6 +257,8 @@ func TestToken(t *testing.T) {
 		"access_token": {newAccess}, "refresh_token": {newRefresh},
 		"token_type": {"Bearer"}, "expires_in": {"28800"},
 	}.Encode()
+	formPrefix := formTokens + "&extension="
+	formAtLimit := formPrefix + strings.Repeat("x", (1<<20)-len(formPrefix))
 	notReady := func(tokenURL string) []client.Object {
 		provider := readyProvider(tokenURL)
 		provider.Status.Conditions[0].Status = metav1.ConditionFalse
@@ -431,6 +432,23 @@ func TestToken(t *testing.T) {
 			wantReturned: newAccess,
 			wantStored: &delegation.Delegation{State: delegation.DelegationActive, AccessToken: newAccess,
 				RefreshToken: newRefresh, Scopes: []string{"gist", "repo"}, AccessTokenExpiresAt: inEightHours},
+		},
+		{
+			name:         "form response at the size limit preserves the grant",
+			seed:         activeDelegation(time.Minute, oldRefresh),
+			formResponse: formAtLimit,
+			wantCalls:    1,
+			wantReturned: newAccess,
+			wantStored: &delegation.Delegation{State: delegation.DelegationActive, AccessToken: newAccess,
+				RefreshToken: newRefresh, Scopes: []string{"gist", "repo"}, AccessTokenExpiresAt: inEightHours},
+		},
+		{
+			name:          "form response above the size limit leaves the delegation unchanged",
+			seed:          activeDelegation(time.Minute, oldRefresh),
+			formResponse:  formAtLimit + "x",
+			wantCalls:     1,
+			wantErr:       ErrOAuth2Unavailable,
+			wantUntouched: true,
 		},
 		{
 			name:          "form response with empty scope is not an omission",
@@ -1170,7 +1188,7 @@ func TestTokenScopes(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			response := tokenResponseTransport{body: *bytes.NewBufferString(tt.body)}
+			response := tokenResponseTransport{body: []byte(tt.body)}
 			got, err := response.grantedScopes([]string{"read"})
 			if !errors.Is(err, tt.wantErr) || !slices.Equal(got, tt.want) {
 				t.Errorf("got (%v, %v), want (%v, %v)", got, err, tt.want, tt.wantErr)
