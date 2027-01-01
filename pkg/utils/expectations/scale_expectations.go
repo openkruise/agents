@@ -131,13 +131,17 @@ func (r *realScaleExpectations) SatisfiedExpectations(controllerKey string) (boo
 		return true, 0, nil
 	}
 
+	pending := make(map[ScaleAction][]string)
 	for a, s := range expectations.objsCache {
 		if s.Len() > 0 {
-			if expectations.firstUnsatisfiedTimestamp.IsZero() {
-				expectations.firstUnsatisfiedTimestamp = time.Now()
-			}
-			return false, time.Since(expectations.firstUnsatisfiedTimestamp), map[ScaleAction][]string{a: s.List()}
+			pending[a] = s.List()
 		}
+	}
+	if len(pending) > 0 {
+		if expectations.firstUnsatisfiedTimestamp.IsZero() {
+			expectations.firstUnsatisfiedTimestamp = time.Now()
+		}
+		return false, time.Since(expectations.firstUnsatisfiedTimestamp), pending
 	}
 
 	delete(r.controllerCache, controllerKey)
