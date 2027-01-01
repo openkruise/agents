@@ -222,11 +222,15 @@ func (r *Refresher) refresh(ctx context.Context, key delegation.DelegationKey) (
 // it. If the record is gone it was withdrawn, and a refresh must not bring it
 // back, which is why the retry below can only update and never create. If it
 // is Active and usable, the other writer - a callback, or another replica - is
-// at least as current, and its record wins. Otherwise it is
-// NeedsReauthorization, written by a refresh that lost to this one. With
-// refresh token rotation, the replica that
-// refreshed second was refused and marked the delegation, while this refresh
-// holds the working replacement. That replacement is written over it.
+// at least as current, and its record wins. If it is Active but still needs a
+// refresh, return the conflict rather than overwrite it. Storage key rotation
+// during OAuth2 refresh is outside this release's scope: re-sealing alone can
+// cause this conflict without changing the stored tokens.
+//
+// A NeedsReauthorization record can be written by a refresh that lost to this
+// one. With refresh token rotation, the replica that refreshed second was
+// refused and marked the delegation, while this refresh holds the working
+// replacement. That replacement is written over it.
 func (r *Refresher) storeRefreshed(ctx context.Context,
 	refreshed *delegation.Delegation) (*delegation.Delegation, error) {
 	err := r.store.Put(ctx, refreshed)
