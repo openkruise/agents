@@ -103,14 +103,14 @@ var (
 
 // SessionKey addresses one authorization round trip.
 //
-// Section 6.4 stores only the digest of the state and looks a session up by it,
-// so the digest is the key. The raw state never reaches storage, which is what
-// stops a reader of the store completing a flow they merely observed.
+// A callback looks a session up by its state digest to recover the pending slot.
 type SessionKey struct {
 	// Namespace the session belongs to.
 	Namespace string
 	// StateDigest is the stored form of the state the provider echoes back.
 	StateDigest string
+	// Slot addresses an encrypted record independently of the current state.
+	Slot string
 }
 
 // Session is the in-flight half of a delegation.
@@ -133,7 +133,6 @@ type Session struct {
 	// The address this session will produce a delegation for, restored from
 	// here on callback and never taken from the request.
 	AgentIdentity string
-	SandboxName   string
 	SandboxUID    string
 
 	// UserIssuer and UserSubject are the verified user identity, read from the
@@ -145,6 +144,17 @@ type Session struct {
 	UserSubject string
 
 	CredentialProvider string
+	AgentIdentityUID   string
+	ProviderUID        string
+	ProviderConfig     string
+	PrincipalID        string `json:"-"`
+	AuthorizationURL   string `json:"-"`
+	DirectCallback     bool   `json:"-"`
+	LaunchURL          string `json:"-"`
+	LaunchDigest       string `json:"-"`
+	BrowserDigest      string `json:"-"`
+	LoginNonce         string `json:"-"`
+	ParentLaunch       string `json:"-"`
 
 	// Scopes requested for this round trip. A delegation may not end up with
 	// more than these.
@@ -228,9 +238,10 @@ type Delegation struct {
 	AccessToken  string `json:"-"`
 	RefreshToken string `json:"-"`
 
-	// ExternalAccountID identifies the user at the provider. Sealed because it
-	// is a user identifier, and section 8.2 lists it alongside the tokens.
-	ExternalAccountID string `json:"-"`
+	AgentIdentityUID string
+	ProviderUID      string
+	ProviderConfig   string
+	TokenType        string
 
 	// Scopes actually granted, which may be narrower than those requested.
 	Scopes []string
@@ -256,47 +267,6 @@ func (d Delegation) String() string {
 // Session.GoString.
 func (d Delegation) GoString() string {
 	return "delegation.Delegation(" + d.String() + ")"
-}
-
-// SessionStore holds authorization sessions.
-//
-// The atomicity of BeginExchange is the reason this is an interface rather than
-// a map: a second backend may keep sessions anywhere, but it must make that one
-// transition indivisible or a replayed callback redeems the code twice.
-type SessionStore interface {
-	// Create stores a new Pending session. It fails with ErrConflict if a
-	// session already exists at that address, so a repeated state cannot
-	// silently overwrite one already in flight.
-	Create(ctx context.Context, session *Session) error
-
-	// Get returns the session at key, or ErrNotFound.
-	Get(ctx context.Context, key SessionKey) (*Session, error)
-
-	// BeginExchange atomically moves a Pending session to Exchanging and
-	// returns it as it now stands.
-	//
-	// It returns ErrNotPending when the session was already claimed,
-	// ErrNotFound once it has finished (Finish deletes it), and ErrExpired when
-	// its window closed. Expiry is reported before the status so a late
-	// callback carrying a correct state learns nothing about whether that
-	// state was ever pending.
-	//
-	// This is the single-use enforcement point: a caller may contact the
-	// provider's token endpoint only after this returns nil.
-	BeginExchange(ctx context.Context, key SessionKey, now time.Time) (*Session, error)
-
-	// Finish ends a session being exchanged, with outcome Completed or Failed;
-	// nothing else is accepted. The session is deleted, conditioned on the
-	// Version the caller holds, which must be the one BeginExchange returned:
-	// a stale copy gets ErrConflict and removes nothing. Nothing reads a
-	// finished session, so its outcome is reported back on session.Status
-	// rather than stored.
-	Finish(ctx context.Context, session *Session, status SessionStatus) error
-
-	// Delete removes a session. Absence is not an error, because a caller
-	// cleaning up after a failure should not have to care whether something
-	// else got there first.
-	Delete(ctx context.Context, key SessionKey) error
 }
 
 // DelegationStore holds standing user authorizations.

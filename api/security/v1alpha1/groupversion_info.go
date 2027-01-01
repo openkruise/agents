@@ -16,7 +16,7 @@ limitations under the License.
 
 // Package v1alpha1 contains API Schema definitions for the security v1alpha1
 // API group. These resources declare the identities, trusted issuers and
-// authorization rules the agent identity provider evaluates; they are separate
+// authorization rules the Agent Identity Manager evaluates; they are separate
 // from agents.kruise.io, which describes sandbox workloads.
 // +kubebuilder:object:generate=true
 // +groupName=security.agents.kruise.io

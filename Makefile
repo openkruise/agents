@@ -17,7 +17,7 @@ GATEWAY_SO_FILE ?= $(GATEWAY_PLUGIN_NAME).so
 CONTROLLER_IMG ?= agent-sandbox-controller:latest
 MANAGER_IMG ?= sandbox-manager:latest
 RUNTIME_IMG ?= agent-runtime:latest
-IDENTITY_PROVIDER_IMG ?= agent-identity-provider:latest
+IDENTITY_MANAGER_IMG ?= agent-identity-manager:latest
 GATEWAY_IMG ?= $(GATEWAY_PLUGIN_NAME):latest
 PLATFORMS ?= linux/amd64,linux/arm64
 
@@ -86,9 +86,9 @@ build: generate fmt vet manifests ## Build manager binary.
 build-okactl: ## Build okactl CLI binary.
 	go build -o bin/okactl ./cmd/okactl
 
-.PHONY: build-agent-identity-provider
-build-agent-identity-provider: ## Build agent-identity-provider binary.
-	go build -o bin/agent-identity-provider ./cmd/agent-identity-provider
+.PHONY: build-agent-identity-manager
+build-agent-identity-manager: ## Build agent-identity-manager binary.
+	go build -o bin/agent-identity-manager ./cmd/agent-identity-manager
 
 
 # TODO(user): To use a different vendor for e2e tests, modify the setup under 'tests/e2e'.
@@ -156,17 +156,17 @@ docker-buildx-manager: ## Build multi-platform docker image for sandbox-manager.
 docker-pushx-manager: ## Build and push multi-platform docker image for sandbox-manager.
 	docker buildx build --platform=$(PLATFORMS) -f dockerfiles/sandbox-manager.Dockerfile -t ${MANAGER_IMG} --push .
 
-.PHONY: docker-build-identity-provider
-docker-build-identity-provider: ## Build docker image for agent-identity-provider.
-	docker build -f dockerfiles/agent-identity-provider.Dockerfile -t ${IDENTITY_PROVIDER_IMG} .
+.PHONY: docker-build-identity-manager
+docker-build-identity-manager: ## Build docker image for agent-identity-manager.
+	docker build -f dockerfiles/agent-identity-manager.Dockerfile -t ${IDENTITY_MANAGER_IMG} .
 
-.PHONY: docker-buildx-identity-provider
-docker-buildx-identity-provider: ## Build multi-platform docker image for agent-identity-provider.
-	docker buildx build --platform=$(PLATFORMS) -f dockerfiles/agent-identity-provider.Dockerfile -t ${IDENTITY_PROVIDER_IMG} .
+.PHONY: docker-buildx-identity-manager
+docker-buildx-identity-manager: ## Build multi-platform docker image for agent-identity-manager.
+	docker buildx build --platform=$(PLATFORMS) -f dockerfiles/agent-identity-manager.Dockerfile -t ${IDENTITY_MANAGER_IMG} .
 
-.PHONY: docker-pushx-identity-provider
-docker-pushx-identity-provider: ## Build and push multi-platform docker image for agent-identity-provider.
-	docker buildx build --platform=$(PLATFORMS) -f dockerfiles/agent-identity-provider.Dockerfile -t ${IDENTITY_PROVIDER_IMG} --push .
+.PHONY: docker-pushx-identity-manager
+docker-pushx-identity-manager: ## Build and push multi-platform docker image for agent-identity-manager.
+	docker buildx build --platform=$(PLATFORMS) -f dockerfiles/agent-identity-manager.Dockerfile -t ${IDENTITY_MANAGER_IMG} --push .
 
 # RUNTIME_VERSION stamps the agent-runtime binary with the revision it was built
 # from (nearest agent-runtime tag + commit + dirty marker), falling back to the

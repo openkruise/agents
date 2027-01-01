@@ -19,7 +19,7 @@ spec:
   scope: Namespaced
   versions:
   - additionalPrinterColumns:
-    - jsonPath: .status.issuer
+    - jsonPath: .status.jwt.issuer
       name: Issuer
       type: string
     - jsonPath: .status.conditions[?(@.type=="Ready")].status
@@ -70,6 +70,15 @@ spec:
                     minItems: 1
                     type: array
                     x-kubernetes-list-type: set
+                  certificateAuthority:
+                    description: |-
+                      CertificateAuthority contains PEM-encoded CA certificates used to verify
+                      HTTPS connections to this issuer's discovery and JWKS endpoints. If
+                      omitted, the system trust store is used. When set, only the supplied CA
+                      certificates are trusted for these connections.
+                    maxLength: 32768
+                    minLength: 1
+                    type: string
                   discoveryUrl:
                     description: |-
                       DiscoveryURL is the OIDC discovery document of the issuer. It must be an
@@ -159,15 +168,23 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
-              issuer:
+              jwt:
                 description: |-
-                  Issuer is the issuer identifier read from the discovery document. It is
-                  resolved rather than configured, and an ID token must match it exactly.
-                type: string
-              jwksUri:
-                description: JWKSURI is the key set location read from the discovery
-                  document.
-                type: string
+                  JWT holds the discovery results for a JWT issuer. It is unset when
+                  discovery has not succeeded for the observed generation.
+                properties:
+                  issuer:
+                    description: |-
+                      Issuer records the issuer identifier from the OIDC discovery document.
+                      The verifier requires the ID token's iss claim to match it exactly.
+                    type: string
+                  jwksUri:
+                    description: |-
+                      JWKSURI records the jwks_uri URL from the OIDC discovery document.
+                      The verifier uses this URL to fetch the issuer's public signing keys
+                      and verify ID token signatures. This field stores only the URL.
+                    type: string
+                type: object
               observedGeneration:
                 description: |-
                   ObservedGeneration is the most recent generation observed by the

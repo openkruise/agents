@@ -1,0 +1,101 @@
+# Permissions for agent-identity-manager.
+#
+# Declared with the component rather than generated into controller-role,
+# because this process is a separate failure domain from
+# agent-sandbox-controller and must not inherit its permissions or lend it
+# these. Same approach as config/sandbox-manager/rbac.yaml.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: agent-identity-manager
+  labels:
+    component: agent-identity-manager
+    app.kubernetes.io/name: agent-identity-manager
+rules:
+  # Agent Token issuance watches only Pod metadata.
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+  # The AgentIdentity controller reads identities and the configs they
+  # reference, and writes only the identity's status.
+  - apiGroups: ["security.agents.kruise.io"]
+    resources: ["agentidentities", "agentauthenticationconfigs"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["security.agents.kruise.io"]
+    resources: ["agentidentities/status", "agentauthenticationconfigs/status"]
+    verbs: ["get", "update", "patch"]
+  # The CredentialProvider controller reads providers and writes only their
+  # status, where it records the derived callback URL.
+  - apiGroups: ["security.agents.kruise.io"]
+    resources: ["credentialproviders"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["security.agents.kruise.io"]
+    resources: ["credentialproviders/status"]
+    verbs: ["get", "update", "patch"]
+  # Reading the Secret a provider names as its client secret, and watching so
+  # that a provider blocked on a missing Secret recovers once it is created.
+  #
+  # Read only, and no value is ever copied out: the controller checks the key
+  # is present and non-empty, because a client secret must not reach status, an
+  # event or a log.
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "list", "watch"]
+  # Authorization reads role and binding specs; the reporting controllers
+  # write only the status subresources.
+  - apiGroups: ["security.agents.kruise.io"]
+    resources: ["agentroles", "agentrolebindings"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["security.agents.kruise.io"]
+    resources: ["agentroles/status", "agentrolebindings/status"]
+    verbs: ["patch"]
+  # Discovery decides whether the AgentIdentity CRD is installed before the
+  # controller registers itself.
+  - apiGroups: ["apiextensions.k8s.io"]
+    resources: ["customresourcedefinitions"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["create", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: agent-identity-manager
+  labels:
+    component: agent-identity-manager
+    app.kubernetes.io/name: agent-identity-manager
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: agent-identity-manager
+subjects:
+  - kind: ServiceAccount
+    name: agent-identity-manager
+    namespace: sandbox-system
+---
+# OAuth records are written in the provider's own namespace. Keep the root
+# encryption keys outside Kubernetes Secrets.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: agent-identity-credential-writer
+  namespace: sandbox-system
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create", "update", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: agent-identity-credential-writer
+  namespace: sandbox-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: agent-identity-credential-writer
+subjects:
+  - kind: ServiceAccount
+    name: agent-identity-manager
+    namespace: sandbox-system

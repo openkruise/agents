@@ -827,7 +827,7 @@ class ChartDriftTest(unittest.TestCase):
             "config/sandbox-controller config/sandbox-manager config/sandbox-gateway",
             "renamed from `config/manager/manager.yaml`",
             "a new component, not a drift",
-            "config/agent-identity-provider",
+            "config/agent-identity-manager",
             "obtain explicit confirmation before editing chart templates",
             "intentional deviation from source defaults",
             "did not change need no chart edit",

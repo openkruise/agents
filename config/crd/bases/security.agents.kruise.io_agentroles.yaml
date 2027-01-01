@@ -67,14 +67,9 @@ spec:
                   description: |-
                     AgentRoleRule permits a set of actions on a set of resources.
 
-                    A resource is either "*" or "<Kind>/<name>", and §5.4 pins each action to one
-                    kind: ExchangePrincipalToken acts on an AgentIdentity, GetResourceOAuth2Token
-                    on a CredentialProvider. Both are enforced below, so a rule that could never
-                    match anything is rejected at admission rather than silently granting nothing.
-
-                    A consequence worth knowing: one rule cannot list both actions, because they
-                    require different resource kinds and no resource satisfies both. Grant them
-                    as separate rules, which is also how §5.4's example is written.
+                    ExchangePrincipalToken has no separate resource target and must use ["*"].
+                    GetResourceOAuth2Token requires exact CredentialProvider names. These actions
+                    must be granted in separate rules because their resource requirements differ.
                   properties:
                     actions:
                       description: Actions permitted by this rule.
@@ -89,7 +84,8 @@ spec:
                       x-kubernetes-list-type: set
                     resources:
                       description: |-
-                        Resources the actions apply to, as "*" or "<Kind>/<name>".
+                        Resources must be ["*"] for exchange or exact "CredentialProvider/<name>"
+                        entries for credential access.
 
                         MaxLength is the 19-character "CredentialProvider/" prefix plus a
                         253-character name. The pattern rejects a bare name, an unknown kind and
@@ -98,7 +94,7 @@ spec:
                       items:
                         maxLength: 272
                         minLength: 1
-                        pattern: ^(\*|(AgentIdentity|CredentialProvider)/[a-z0-9]([-a-z0-9.]*[a-z0-9])?)$
+                        pattern: ^(\*|CredentialProvider/[a-z0-9]([-a-z0-9.]*[a-z0-9])?)$
                         type: string
                       maxItems: 32
                       minItems: 1
@@ -112,9 +108,9 @@ spec:
                   - message: GetResourceOAuth2Token resources must be CredentialProvider/<name>
                     rule: '!(''GetResourceOAuth2Token'' in self.actions) || self.resources.all(x,
                       x.startsWith(''CredentialProvider/''))'
-                  - message: ExchangePrincipalToken resources must be * or AgentIdentity/<name>
-                    rule: '!(''ExchangePrincipalToken'' in self.actions) || self.resources.all(x,
-                      x == ''*'' || x.startsWith(''AgentIdentity/''))'
+                  - message: ExchangePrincipalToken resources must contain only *
+                    rule: '!(''ExchangePrincipalToken'' in self.actions) || (size(self.resources)
+                      == 1 && self.resources[0] == ''*'')'
                 maxItems: 64
                 minItems: 1
                 type: array

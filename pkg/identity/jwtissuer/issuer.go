@@ -28,15 +28,20 @@ import (
 	"crypto/rsa"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/url"
+	"strings"
 	"time"
 
 	jose "github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/jwt"
+	"github.com/google/uuid"
+	"k8s.io/apimachinery/pkg/util/validation"
 
 	"github.com/openkruise/agents/pkg/identity/aead"
+	"github.com/openkruise/agents/pkg/identity/identityapi"
 )
 
 // DefaultTokenLifetime is the validity stamped on a traffic access token when
@@ -72,9 +77,9 @@ const (
 	AgentTokenType = "agent"
 
 	// AgentTokenAudience is the aud claim on an agent token. The identity
-	// provider is the only intended consumer: a sandbox presents this token to
+	// manager is the only intended consumer: a sandbox presents this token to
 	// exchange it for a principal token, and nothing else should accept it.
-	AgentTokenAudience = "agent-identity-provider"
+	AgentTokenAudience = "agent-identity-manager"
 
 	// PrincipalTokenType is the token_type claim on a principal token. It is
 	// what stops a principal token being presented where an agent token is
@@ -100,19 +105,6 @@ type SigningKey struct {
 	PrivateKey crypto.Signer
 }
 
-// VerificationKey is a public key published in the JWKS but no longer used for
-// signing. Retaining the previous key here is what makes rotation safe.
-//
-// As the gateway behaves today it snapshots the JWKS once at startup and never
-// refetches, so a new key must be published and rolled out before it signs
-// anything. If the verifier gains a refresh, retention stops being the only
-// thing preventing a fleet of 401s and becomes a window for verifiers that have
-// not refreshed yet. Retaining the previous key is correct under both.
-type VerificationKey struct {
-	KeyID     string
-	PublicKey crypto.PublicKey
-}
-
 // SandboxBinding identifies the sandbox a token is minted for. The gateway
 // compares these against the route it selected, so a token for one sandbox
 // cannot be replayed against another.
@@ -120,9 +112,7 @@ type VerificationKey struct {
 // Tokens carry no jti. They are short-lived bearer tokens bound to a single
 // sandbox, and a jti would only be useful alongside a revocation store that
 // nothing here maintains. The trade is that a leaked token stays valid for the
-// rest of its lifetime; shortening the lifetime is the lever, or rotating the
-// signing key and dropping the retained one to invalidate every outstanding
-// token at once.
+// rest of its lifetime. Shorter lifetimes limit that exposure.
 type SandboxBinding struct {
 	SandboxID  string
 	SandboxUID string
@@ -144,10 +134,8 @@ type Issuer struct {
 	// and must not thereby be able to read the user identity inside it.
 	userInfoKeys *aead.Keyring
 
-	active   SigningKey
-	retained []VerificationKey
-
-	now func() time.Time
+	active SigningKey
+	now    func() time.Time
 }
 
 // Option adjusts an Issuer at construction time.
@@ -175,13 +163,6 @@ func WithPrincipalTokenLifetime(lifetime time.Duration) Option {
 // publish that identity to every holder of the token.
 func WithUserInfoKeyring(keyring *aead.Keyring) Option {
 	return func(i *Issuer) { i.userInfoKeys = keyring }
-}
-
-// WithRetainedKeys publishes additional public keys that are no longer used for
-// signing. Use this during a rotation overlap window so verifiers holding an
-// older JWKS snapshot still accept tokens signed by the previous key.
-func WithRetainedKeys(keys ...VerificationKey) Option {
-	return func(i *Issuer) { i.retained = append(i.retained, keys...) }
 }
 
 // withClock overrides the time source. Tests use it to mint tokens outside the
@@ -229,27 +210,7 @@ func New(issuerURL string, active SigningKey, opts ...Option) (*Issuer, error) {
 		// exp equals its iat.
 		return nil, fmt.Errorf("principal token lifetime must be positive")
 	}
-	if err := issuer.validateRetainedKeys(); err != nil {
-		return nil, err
-	}
 	return issuer, nil
-}
-
-func (i *Issuer) validateRetainedKeys() error {
-	seen := map[string]struct{}{i.active.KeyID: {}}
-	for _, key := range i.retained {
-		if key.KeyID == "" {
-			return fmt.Errorf("retained key ID must not be empty")
-		}
-		if _, exists := seen[key.KeyID]; exists {
-			return fmt.Errorf("duplicate key ID %q", key.KeyID)
-		}
-		if _, err := signatureAlgorithmFor(key.PublicKey); err != nil {
-			return fmt.Errorf("retained key %q: %w", key.KeyID, err)
-		}
-		seen[key.KeyID] = struct{}{}
-	}
-	return nil
 }
 
 // IssueTrafficAccessToken mints a token binding subject to a single sandbox and
@@ -302,15 +263,12 @@ func (i *Issuer) IssueTrafficAccessToken(subject string, binding SandboxBinding,
 
 // AgentBinding identifies the workload an agent token is minted for.
 //
-// Every field is read by the control plane from the Sandbox and its
-// AgentIdentity. None of it may come from the body of an issuance request: a
-// caller that could name its own namespace or agent identity could mint a token
-// for an agent it does not run.
+// The authenticated control plane supplies the AgentIdentity reference and
+// the Sandbox UID, which the issuer checks against the Pod owner.
 type AgentBinding struct {
 	Namespace         string
 	AgentIdentityName string
-	// SandboxUID identifies the workload rather than the sandbox name, because a
-	// name can be reused and a UID cannot.
+	// SandboxUID is carried through for legacy Agent Tokens and their sessions.
 	SandboxUID string
 }
 
@@ -371,6 +329,62 @@ func (i *Issuer) IssueAgentToken(binding AgentBinding, validity time.Duration) (
 	return rawJWT, expiry, nil
 }
 
+const agentSubjectPrefix = "spiffe://agentidentity.openkruise.io/ns/"
+
+type agentAccessClaims struct {
+	jwt.Claims
+	TokenType string `json:"tokenType"`
+	TokenID   string `json:"tokenId"`
+	SandboxID string `json:"sandboxId"`
+}
+
+// IssueControlPlaneAgentToken mints an access token after the caller has checked
+// the AgentIdentity and the Pod's Sandbox owner.
+func (i *Issuer) IssueControlPlaneAgentToken(request identityapi.IssueAgentTokenRequest) (identityapi.IssueAgentTokenResponse, error) {
+	var result identityapi.IssueAgentTokenResponse
+	issuedAt := i.now().UTC().Truncate(time.Second)
+	expiry := issuedAt.Add(i.lifetime)
+	access := agentAccessClaims{
+		Claims: jwt.Claims{
+			Issuer: i.issuerURL, Subject: agentSubjectPrefix + request.Agent.Namespace + "/agent/" + request.Agent.AgentName + "/sandbox/" + request.Sandbox.SandboxName,
+			Audience: jwt.Audience{AgentTokenAudience}, IssuedAt: jwt.NewNumericDate(issuedAt),
+			NotBefore: jwt.NewNumericDate(issuedAt), Expiry: jwt.NewNumericDate(expiry),
+		},
+		TokenType: identityapi.AgentTokenType,
+		TokenID:   "agent_" + uuid.NewString(),
+		SandboxID: request.Sandbox.SandboxID,
+	}
+	if _, err := access.agentReference(); err != nil {
+		return result, err
+	}
+	signer, err := i.newSigner()
+	if err != nil {
+		return result, err
+	}
+	accessJWT, err := jwt.Signed(signer).Claims(access).Serialize()
+	if err != nil {
+		return result, fmt.Errorf("sign agent access token: %w", err)
+	}
+	return identityapi.IssueAgentTokenResponse{
+		AccessToken: identityapi.Sensitive(accessJWT), AccessTokenExpiration: expiry,
+	}, nil
+}
+
+func (claims agentAccessClaims) agentReference() (identityapi.AgentReference, error) {
+	path, ok := strings.CutPrefix(claims.Subject, agentSubjectPrefix)
+	parts := strings.Split(path, "/")
+	if !ok || len(parts) != 5 || parts[1] != "agent" || parts[3] != "sandbox" ||
+		len(validation.IsDNS1123Label(parts[0])) != 0 ||
+		len(validation.IsDNS1123Subdomain(parts[2])) != 0 ||
+		len(validation.IsDNS1123Subdomain(parts[4])) != 0 {
+		return identityapi.AgentReference{}, errors.New("invalid agent token subject")
+	}
+	if claims.TokenType != identityapi.AgentTokenType || !strings.HasPrefix(claims.TokenID, "agent_") || claims.SandboxID == "" {
+		return identityapi.AgentReference{}, errors.New("invalid agent token workload binding")
+	}
+	return identityapi.AgentReference{Namespace: parts[0], AgentName: parts[2]}, nil
+}
+
 // AgentTokenClaims carries the workload identity the control plane derived.
 // Claim names follow the proposal rather than the camelCase the traffic access
 // token uses, because this token has a different consumer.
@@ -411,71 +425,34 @@ var agentTokenSignatureAlgorithms = []jose.SignatureAlgorithm{
 	jose.RS256, jose.ES256, jose.ES384, jose.ES512, jose.EdDSA,
 }
 
-// VerifyAgentToken verifies a raw agent token against this issuer's own active
-// and retained keys and returns its claims.
+// VerifyAgentToken verifies a raw agent token against this issuer's signing
+// public key and returns its claims.
 //
 // Unlike oidc.Verifier, which checks a traffic access token against a JWKS
-// snapshot fetched from a separate issuer, this checks a token against the
-// very keys this process signs with: the identity provider is both the
+// snapshot fetched from a separate issuer, this uses the public half of the
+// key this process signs with: the identity provider is both the
 // issuer and the only intended verifier of an agent token, per
 // AgentTokenAudience, so no network fetch is involved.
 func (i *Issuer) VerifyAgentToken(rawJWT string) (*AgentTokenClaims, error) {
-	if rawJWT == "" {
-		return nil, fmt.Errorf("agent token must not be empty")
-	}
-	if len(rawJWT) > maxAgentTokenSize {
-		return nil, fmt.Errorf("agent token exceeds maximum size of %d bytes", maxAgentTokenSize)
-	}
-
-	keySet, err := i.PublicKeySet()
-	if err != nil {
-		return nil, fmt.Errorf("build key set: %w", err)
-	}
-
-	token, err := jwt.ParseSigned(rawJWT, agentTokenSignatureAlgorithms)
-	if err != nil {
-		return nil, fmt.Errorf("parse agent token: %w", err)
-	}
-	header := token.Headers[0]
-	if header.KeyID == "" {
-		return nil, fmt.Errorf("agent token header must contain a kid")
-	}
-	key, ok := publicKeyByID(keySet, header.KeyID)
-	if !ok {
-		return nil, fmt.Errorf("agent token references unknown kid %q", header.KeyID)
-	}
-	if key.Algorithm != "" && key.Algorithm != header.Algorithm {
-		return nil, fmt.Errorf("agent token algorithm %q does not match key algorithm %q",
-			header.Algorithm, key.Algorithm)
-	}
-
 	claims := &AgentTokenClaims{}
-	if err := token.Claims(key.Key, claims); err != nil {
-		return nil, fmt.Errorf("verify agent token signature and decode claims: %w", err)
+	var access agentAccessClaims
+	if err := i.verifyOwnToken(rawJWT, AgentTokenType, claims, &access); err != nil {
+		return nil, err
 	}
-
-	if claims.Expiry == nil {
-		return nil, fmt.Errorf("agent token is missing exp claim")
+	if err := i.validateOwnClaims(claims.Claims, AgentTokenType, AgentTokenAudience); err != nil {
+		return nil, err
 	}
-	if claims.IssuedAt == nil {
-		return nil, fmt.Errorf("agent token is missing iat claim")
+	if access.TokenType != "" {
+		agent, err := access.agentReference()
+		if err != nil {
+			return nil, err
+		}
+		claims.TokenType = access.TokenType
+		claims.Namespace = agent.Namespace
+		claims.AgentIdentityName = agent.AgentName
+		return claims, nil
 	}
-	if claims.NotBefore == nil {
-		return nil, fmt.Errorf("agent token is missing nbf claim")
-	}
-	if claims.Issuer != i.issuerURL {
-		return nil, fmt.Errorf("agent token issuer %q does not match expected issuer %q",
-			claims.Issuer, i.issuerURL)
-	}
-	if !audienceContains(claims.Audience, AgentTokenAudience) {
-		return nil, fmt.Errorf("agent token audience %v does not contain %q",
-			claims.Audience, AgentTokenAudience)
-	}
-	if err := claims.Claims.ValidateWithLeeway(
-		jwt.Expected{Issuer: i.issuerURL, Time: i.now()}, agentTokenClockSkew); err != nil {
-		return nil, fmt.Errorf("validate agent token claims: %w", err)
-	}
-
+	// Legacy access tokens can still be exchanged until they expire.
 	if claims.TokenType != AgentTokenType {
 		return nil, fmt.Errorf("agent token token_type is %q, want %q", claims.TokenType, AgentTokenType)
 	}
@@ -488,18 +465,62 @@ func (i *Issuer) VerifyAgentToken(rawJWT string) (*AgentTokenClaims, error) {
 	if claims.SandboxUID == "" {
 		return nil, fmt.Errorf("agent token is missing sandbox_uid")
 	}
-
 	return claims, nil
 }
 
-// publicKeyByID finds a key in a key set by its kid.
-func publicKeyByID(keySet jose.JSONWebKeySet, kid string) (jose.JSONWebKey, bool) {
-	for _, key := range keySet.Keys {
-		if key.KeyID == kid {
-			return key, true
-		}
+func (i *Issuer) verifyOwnToken(rawJWT, kind string, claims ...any) error {
+	if rawJWT == "" {
+		return fmt.Errorf("%s token must not be empty", kind)
 	}
-	return jose.JSONWebKey{}, false
+	if len(rawJWT) > maxAgentTokenSize {
+		return fmt.Errorf("%s token exceeds maximum size of %d bytes", kind, maxAgentTokenSize)
+	}
+
+	key, err := i.signingPublicJWK()
+	if err != nil {
+		return fmt.Errorf("build signing public key: %w", err)
+	}
+	token, err := jwt.ParseSigned(rawJWT, agentTokenSignatureAlgorithms)
+	if err != nil {
+		return fmt.Errorf("parse %s token: %w", kind, err)
+	}
+	header := token.Headers[0]
+	if header.KeyID == "" {
+		return fmt.Errorf("%s token header must contain a kid", kind)
+	}
+	if header.KeyID != key.KeyID {
+		return fmt.Errorf("%s token references unknown kid", kind)
+	}
+	if key.Algorithm != header.Algorithm {
+		return fmt.Errorf("%s token algorithm does not match key algorithm", kind)
+	}
+	if err := token.Claims(key.Key, claims...); err != nil {
+		return fmt.Errorf("verify %s token signature and decode claims: %w", kind, err)
+	}
+	return nil
+}
+
+func (i *Issuer) validateOwnClaims(claims jwt.Claims, kind, audience string) error {
+	if claims.Expiry == nil {
+		return fmt.Errorf("%s token is missing exp claim", kind)
+	}
+	if claims.IssuedAt == nil {
+		return fmt.Errorf("%s token is missing iat claim", kind)
+	}
+	if claims.NotBefore == nil {
+		return fmt.Errorf("%s token is missing nbf claim", kind)
+	}
+	if claims.Issuer != i.issuerURL {
+		return fmt.Errorf("%s token issuer does not match expected issuer", kind)
+	}
+	if !audienceContains(claims.Audience, audience) {
+		return fmt.Errorf("%s token audience does not contain %q", kind, audience)
+	}
+	if err := claims.ValidateWithLeeway(
+		jwt.Expected{Issuer: i.issuerURL, Time: i.now()}, agentTokenClockSkew); err != nil {
+		return fmt.Errorf("validate %s token claims: %w", kind, err)
+	}
+	return nil
 }
 
 // audienceContains reports whether an aud claim names want.
@@ -580,9 +601,6 @@ func (i *Issuer) IssuePrincipalToken(binding PrincipalBinding,
 	}
 	if binding.Agent.AgentIdentityName == "" {
 		return "", time.Time{}, fmt.Errorf("agent identity name must not be empty")
-	}
-	if binding.Agent.SandboxUID == "" {
-		return "", time.Time{}, fmt.Errorf("sandbox UID must not be empty")
 	}
 	if binding.IDToken == "" {
 		return "", time.Time{}, fmt.Errorf("verified ID token must not be empty")
@@ -667,6 +685,55 @@ func (i *Issuer) IssuePrincipalToken(binding PrincipalBinding,
 	return rawJWT, expiry, nil
 }
 
+// VerifiedPrincipal carries only the identity needed to authorize a credential request.
+type VerifiedPrincipal struct {
+	ID          string
+	ExpiresAt   time.Time
+	UserIssuer  string
+	UserSubject string
+	Agent       AgentBinding
+}
+
+// VerifyPrincipalToken verifies the envelope before opening its userinfo claim.
+// It does not reauthenticate the ID token: that happened before issuance.
+func (i *Issuer) VerifyPrincipalToken(rawJWT string) (*VerifiedPrincipal, error) {
+	var claims principalTokenClaims
+	if err := i.verifyOwnToken(rawJWT, PrincipalTokenType, &claims); err != nil {
+		return nil, err
+	}
+	if err := i.validateOwnClaims(claims.Claims, PrincipalTokenType, PrincipalTokenAudience); err != nil {
+		return nil, err
+	}
+	if claims.TokenType != PrincipalTokenType || len(claims.Audience) != 1 ||
+		!isTokenIdentifier(claims.ID) || !isTokenIdentifier(claims.Subject) ||
+		!claims.Expiry.Time().After(claims.IssuedAt.Time()) || claims.Expiry.Time().Before(claims.NotBefore.Time()) {
+		return nil, fmt.Errorf("invalid principal token claims")
+	}
+	actor := claims.Actor
+	if actor.Namespace == "" || actor.AgentIdentityName == "" ||
+		actor.Subject != fmt.Sprintf("agent:%s:%s", actor.Namespace, actor.AgentIdentityName) {
+		return nil, fmt.Errorf("invalid principal token workload binding")
+	}
+	issuer, subject, idToken, err := OpenUserInfo(i.userInfoKeys, claims.UserInfo, claims.ID)
+	if err != nil {
+		return nil, err
+	}
+	if issuer == "" || subject == "" || checkIDTokenMatchesBinding(PrincipalBinding{
+		IDToken: idToken, Issuer: issuer, Subject: subject,
+	}) != nil {
+		return nil, fmt.Errorf("invalid principal token user binding")
+	}
+	return &VerifiedPrincipal{
+		ID: claims.ID, ExpiresAt: claims.Expiry.Time(), UserIssuer: issuer, UserSubject: subject,
+		Agent: AgentBinding{Namespace: actor.Namespace, AgentIdentityName: actor.AgentIdentityName, SandboxUID: actor.SandboxUID},
+	}, nil
+}
+
+func isTokenIdentifier(id string) bool {
+	decoded, err := base64.RawURLEncoding.Strict().DecodeString(id)
+	return err == nil && len(decoded) == 16
+}
+
 // principalTokenClaims carries the user the token speaks for and the agent
 // acting for them.
 type principalTokenClaims struct {
@@ -678,9 +745,7 @@ type principalTokenClaims struct {
 	UserInfo string `json:"userinfo"`
 	// Actor is the act claim from RFC 8693 section 4.1, which exists for
 	// exactly this shape: a token whose subject is one party while another
-	// party is acting. The RFC permits additional members, so the sandbox
-	// travels inside it rather than at the top level, where it would read as a
-	// property of the user.
+	// party is acting.
 	Actor actorClaim `json:"act"`
 }
 
@@ -691,7 +756,7 @@ type actorClaim struct {
 	// wherever it appears.
 	Namespace         string `json:"namespace"`
 	AgentIdentityName string `json:"agent_identity_name"`
-	SandboxUID        string `json:"sandbox_uid"`
+	SandboxUID        string `json:"sandbox_uid,omitempty"`
 }
 
 // userInfoContext is the first associated-data part every userinfo seal
@@ -864,35 +929,24 @@ type sandboxClaims struct {
 	SandboxUID string `json:"sandboxUid"`
 }
 
-// PublicKeySet returns the keys to publish at the JWKS endpoint: the active
-// signing key first, then any retained keys.
+// PublicKeySet returns the signing public key in JWKS format.
 func (i *Issuer) PublicKeySet() (jose.JSONWebKeySet, error) {
-	keys := make([]jose.JSONWebKey, 0, 1+len(i.retained))
-
-	activeKey, err := publicJWK(i.active.KeyID, i.active.PrivateKey.Public())
+	key, err := i.signingPublicJWK()
 	if err != nil {
 		return jose.JSONWebKeySet{}, err
 	}
-	keys = append(keys, activeKey)
-
-	for _, retained := range i.retained {
-		key, err := publicJWK(retained.KeyID, retained.PublicKey)
-		if err != nil {
-			return jose.JSONWebKeySet{}, err
-		}
-		keys = append(keys, key)
-	}
-	return jose.JSONWebKeySet{Keys: keys}, nil
+	return jose.JSONWebKeySet{Keys: []jose.JSONWebKey{key}}, nil
 }
 
-func publicJWK(keyID string, publicKey crypto.PublicKey) (jose.JSONWebKey, error) {
+func (i *Issuer) signingPublicJWK() (jose.JSONWebKey, error) {
+	publicKey := i.active.PrivateKey.Public()
 	algorithm, err := signatureAlgorithmFor(publicKey)
 	if err != nil {
-		return jose.JSONWebKey{}, fmt.Errorf("key %q: %w", keyID, err)
+		return jose.JSONWebKey{}, fmt.Errorf("key %q: %w", i.active.KeyID, err)
 	}
 	return jose.JSONWebKey{
 		Key:       publicKey,
-		KeyID:     keyID,
+		KeyID:     i.active.KeyID,
 		Use:       "sig",
 		Algorithm: string(algorithm),
 	}, nil

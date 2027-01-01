@@ -1,0 +1,47 @@
+# The address the issuer advertises as its own.
+#
+# The public issuer origin must be reachable from Agent applications and their
+# browsers when OAuth is enabled. Route that origin to this Service only.
+# Metrics and health are never published through either Service.
+apiVersion: v1
+kind: Service
+metadata:
+  name: agent-identity-manager
+  namespace: sandbox-system
+  labels:
+    component: agent-identity-manager
+    app.kubernetes.io/name: agent-identity-manager
+    app.kubernetes.io/managed-by: kustomize
+spec:
+  selector:
+    component: agent-identity-manager
+    app.kubernetes.io/name: agent-identity-manager
+  ports:
+    - name: issuer
+      port: 8443
+      protocol: TCP
+      # By name rather than number, so changing --issuer-bind-address and the
+      # containerPort together cannot leave the Service pointing at the old one.
+      targetPort: issuer
+---
+# Dedicated mTLS endpoint for workload token issuance. Never attach this
+# ClusterIP Service to the browser ingress or terminate mTLS in a public proxy.
+apiVersion: v1
+kind: Service
+metadata:
+  name: agent-identity-manager-control-plane
+  namespace: sandbox-system
+  labels:
+    component: agent-identity-manager
+    app.kubernetes.io/name: agent-identity-manager
+    app.kubernetes.io/managed-by: kustomize
+spec:
+  type: ClusterIP
+  selector:
+    component: agent-identity-manager
+    app.kubernetes.io/name: agent-identity-manager
+  ports:
+    - name: issuer-mtls
+      port: 9444
+      protocol: TCP
+      targetPort: issuer-mtls
