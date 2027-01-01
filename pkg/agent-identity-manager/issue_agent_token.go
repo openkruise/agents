@@ -151,9 +151,12 @@ func writeIssuingPodError(w http.ResponseWriter, err error) {
 	writeAgentTokenError(w, http.StatusServiceUnavailable, "ServiceUnavailable", "pod metadata unavailable")
 }
 
+// writeAgentTokenError reports only fixed error codes and messages, never request values or raw errors.
 func writeAgentTokenError(w http.ResponseWriter, status int, code, message string) {
+	id := w.Header().Get("X-Request-ID")
+	klog.InfoS("Agent token issuance rejected", "requestID", id, "httpStatus", status, "code", code, "reason", message)
 	writeJSONResponse(w, status, tokenapi.AgentTokenErrorResponse{
-		RequestID: w.Header().Get("X-Request-ID"), Code: code, Message: message,
+		RequestID: id, Code: code, Message: message,
 	})
 }
 

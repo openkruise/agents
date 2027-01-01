@@ -38,7 +38,7 @@ import (
 
 	securityv1alpha1 "github.com/openkruise/agents/api/security/v1alpha1"
 	"github.com/openkruise/agents/client"
-	"github.com/openkruise/agents/pkg/agent-identity-manager"
+	agentidentitymanager "github.com/openkruise/agents/pkg/agent-identity-manager"
 	"github.com/openkruise/agents/pkg/identity/aead"
 	"github.com/openkruise/agents/pkg/utils"
 )

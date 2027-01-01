@@ -168,39 +168,8 @@ func addIssuer(mgr ctrl.Manager, cfg IssuerConfig, publicKeys *jwksCache) (*jwti
 		return nil, fmt.Errorf("build issuer endpoints: %w", err)
 	}
 
-	if controlPlane || delegationEnabled {
-		objects := []client.Object{&securityv1alpha1.AgentIdentity{}}
-		if controlPlane {
-			objects = append(objects, issuingPodMetadata())
-		}
-		if delegationEnabled {
-			objects = append(objects, &securityv1alpha1.AgentRole{}, &securityv1alpha1.AgentAuthenticationConfig{},
-				&securityv1alpha1.CredentialProvider{}, &corev1.Secret{})
-		}
-		for _, obj := range objects {
-			if _, err := mgr.GetCache().GetInformer(context.Background(), obj); err != nil {
-				return nil, fmt.Errorf("register issuer informer for %T: %w", obj, err)
-			}
-		}
-		var ready atomic.Bool
-		if err := mgr.AddReadyzCheck("identity-cache", func(*http.Request) error {
-			if !ready.Load() {
-				return errors.New("identity cache is not synchronized")
-			}
-			return nil
-		}); err != nil {
-			return nil, err
-		}
-		if err := mgr.Add(perReplicaRunnable{RunnableFunc: func(ctx context.Context) error {
-			if mgr.GetCache().WaitForCacheSync(ctx) {
-				ready.Store(true)
-				<-ctx.Done()
-				ready.Store(false)
-			}
-			return nil
-		}}); err != nil {
-			return nil, err
-		}
+	if err := addIssuerCacheReadiness(mgr, controlPlane, delegationEnabled); err != nil {
+		return nil, err
 	}
 
 	var closeControlPlane func(error) error
@@ -230,6 +199,42 @@ func addIssuer(mgr ctrl.Manager, cfg IssuerConfig, publicKeys *jwksCache) (*jwti
 		"keyID", signingKey.KeyID, "bindAddress", cfg.BindAddress,
 		"exchangePrincipalToken", exchange != nil, "controlPlane", controlPlane)
 	return issuer, nil
+}
+
+func addIssuerCacheReadiness(mgr ctrl.Manager, controlPlane, delegationEnabled bool) error {
+	if !controlPlane && !delegationEnabled {
+		return nil
+	}
+	objects := []client.Object{&securityv1alpha1.AgentIdentity{}}
+	if controlPlane {
+		objects = append(objects, issuingPodMetadata())
+	}
+	if delegationEnabled {
+		objects = append(objects, &securityv1alpha1.AgentRole{}, &securityv1alpha1.AgentAuthenticationConfig{},
+			&securityv1alpha1.CredentialProvider{}, &corev1.Secret{})
+	}
+	for _, obj := range objects {
+		if _, err := mgr.GetCache().GetInformer(context.Background(), obj); err != nil {
+			return fmt.Errorf("register issuer informer for %T: %w", obj, err)
+		}
+	}
+	var ready atomic.Bool
+	if err := mgr.AddReadyzCheck("identity-cache", func(*http.Request) error {
+		if !ready.Load() {
+			return errors.New("identity cache is not synchronized")
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	return mgr.Add(perReplicaRunnable{RunnableFunc: func(ctx context.Context) error {
+		if mgr.GetCache().WaitForCacheSync(ctx) {
+			ready.Store(true)
+			<-ctx.Done()
+			ready.Store(false)
+		}
+		return nil
+	}})
 }
 
 func addIssuerListener(mgr ctrl.Manager, address, certFile, keyFile string, handler http.Handler, clientCAs *x509.CertPool) (func(error) error, error) {

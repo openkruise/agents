@@ -286,6 +286,8 @@ func writeResourceError(w http.ResponseWriter, err error) {
 	case errors.Is(err, errIDTokenRejected):
 		writeError(w, http.StatusUnauthorized, "identity is no longer active")
 	case errors.Is(err, errResourceDenied):
+		klog.InfoS("Resource token authorization rejected", "requestID", w.Header().Get("X-Request-ID"),
+			"httpStatus", http.StatusForbidden, "reason", "provider_access_denied")
 		writeError(w, http.StatusForbidden, "not permitted")
 	case errors.Is(err, credential.ErrScopeNotAllowed):
 		writeError(w, http.StatusBadRequest, "requested scope is not allowed")

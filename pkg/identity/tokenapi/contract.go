@@ -26,9 +26,9 @@ import (
 const (
 	IssueAgentTokenPath        = "/agent-tokens"
 	AgentTokenType             = "Agent"
-	ExchangePrincipalTokenPath = "/oauth2/exchange-principal-token"
-	GetResourceOAuth2TokenPath = "/oauth2/get-resource-oauth2-token"
-	AgentTokenFile             = "/var/opt/sandbox/agent-token"
+	ExchangePrincipalTokenPath = "/oauth2/exchange-principal-token"  // #nosec G101 -- HTTP route, not a credential
+	GetResourceOAuth2TokenPath = "/oauth2/get-resource-oauth2-token" // #nosec G101 -- HTTP route, not a credential
+	AgentTokenFile             = "/var/opt/sandbox/agent-token"      // #nosec G101 -- file path, not a credential
 )
 
 // Sensitive is serialized on the wire but never formatted as its value.
