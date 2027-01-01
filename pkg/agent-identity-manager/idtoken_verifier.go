@@ -213,11 +213,9 @@ func authConfigForIssuer(ctx context.Context, reader client.Reader, namespace st
 // isAuthConfigReady reports whether config's Ready condition describes its
 // current generation and is True.
 //
-// Mirrors alreadyResolved's generation checks in authconfig_controller.go: a
-// bare Ready=True is not enough, because a status write can lag the
-// generation it is supposed to describe, and a stale verdict says nothing
-// about whether the current spec - the one this request is about to trust -
-// is usable.
+// Mirrors the generation checks in alreadyResolved. A bare Ready=True is
+// not enough, because a status write can lag the generation it describes,
+// and a stale verdict says nothing about whether the current spec is usable.
 func isAuthConfigReady(config *securityv1alpha1.AgentAuthenticationConfig) bool {
 	if !config.DeletionTimestamp.IsZero() || config.Status.ObservedGeneration != config.Generation {
 		return false
