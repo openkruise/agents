@@ -533,8 +533,9 @@ When the persisted create opt-in `e2b.agents.kruise.io/return-sandbox-ip=true` i
 | running | Running | The ordinary running path satisfies the native Ready check. |
 | paused + `RunningResourceClaimedAndPaused` | Pausing | The spec requests pause and phase is still Running. |
 | paused + `NotRunningResourceClaimed`, phase=Resuming | Resuming | The controller is resuming the instance. |
-| Same reason, phase=Upgrading | Running | Native projection during an upgrade. Runtime health requires separate evidence. |
-| Same reason, other recognized phases | Paused | Includes the phase=Paused window. |
+| paused + `NotRunningResourceClaimed`, other recognized phases | Paused | Includes the phase=Paused window. |
+| provisioning + `UpgradingResourceClaimed` | Running | The instance is upgrading and temporarily unavailable. Runtime health requires separate evidence. |
+| paused + `UpgradingResourceClaimedAndPaused` | Paused | The instance is upgrading and is paused again afterwards. |
 | dead + `RunningResourceClaimedButNotReady` | Pending | Native phase is Running, but the instance is not yet Ready. |
 | dead + `ResourceTerminating` | Stopping | Termination observed. Reads hide the instance. |
 | dead + `ResourceFailed` | Failed | Failure observed. Reads hide the instance. |

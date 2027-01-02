@@ -1374,6 +1374,36 @@ func TestGetSandboxState(t *testing.T) {
 			expectedState:  sandboxstate.Paused,
 			expectedReason: "NotRunningResourceClaimed",
 		},
+		{
+			name: "Upgrading Sandbox claimed and not Paused",
+			sandbox: &agentsv1alpha1.Sandbox{
+				Status: agentsv1alpha1.SandboxStatus{
+					Phase: agentsv1alpha1.SandboxUpgrading,
+					Conditions: []metav1.Condition{
+						{
+							Type:   string(agentsv1alpha1.SandboxConditionReady),
+							Status: metav1.ConditionFalse,
+							Reason: agentsv1alpha1.SandboxReadyReasonUpgrading,
+						},
+					},
+				},
+			},
+			expectedState:  sandboxstate.Provisioning,
+			expectedReason: "UpgradingResourceClaimed",
+		},
+		{
+			name: "Upgrading Sandbox claimed and Paused",
+			sandbox: &agentsv1alpha1.Sandbox{
+				Spec: agentsv1alpha1.SandboxSpec{
+					Paused: true,
+				},
+				Status: agentsv1alpha1.SandboxStatus{
+					Phase: agentsv1alpha1.SandboxUpgrading,
+				},
+			},
+			expectedState:  sandboxstate.Paused,
+			expectedReason: "UpgradingResourceClaimedAndPaused",
+		},
 	}
 
 	for _, tt := range tests {
