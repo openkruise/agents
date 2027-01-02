@@ -23,6 +23,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/externalhook"
 	"github.com/openkruise/agents/pkg/identity"
 	"github.com/openkruise/agents/pkg/sandboxobservation"
 )
@@ -37,9 +38,10 @@ import (
 //   - The sandbox is not being deleted.
 //
 // On Update events, the predicate additionally short-circuits unrelated noise:
-// only mutations of the token-status annotation itself are treated as relevant,
-// because expiration-driven requeues are handled via RequeueAfter rather than
-// arbitrary status churn from the sandbox controller.
+// only mutations of the token-status annotation itself or transitions into a
+// serving or recoverable Running runtime are treated as relevant, because
+// expiration-driven requeues are handled via RequeueAfter rather than arbitrary
+// status churn from the sandbox controller.
 func needsRefreshPredicate() predicate.Predicate {
 	return predicate.Funcs{
 		CreateFunc: func(e event.CreateEvent) bool {
@@ -50,12 +52,16 @@ func needsRefreshPredicate() predicate.Predicate {
 				return false
 			}
 			// Re-enqueue when a serving runtime appears (no runtime -> serving
-			// runtime). While there is no serving runtime the reconciler defers
-			// refresh, so we must re-evaluate promptly on that edge rather than
-			// depend on the resume flow's annotation rewrite to wake us up; this
-			// keeps the refresh controller self-sufficient and guarantees an
-			// overdue token is refreshed as soon as a serving runtime exists.
+			// runtime) or when a resumed sandbox enters Running while runtime
+			// initialization is still pending. While there is no serving runtime
+			// the reconciler defers refresh, so we must re-evaluate on both
+			// edges rather than depend on Initialize's annotation rewrite to wake
+			// us up; this keeps the refresh controller self-sufficient and avoids
+			// stalling permanently if PodReady waits on a fresh security token.
 			if !hasServingRuntime(e.ObjectOld) && hasServingRuntime(e.ObjectNew) {
+				return true
+			}
+			if !canRecoverUninitRuntime(e.ObjectOld) && canRecoverUninitRuntime(e.ObjectNew) {
 				return true
 			}
 			oldRaw := tokenStatusAnnotation(e.ObjectOld)
@@ -119,6 +125,43 @@ func hasServingRuntime(obj client.Object) bool {
 	}
 	cond := sandboxobservation.Condition(&box.Status, string(agentsv1alpha1.RuntimeInitialized))
 	return cond == nil || cond.Status == metav1.ConditionTrue
+}
+
+// canRecoverUninitRuntime reports whether a Running sandbox whose
+// RuntimeInitialized condition is still non-True is eligible for bounded
+// fallback token refresh.
+//
+// On resume, markResumeSucceeded sets RuntimeInitialized=False(Pending) when
+// the Pod enters Running, and EnsureSandboxUpdated waits for aggregate PodReady
+// before running Initialize (which calls reinitSecurityToken). If a workload's
+// readiness probe depends on a valid security token, PodReady cannot turn True
+// until the token is refreshed, so deferring indefinitely on RuntimeInitialized
+// would reintroduce the readiness deadlock.
+//
+// External-webhook-armed sandboxes and terminal external-webhook rejections are
+// excluded: Initialize must obtain synchronous external webhook approval before
+// credentials may be delivered.
+func canRecoverUninitRuntime(obj client.Object) bool {
+	box, ok := obj.(*agentsv1alpha1.Sandbox)
+	if !ok || box == nil {
+		return false
+	}
+	if box.Status.Phase != agentsv1alpha1.SandboxRunning {
+		return false
+	}
+	cond := sandboxobservation.Condition(&box.Status, string(agentsv1alpha1.RuntimeInitialized))
+	if cond == nil || cond.Status == metav1.ConditionTrue {
+		return false
+	}
+	if externalhook.Enabled(box.Annotations, box.Labels) {
+		return false
+	}
+	switch cond.Reason {
+	case agentsv1alpha1.SandboxConditionRuntimeInitReasonExternalWebhookRejected,
+		agentsv1alpha1.SandboxConditionRuntimeInitReasonExternalWebhookInvalidMetadata:
+		return false
+	}
+	return true
 }
 
 // tokenStatusAnnotation returns the raw value of the token-status annotation,

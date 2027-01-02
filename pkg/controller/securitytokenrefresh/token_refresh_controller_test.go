@@ -145,9 +145,14 @@ func TestReconcile(t *testing.T) {
 		// through a resume/recreate re-init cycle. Such a sandbox is serving and
 		// must NOT have its refresh deferred.
 		runningNoInitCond bool
-		refresher         *fakeRefresher
+		// mutate, when non-nil, adjusts the sandbox after the default serving
+		// status is applied (for example to model post-resume pending
+		// initialization, paused phase, or external-webhook gating).
+		mutate    func(*agentsv1alpha1.Sandbox)
+		refresher *fakeRefresher
 		// expected outcomes
 		expectErr        string
+		expectNoRequeue  bool
 		expectRequeueMin time.Duration
 		expectRequeueMax time.Duration
 		expectCalls      int
@@ -164,11 +169,11 @@ func TestReconcile(t *testing.T) {
 
 	cases := []tc{
 		{
-			name:                      "not yet due, requeue near refreshAt",
-			status:                    `{"accessTokenExpiration":"` + expireFar + `"}`,
-			claimed:                   true,
-			refresher:                 &fakeRefresher{},
-			expectErr:                 "",
+			name:      "not yet due, requeue near refreshAt",
+			status:    `{"accessTokenExpiration":"` + expireFar + `"}`,
+			claimed:   true,
+			refresher: &fakeRefresher{},
+			expectErr: "",
 			// expire=now+1h, leadTime=30m → refreshAt=now+30m, requeue ≈ 30m.
 			expectRequeueMin:          29 * time.Minute,
 			expectRequeueMax:          31 * time.Minute,
@@ -342,6 +347,7 @@ func TestReconcile(t *testing.T) {
 			notServing:                true,
 			refresher:                 &fakeRefresher{},
 			expectErr:                 "",
+			expectNoRequeue:           true,
 			expectCalls:               0,
 			expectAnnotationUnchanged: true,
 		},
@@ -365,6 +371,304 @@ func TestReconcile(t *testing.T) {
 			expectCalls: 1,
 			expectEvent: "TokenRefreshed",
 		},
+		{
+			// Regression test for #799: a resumed sandbox enters Running with
+			// RuntimeInitialized=False(Pending) while SandboxReconciler waits on
+			// PodReady. During the initial grace window after resume, the
+			// reconciler must arm a bounded requeue rather than stall silently
+			// with RequeueAfter=0, while avoiding an immediate race with
+			// Initialize on normal resumes.
+			name:    "post-resume pending init within grace window defers with bounded requeue",
+			status:  `{"accessTokenExpiration":"` + expireNow + `"}`,
+			claimed: true,
+			mutate: func(sbx *agentsv1alpha1.Sandbox) {
+				sbx.Status.Phase = agentsv1alpha1.SandboxRunning
+				sbx.Status.Conditions = []metav1.Condition{{
+					Type:               string(agentsv1alpha1.RuntimeInitialized),
+					Status:             metav1.ConditionFalse,
+					Reason:             agentsv1alpha1.SandboxConditionRuntimeInitReasonPending,
+					LastTransitionTime: metav1.NewTime(now.Add(-15 * time.Second)),
+				}}
+			},
+			refresher:                 &fakeRefresher{},
+			expectErr:                 "",
+			expectRequeueMin:          45 * time.Second,
+			expectRequeueMax:          45 * time.Second,
+			expectCalls:               0,
+			expectAnnotationUnchanged: true,
+		},
+		{
+			// Regression test for #799: once RuntimeInitialized=False(Pending)
+			// outlives the grace window with an expired token (for example when
+			// a business container readiness probe requires a valid token before
+			// PodReady can become True), the reconciler must refresh the token
+			// to break the deadlock instead of stalling permanently.
+			name:    "post-resume pending init past grace window refreshes expired token",
+			status:  `{"accessTokenExpiration":"` + expireNow + `"}`,
+			claimed: true,
+			mutate: func(sbx *agentsv1alpha1.Sandbox) {
+				sbx.Status.Phase = agentsv1alpha1.SandboxRunning
+				sbx.Status.Conditions = []metav1.Condition{{
+					Type:               string(agentsv1alpha1.RuntimeInitialized),
+					Status:             metav1.ConditionFalse,
+					Reason:             agentsv1alpha1.SandboxConditionRuntimeInitReasonPending,
+					LastTransitionTime: metav1.NewTime(now.Add(-2 * time.Minute)),
+				}}
+			},
+			refresher: &fakeRefresher{
+				resp: &identity.TokenResponse{
+					AccessToken:           "new-token",
+					AccessTokenExpiration: now.Add(2 * time.Hour).Format(time.RFC3339),
+				},
+			},
+			expectErr:        "",
+			expectRequeueMin: time.Hour,
+			expectRequeueMax: 2*time.Hour + time.Second,
+			expectCalls:      1,
+			expectEvent:      "TokenRefreshed",
+		},
+		{
+			// Regression test for #799: when LastTransitionTime is unset on
+			// RuntimeInitialized=False(Pending), the reconciler cannot know how
+			// long initialization has been pending and must proceed to refresh
+			// an expired token instead of waiting forever.
+			name:    "post-resume pending init without transition timestamp refreshes expired token",
+			status:  `{"accessTokenExpiration":"` + expireNow + `"}`,
+			claimed: true,
+			mutate: func(sbx *agentsv1alpha1.Sandbox) {
+				sbx.Status.Phase = agentsv1alpha1.SandboxRunning
+				sbx.Status.Conditions = []metav1.Condition{{
+					Type:   string(agentsv1alpha1.RuntimeInitialized),
+					Status: metav1.ConditionFalse,
+					Reason: agentsv1alpha1.SandboxConditionRuntimeInitReasonPending,
+				}}
+			},
+			refresher: &fakeRefresher{
+				resp: &identity.TokenResponse{
+					AccessToken:           "new-token",
+					AccessTokenExpiration: now.Add(2 * time.Hour).Format(time.RFC3339),
+				},
+			},
+			expectErr:        "",
+			expectRequeueMin: time.Hour,
+			expectRequeueMax: 2*time.Hour + time.Second,
+			expectCalls:      1,
+			expectEvent:      "TokenRefreshed",
+		},
+		{
+			// Clock skew defense: small future skew (<= refreshRetryAfter)
+			// defers for one grace window, while large future skew (>
+			// refreshRetryAfter) falls through immediately so sustained clock
+			// skew cannot prolong a readiness deadlock.
+			name:    "post-resume pending init with small future transition timestamp defers one grace window",
+			status:  `{"accessTokenExpiration":"` + expireNow + `"}`,
+			claimed: true,
+			mutate: func(sbx *agentsv1alpha1.Sandbox) {
+				sbx.Status.Phase = agentsv1alpha1.SandboxRunning
+				sbx.Status.Conditions = []metav1.Condition{{
+					Type:               string(agentsv1alpha1.RuntimeInitialized),
+					Status:             metav1.ConditionFalse,
+					Reason:             agentsv1alpha1.SandboxConditionRuntimeInitReasonPending,
+					LastTransitionTime: metav1.NewTime(now.Add(15 * time.Second)),
+				}}
+			},
+			refresher:                 &fakeRefresher{},
+			expectErr:                 "",
+			expectRequeueMin:          defaultRefreshRetryAfter,
+			expectRequeueMax:          defaultRefreshRetryAfter,
+			expectCalls:               0,
+			expectAnnotationUnchanged: true,
+		},
+		{
+			// Large future skew (> refreshRetryAfter) is treated as untrusted
+			// so sustained clock skew across leader failover cannot keep a
+			// token-dependent readiness deadlock blocked indefinitely.
+			name:    "post-resume pending init with large future transition timestamp refreshes immediately",
+			status:  `{"accessTokenExpiration":"` + expireNow + `"}`,
+			claimed: true,
+			mutate: func(sbx *agentsv1alpha1.Sandbox) {
+				sbx.Status.Phase = agentsv1alpha1.SandboxRunning
+				sbx.Status.Conditions = []metav1.Condition{{
+					Type:               string(agentsv1alpha1.RuntimeInitialized),
+					Status:             metav1.ConditionFalse,
+					Reason:             agentsv1alpha1.SandboxConditionRuntimeInitReasonPending,
+					LastTransitionTime: metav1.NewTime(now.Add(10 * time.Minute)),
+				}}
+			},
+			refresher: &fakeRefresher{
+				resp: &identity.TokenResponse{
+					AccessToken:           "new-token",
+					AccessTokenExpiration: now.Add(2 * time.Hour).Format(time.RFC3339),
+				},
+			},
+			expectErr:        "",
+			expectRequeueMin: time.Hour,
+			expectRequeueMax: 2*time.Hour + time.Second,
+			expectCalls:      1,
+			expectEvent:      "TokenRefreshed",
+		},
+		{
+			// A resumed sandbox whose token is not yet due schedules directly
+			// for refreshAt rather than stalling or waking unnecessarily early.
+			name:    "post-resume pending init with token not yet due schedules at refreshAt",
+			status:  `{"accessTokenExpiration":"` + expireFar + `"}`,
+			claimed: true,
+			mutate: func(sbx *agentsv1alpha1.Sandbox) {
+				sbx.Status.Phase = agentsv1alpha1.SandboxRunning
+				sbx.Status.Conditions = []metav1.Condition{{
+					Type:               string(agentsv1alpha1.RuntimeInitialized),
+					Status:             metav1.ConditionFalse,
+					Reason:             agentsv1alpha1.SandboxConditionRuntimeInitReasonPending,
+					LastTransitionTime: metav1.NewTime(now),
+				}}
+			},
+			refresher:                 &fakeRefresher{},
+			expectErr:                 "",
+			expectRequeueMin:          29 * time.Minute,
+			expectRequeueMax:          31 * time.Minute,
+			expectCalls:               0,
+			expectAnnotationUnchanged: true,
+		},
+		{
+			// If fallback refresh fails after the grace window (for example the
+			// runtime sidecar is still unreachable), the reconciler surfaces
+			// TokenRefreshFailed and keeps retrying at refreshRetryAfter without
+			// updating the annotation.
+			name:    "post-resume pending init past grace window surfaces propagation failure",
+			status:  `{"accessTokenExpiration":"` + expireNow + `"}`,
+			claimed: true,
+			mutate: func(sbx *agentsv1alpha1.Sandbox) {
+				sbx.Status.Phase = agentsv1alpha1.SandboxRunning
+				sbx.Status.Conditions = []metav1.Condition{{
+					Type:               string(agentsv1alpha1.RuntimeInitialized),
+					Status:             metav1.ConditionFalse,
+					Reason:             agentsv1alpha1.SandboxConditionRuntimeInitReasonPending,
+					LastTransitionTime: metav1.NewTime(now.Add(-2 * time.Minute)),
+				}}
+			},
+			refresher: &fakeRefresher{
+				err: errors.New("runtime unreachable"),
+			},
+			expectErr:                 "",
+			expectRequeueMin:          defaultRefreshRetryAfter,
+			expectRequeueMax:          defaultRefreshRetryAfter,
+			expectCalls:               1,
+			expectEvent:               "TokenRefreshFailed",
+			expectAnnotationUnchanged: true,
+		},
+		{
+			// If Initialize failed transiently and PodReady later became False,
+			// EnsureSandboxUpdated stops retrying until PodReady returns. Past
+			// the grace window, fallback refresh still recovers the token.
+			name:    "post-resume failed init past grace window refreshes expired token",
+			status:  `{"accessTokenExpiration":"` + expireNow + `"}`,
+			claimed: true,
+			mutate: func(sbx *agentsv1alpha1.Sandbox) {
+				sbx.Status.Phase = agentsv1alpha1.SandboxRunning
+				sbx.Status.Conditions = []metav1.Condition{{
+					Type:               string(agentsv1alpha1.RuntimeInitialized),
+					Status:             metav1.ConditionFalse,
+					Reason:             agentsv1alpha1.SandboxConditionRuntimeInitReasonFailed,
+					LastTransitionTime: metav1.NewTime(now.Add(-2 * time.Minute)),
+				}}
+			},
+			refresher: &fakeRefresher{
+				resp: &identity.TokenResponse{
+					AccessToken:           "new-token",
+					AccessTokenExpiration: now.Add(2 * time.Hour).Format(time.RFC3339),
+				},
+			},
+			expectErr:        "",
+			expectRequeueMin: time.Hour,
+			expectRequeueMax: 2*time.Hour + time.Second,
+			expectCalls:      1,
+			expectEvent:      "TokenRefreshed",
+		},
+		{
+			// Security invariant: an external-webhook-armed sandbox must wait
+			// for Initialize's synchronous external webhook approval before
+			// receiving credentials. Fallback refresh must stay deferred.
+			name:    "post-resume pending init with external webhook armed stays deferred",
+			status:  `{"accessTokenExpiration":"` + expireNow + `"}`,
+			claimed: true,
+			mutate: func(sbx *agentsv1alpha1.Sandbox) {
+				sbx.Annotations[agentsv1alpha1.AnnotationExternalSandboxWebhook] = agentsv1alpha1.True
+				sbx.Status.Phase = agentsv1alpha1.SandboxRunning
+				sbx.Status.Conditions = []metav1.Condition{{
+					Type:               string(agentsv1alpha1.RuntimeInitialized),
+					Status:             metav1.ConditionFalse,
+					Reason:             agentsv1alpha1.SandboxConditionRuntimeInitReasonPending,
+					LastTransitionTime: metav1.NewTime(now.Add(-10 * time.Minute)),
+				}}
+			},
+			refresher:                 &fakeRefresher{},
+			expectErr:                 "",
+			expectNoRequeue:           true,
+			expectCalls:               0,
+			expectAnnotationUnchanged: true,
+		},
+		{
+			// Security invariant: a sandbox rejected by the external webhook
+			// must never receive refreshed credentials.
+			name:    "post-resume init rejected by external webhook stays deferred",
+			status:  `{"accessTokenExpiration":"` + expireNow + `"}`,
+			claimed: true,
+			mutate: func(sbx *agentsv1alpha1.Sandbox) {
+				sbx.Status.Phase = agentsv1alpha1.SandboxRunning
+				sbx.Status.Conditions = []metav1.Condition{{
+					Type:               string(agentsv1alpha1.RuntimeInitialized),
+					Status:             metav1.ConditionFalse,
+					Reason:             agentsv1alpha1.SandboxConditionRuntimeInitReasonExternalWebhookRejected,
+					LastTransitionTime: metav1.NewTime(now.Add(-10 * time.Minute)),
+				}}
+			},
+			refresher:                 &fakeRefresher{},
+			expectErr:                 "",
+			expectNoRequeue:           true,
+			expectCalls:               0,
+			expectAnnotationUnchanged: true,
+		},
+		{
+			// Security invariant: a sandbox with invalid external webhook
+			// metadata must stay deferred.
+			name:    "post-resume init with invalid external webhook metadata stays deferred",
+			status:  `{"accessTokenExpiration":"` + expireNow + `"}`,
+			claimed: true,
+			mutate: func(sbx *agentsv1alpha1.Sandbox) {
+				sbx.Status.Phase = agentsv1alpha1.SandboxRunning
+				sbx.Status.Conditions = []metav1.Condition{{
+					Type:               string(agentsv1alpha1.RuntimeInitialized),
+					Status:             metav1.ConditionFalse,
+					Reason:             agentsv1alpha1.SandboxConditionRuntimeInitReasonExternalWebhookInvalidMetadata,
+					LastTransitionTime: metav1.NewTime(now.Add(-10 * time.Minute)),
+				}}
+			},
+			refresher:                 &fakeRefresher{},
+			expectErr:                 "",
+			expectNoRequeue:           true,
+			expectCalls:               0,
+			expectAnnotationUnchanged: true,
+		},
+		{
+			// A paused sandbox has no running pod and must keep deferring
+			// silently without workqueue churn even when its token is expired.
+			name:    "paused sandbox with expired token defers silently without requeue",
+			status:  `{"accessTokenExpiration":"` + expireNow + `"}`,
+			claimed: true,
+			mutate: func(sbx *agentsv1alpha1.Sandbox) {
+				sbx.Status.Phase = agentsv1alpha1.SandboxPaused
+				sbx.Status.Conditions = []metav1.Condition{{
+					Type:   string(agentsv1alpha1.RuntimeInitialized),
+					Status: metav1.ConditionFalse,
+					Reason: agentsv1alpha1.SandboxConditionRuntimeInitReasonPending,
+				}}
+			},
+			refresher:                 &fakeRefresher{},
+			expectErr:                 "",
+			expectNoRequeue:           true,
+			expectCalls:               0,
+			expectAnnotationUnchanged: true,
+		},
 	}
 
 	cleanup := withFlags(defaultRefreshLeadTime, 0, defaultRefreshRetryAfter)
@@ -385,6 +689,9 @@ func TestReconcile(t *testing.T) {
 						}}
 					}
 				}
+				if tt.mutate != nil {
+					tt.mutate(sbx)
+				}
 			}
 			r, rec, c := newReconciler(t, tt.refresher, now, sbx)
 
@@ -401,6 +708,10 @@ func TestReconcile(t *testing.T) {
 
 			assert.Equal(t, tt.expectCalls, tt.refresher.calls, "refresher call count")
 
+			if tt.expectNoRequeue {
+				assert.False(t, res.Requeue, "expected no requeue")
+				assert.Zero(t, res.RequeueAfter, "expected no requeue")
+			}
 			if tt.expectRequeueMin > 0 || tt.expectRequeueMax > 0 {
 				assert.GreaterOrEqual(t, res.RequeueAfter, tt.expectRequeueMin, "requeue lower bound")
 				assert.LessOrEqual(t, res.RequeueAfter, tt.expectRequeueMax, "requeue upper bound")
@@ -500,10 +811,10 @@ func TestJitteredRefreshLeadTime(t *testing.T) {
 		wantMax time.Duration
 	}{
 		{
-			name: "ratio == 0 returns raw lead time",
-			rand: func() float64 { return 0.5 },
+			name:  "ratio == 0 returns raw lead time",
+			rand:  func() float64 { return 0.5 },
 			ratio: 0,
-			want: 10 * time.Minute,
+			want:  10 * time.Minute,
 		},
 		{
 			name:  "rand == 0.5 cancels delta",
@@ -890,3 +1201,229 @@ func TestAdd_FeatureGateDisabled(t *testing.T) {
 	assert.False(t, called, "setup hooks must not run when the feature gate is disabled")
 }
 
+// TestReconcile_PostResumePendingInitGraceThenRefresh exercises the full
+// post-resume stall recovery sequence for #799 on a single Sandbox across
+// advancing controller time:
+//  1. Immediately after markResumeSucceeded enters Running with
+//     RuntimeInitialized=False(Pending), Reconcile arms a bounded requeue
+//     instead of stalling with RequeueAfter=0 or racing Initialize.
+//  2. Once the grace window expires while RuntimeInitialized is still Pending
+//     (for example PodReady is blocked on a valid token), Reconcile refreshes
+//     the expired token and schedules the next refresh from the new expiry.
+func TestReconcile_PostResumePendingInitGraceThenRefresh(t *testing.T) {
+	cleanup := withFlags(defaultRefreshLeadTime, 0, defaultRefreshRetryAfter)
+	defer cleanup()
+
+	resumedAt := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	currentTime := resumedAt.Add(10 * time.Second)
+
+	sbx := newSandbox("sbx-resumed", true, `{"accessTokenExpiration":"`+resumedAt.Add(-time.Hour).Format(time.RFC3339)+`"}`, false)
+	sbx.Status.Phase = agentsv1alpha1.SandboxRunning
+	sbx.Status.Conditions = []metav1.Condition{{
+		Type:               string(agentsv1alpha1.RuntimeInitialized),
+		Status:             metav1.ConditionFalse,
+		Reason:             agentsv1alpha1.SandboxConditionRuntimeInitReasonPending,
+		Message:            "Waiting for pod ready before initialization",
+		LastTransitionTime: metav1.NewTime(resumedAt),
+	}}
+
+	refresher := &fakeRefresher{
+		resp: &identity.TokenResponse{
+			AccessToken:           "fresh-token",
+			AccessTokenExpiration: resumedAt.Add(2 * time.Hour).Format(time.RFC3339),
+		},
+	}
+	r, rec, _ := newReconciler(t, refresher, currentTime, sbx)
+	r.now = func() time.Time { return currentTime }
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: sbx.Name, Namespace: sbx.Namespace}}
+
+	// Step 1: 10s after resume -> defer for the remaining 50s of the grace window.
+	res, err := r.Reconcile(context.Background(), req)
+	require.NoError(t, err)
+	assert.Equal(t, 0, refresher.calls, "must not race SandboxReconciler.Initialize during grace window")
+	assert.Equal(t, 50*time.Second, res.RequeueAfter, "must arm bounded requeue instead of stalling")
+	assert.Empty(t, drainEvents(rec))
+
+	// Step 2: 60s after resume -> grace elapsed while still Pending -> refresh token.
+	currentTime = resumedAt.Add(defaultRefreshRetryAfter)
+	res, err = r.Reconcile(context.Background(), req)
+	require.NoError(t, err)
+	assert.Equal(t, 1, refresher.calls, "must refresh overdue token after grace window elapses")
+	assert.GreaterOrEqual(t, res.RequeueAfter, time.Hour)
+	events := drainEvents(rec)
+	require.Len(t, events, 1)
+	assert.Contains(t, events[0], "TokenRefreshed")
+}
+
+func TestReconcile_PostResumeNormalInitAvoidsDoubleIssue(t *testing.T) {
+	cleanup := withFlags(defaultRefreshLeadTime, 0, defaultRefreshRetryAfter)
+	defer cleanup()
+
+	resumedAt := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	currentTime := resumedAt.Add(10 * time.Second)
+
+	sbx := newSandbox("sbx-normal-resume", true, `{"accessTokenExpiration":"`+resumedAt.Add(-time.Hour).Format(time.RFC3339)+`"}`, false)
+	sbx.Status.Phase = agentsv1alpha1.SandboxRunning
+	sbx.Status.Conditions = []metav1.Condition{{
+		Type:               string(agentsv1alpha1.RuntimeInitialized),
+		Status:             metav1.ConditionFalse,
+		Reason:             agentsv1alpha1.SandboxConditionRuntimeInitReasonPending,
+		LastTransitionTime: metav1.NewTime(resumedAt),
+	}}
+
+	refresher := &fakeRefresher{}
+	r, rec, cli := newReconciler(t, refresher, currentTime, sbx)
+	r.now = func() time.Time { return currentTime }
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: sbx.Name, Namespace: sbx.Namespace}}
+
+	// Step 1: within grace window -> defer without calling refresher.
+	res, err := r.Reconcile(context.Background(), req)
+	require.NoError(t, err)
+	assert.Equal(t, 0, refresher.calls)
+	assert.Equal(t, 50*time.Second, res.RequeueAfter)
+
+	// Step 2: normal Initialize finishes inside the grace window and re-issues
+	// a fresh token + sets RuntimeInitialized=True.
+	got := &agentsv1alpha1.Sandbox{}
+	require.NoError(t, cli.Get(context.Background(), req.NamespacedName, got))
+	got.Annotations[identity.AgentKeyTokenRefreshStatus] = `{"accessTokenExpiration":"` + resumedAt.Add(2*time.Hour).Format(time.RFC3339) + `"}`
+	got.Status.Conditions = []metav1.Condition{{
+		Type:               string(agentsv1alpha1.RuntimeInitialized),
+		Status:             metav1.ConditionTrue,
+		LastTransitionTime: metav1.NewTime(resumedAt.Add(15 * time.Second)),
+	}}
+	require.NoError(t, cli.Update(context.Background(), got))
+
+	currentTime = resumedAt.Add(20 * time.Second)
+	res, err = r.Reconcile(context.Background(), req)
+	require.NoError(t, err)
+	assert.Equal(t, 0, refresher.calls, "must not double-issue when Initialize completes in time")
+	assert.GreaterOrEqual(t, res.RequeueAfter, time.Hour)
+	assert.Empty(t, drainEvents(rec))
+}
+
+func TestPendingRuntimeInitGraceRemaining(t *testing.T) {
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+
+	boxWithTransition := func(ts time.Time) *agentsv1alpha1.Sandbox {
+		return &agentsv1alpha1.Sandbox{
+			Status: agentsv1alpha1.SandboxStatus{
+				Phase: agentsv1alpha1.SandboxRunning,
+				Conditions: []metav1.Condition{{
+					Type:               string(agentsv1alpha1.RuntimeInitialized),
+					Status:             metav1.ConditionFalse,
+					Reason:             agentsv1alpha1.SandboxConditionRuntimeInitReasonPending,
+					LastTransitionTime: metav1.NewTime(ts),
+				}},
+			},
+		}
+	}
+
+	tests := []struct {
+		name        string
+		graceWindow time.Duration
+		box         *agentsv1alpha1.Sandbox
+		want        time.Duration
+	}{
+		{
+			name:        "non-positive grace window disables deferral",
+			graceWindow: 0,
+			box:         boxWithTransition(now),
+			want:        0,
+		},
+		{
+			name:        "missing RuntimeInitialized condition returns zero",
+			graceWindow: time.Minute,
+			box:         &agentsv1alpha1.Sandbox{Status: agentsv1alpha1.SandboxStatus{Phase: agentsv1alpha1.SandboxRunning}},
+			want:        0,
+		},
+		{
+			name:        "zero LastTransitionTime returns zero",
+			graceWindow: time.Minute,
+			box:         boxWithTransition(time.Time{}),
+			want:        0,
+		},
+		{
+			name:        "small future LastTransitionTime defers one grace window",
+			graceWindow: time.Minute,
+			box:         boxWithTransition(now.Add(15 * time.Second)),
+			want:        time.Minute,
+		},
+		{
+			name:        "large future LastTransitionTime returns zero",
+			graceWindow: time.Minute,
+			box:         boxWithTransition(now.Add(5 * time.Minute)),
+			want:        0,
+		},
+		{
+			name:        "within grace window returns remaining time",
+			graceWindow: time.Minute,
+			box:         boxWithTransition(now.Add(-20 * time.Second)),
+			want:        40 * time.Second,
+		},
+		{
+			name:        "stale RuntimeInitialized after pause-resume uses newer SandboxConditionResumed=True timestamp",
+			graceWindow: time.Minute,
+			box: &agentsv1alpha1.Sandbox{
+				Status: agentsv1alpha1.SandboxStatus{
+					Phase: agentsv1alpha1.SandboxRunning,
+					Conditions: []metav1.Condition{
+						{
+							Type:               string(agentsv1alpha1.RuntimeInitialized),
+							Status:             metav1.ConditionFalse,
+							Reason:             agentsv1alpha1.SandboxConditionRuntimeInitReasonPending,
+							LastTransitionTime: metav1.NewTime(now.Add(-10 * time.Minute)),
+						},
+						{
+							Type:               string(agentsv1alpha1.SandboxConditionResumed),
+							Status:             metav1.ConditionTrue,
+							LastTransitionTime: metav1.NewTime(now.Add(-20 * time.Second)),
+						},
+					},
+				},
+			},
+			want: 40 * time.Second,
+		},
+		{
+			name:        "SandboxConditionResumed=False does not extend grace window",
+			graceWindow: time.Minute,
+			box: &agentsv1alpha1.Sandbox{
+				Status: agentsv1alpha1.SandboxStatus{
+					Phase: agentsv1alpha1.SandboxRunning,
+					Conditions: []metav1.Condition{
+						{
+							Type:               string(agentsv1alpha1.RuntimeInitialized),
+							Status:             metav1.ConditionFalse,
+							Reason:             agentsv1alpha1.SandboxConditionRuntimeInitReasonPending,
+							LastTransitionTime: metav1.NewTime(now.Add(-10 * time.Minute)),
+						},
+						{
+							Type:               string(agentsv1alpha1.SandboxConditionResumed),
+							Status:             metav1.ConditionFalse,
+							LastTransitionTime: metav1.NewTime(now.Add(-10 * time.Second)),
+						},
+					},
+				},
+			},
+			want: 0,
+		},
+		{
+			name:        "exactly at grace boundary returns zero",
+			graceWindow: time.Minute,
+			box:         boxWithTransition(now.Add(-time.Minute)),
+			want:        0,
+		},
+		{
+			name:        "past grace window returns zero",
+			graceWindow: time.Minute,
+			box:         boxWithTransition(now.Add(-2 * time.Minute)),
+			want:        0,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, pendingRuntimeInitGraceRemaining(tt.box, now, tt.graceWindow))
+		})
+	}
+}

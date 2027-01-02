@@ -34,6 +34,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/klog/v2"
@@ -41,6 +42,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -49,7 +51,9 @@ import (
 	"github.com/openkruise/agents/pkg/discovery"
 	"github.com/openkruise/agents/pkg/features"
 	"github.com/openkruise/agents/pkg/identity"
+	"github.com/openkruise/agents/pkg/sandboxobservation"
 	utilfeature "github.com/openkruise/agents/pkg/utils/feature"
+	"github.com/openkruise/agents/pkg/utils/logs"
 	utilruntime "github.com/openkruise/agents/pkg/utils/runtime"
 )
 
@@ -225,25 +229,23 @@ func (r *SecurityTokenRefreshReconciler) Reconcile(ctx context.Context, req ctrl
 		return reconcile.Result{}, nil
 	}
 
-	// Only refresh the token of a sandbox whose runtime is actually serving. When
-	// there is no serving runtime pod (paused, resuming, pending, recreate-upgrading,
-	// ...) there is nothing to receive a refreshed token, so a refresh here would
-	// fail at the propagate step and spin the workqueue with TokenRefreshFailed
-	// noise while burning identity-provider issuance calls. An expired token is
-	// harmless with no serving runtime because nothing is consuming it, so we defer
-	// all refresh work until a serving runtime exists again: the
-	// no-runtime->serving predicate transition re-enqueues the sandbox (and the
-	// resume/recreate flow additionally rewrites the token-status annotation via
-	// reinitSecurityToken), so the schedule re-arms itself without any timing
-	// requeue here. We deliberately emit no event, since a sandbox with no serving
-	// runtime generating zero token traffic is exactly the intended behaviour.
+	// Only refresh the token of a sandbox whose runtime is actually serving, or
+	// a resumed Running sandbox eligible for bounded fallback recovery while
+	// RuntimeInitialized is still non-True. When there is no live runtime pod
+	// (paused, resuming, pending, recreate-upgrading, ...) or when an external
+	// webhook gates credential delivery, defer all refresh work with no requeue
+	// and no event until a serving or recoverable runtime exists again.
 	//
-	// Crucially the gate is token-INDEPENDENT (Phase + RuntimeInitialized, never
-	// the aggregate Ready condition): a business container that consumes our token
-	// can fail its readiness probe once the token expires, and gating on Ready
-	// would then deadlock (expired token -> not Ready -> refresh deferred -> token
-	// never refreshed). See hasServingRuntime for the full rationale.
-	if !hasServingRuntime(box) {
+	// Crucially the serving check does not wait forever on aggregate PodReady:
+	// a business container that consumes our token can fail its readiness probe
+	// once the token expires, and on resume EnsureSandboxUpdated gates
+	// Initialize (including reinitSecurityToken and RuntimeInitialized=True) on
+	// PodReady. Allowing a Running sandbox with pending initialization past a
+	// bounded grace window breaks that readiness deadlock while avoiding races
+	// with Initialize during normal resumes. See hasServingRuntime and
+	// canRecoverUninitRuntime for the full rationale.
+	serving := hasServingRuntime(box)
+	if !serving && !canRecoverUninitRuntime(box) {
 		klog.V(5).InfoS("sandbox has no serving runtime, defer security token refresh until it is serving", "sandbox", klog.KObj(box))
 		return reconcile.Result{}, nil
 	}
@@ -297,8 +299,30 @@ func (r *SecurityTokenRefreshReconciler) Reconcile(ctx context.Context, req ctrl
 		return ctrl.Result{RequeueAfter: clampRequeue(d)}, nil
 	}
 
+	// Give the Sandbox controller's post-resume Initialize (which runs
+	// reinitRuntime and reinitSecurityToken once PodReady turns True) a bounded
+	// grace window before taking over token refresh. On a normal resume,
+	// Initialize completes within seconds and flips RuntimeInitialized=True, so
+	// this avoids racing Initialize or double-issuing tokens. Once the grace
+	// window elapses with RuntimeInitialized still non-True, fall through and
+	// refresh so a token-dependent readiness probe cannot deadlock forever.
+	if !serving {
+		if wait := pendingRuntimeInitGraceRemaining(box, now, refreshRetryAfter); wait > 0 {
+			cond := sandboxobservation.Condition(&box.Status, string(agentsv1alpha1.RuntimeInitialized))
+			reason := ""
+			if cond != nil {
+				reason = cond.Reason
+			}
+			logf.FromContext(ctx).V(logs.DebugLogLevel).Info(
+				"sandbox runtime initialization is not ready, defer security token refresh briefly before fallback",
+				"sandbox", klog.KObj(box), "reason", reason, "requeueIn", wait)
+			return ctrl.Result{RequeueAfter: clampRequeue(wait)}, nil
+		}
+	}
+
 	klog.InfoS("refreshing security token", "sandbox", klog.KObj(box),
-		"expireAt", expireAt, "leadTime", leadTime, "overdueBy", now.Sub(refreshAt))
+		"expireAt", expireAt, "leadTime", leadTime, "overdueBy", now.Sub(refreshAt),
+		"uninitializedFallback", !serving)
 	tokenResp, err := r.refresher.Refresh(ctx, box)
 	if err != nil {
 		// We are already inside the lead window (or past expireAt). A failure
@@ -350,6 +374,44 @@ func (r *SecurityTokenRefreshReconciler) Reconcile(ctx context.Context, req ctrl
 	klog.InfoS("security token refresh succeeded", "sandbox", klog.KObj(box),
 		"nextRefreshIn", next, "remaining", remaining, "leadTime", leadTime)
 	return ctrl.Result{RequeueAfter: next}, nil
+}
+
+// pendingRuntimeInitGraceRemaining returns how much longer Reconcile should wait
+// for post-resume Initialize to complete before falling back to direct token
+// refresh. It measures elapsed time from the later non-zero LastTransitionTime
+// of RuntimeInitialized and SandboxConditionResumed (when True), so pausing and
+// resuming a sandbox whose RuntimeInitialized remained False still gets a fresh
+// grace window. A missing or zero timestamp yields 0 so fallback refresh proceeds
+// immediately. Small future clock skew (up to graceWindow) returns graceWindow,
+// while larger future skew returns 0 so sustained clock skew cannot prolong a
+// readiness deadlock.
+func pendingRuntimeInitGraceRemaining(box *agentsv1alpha1.Sandbox, now time.Time, graceWindow time.Duration) time.Duration {
+	if graceWindow <= 0 {
+		return 0
+	}
+	cond := sandboxobservation.Condition(&box.Status, string(agentsv1alpha1.RuntimeInitialized))
+	if cond == nil {
+		return 0
+	}
+	startedAt := cond.LastTransitionTime.Time
+	if resumed := sandboxobservation.Condition(&box.Status, string(agentsv1alpha1.SandboxConditionResumed)); resumed != nil &&
+		resumed.Status == metav1.ConditionTrue && resumed.LastTransitionTime.After(startedAt) {
+		startedAt = resumed.LastTransitionTime.Time
+	}
+	if startedAt.IsZero() {
+		return 0
+	}
+	elapsed := now.Sub(startedAt)
+	if elapsed < 0 {
+		if -elapsed > graceWindow {
+			return 0
+		}
+		return graceWindow
+	}
+	if elapsed >= graceWindow {
+		return 0
+	}
+	return graceWindow - elapsed
 }
 
 // jitteredRefreshLeadTime returns refreshLeadTime ± (refreshLeadTime * jitterRatio).
