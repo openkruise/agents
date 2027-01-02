@@ -964,7 +964,7 @@ func createForTest(ctx context.Context, a *Allocator, sid, uid string) (sandboxr
 		return sandboxroute.Route{}, backendError(err)
 	}
 	parent.UID = uid
-	return a.Create(ctx, parent, sid)
+	return a.CreateWithRouteFilter(ctx, parent, sid, nil)
 }
 
 func resolveForTest(ctx context.Context, a *Allocator, sid, uid string) (sandboxroute.Route, error) {

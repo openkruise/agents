@@ -45,6 +45,7 @@ import (
 	sessionbinding "github.com/openkruise/agents/pkg/sessionservice/binding"
 	"github.com/openkruise/agents/pkg/utils"
 	"github.com/openkruise/agents/pkg/utils/expectations"
+	runtimeconfig "github.com/openkruise/agents/pkg/utils/runtime/config"
 )
 
 // reconcileReplicas owns revisions, creation and retirement intent. It never
@@ -112,11 +113,10 @@ func (r *Reconciler) reconcileReplicas(ctx context.Context, parent *agents.Sessi
 }
 
 func (r *Reconciler) ensureRevision(ctx context.Context, parent *agents.SessionService) (string, error) {
-	data, err := json.Marshal(parent.Spec.SandboxTemplateSpec)
+	name, data, err := templateRevision(parent)
 	if err != nil {
 		return "", fmt.Errorf("encode SessionService creation input: %w", err)
 	}
-	name := provisionRevisionName(parent, data)
 	var revisions appsv1.ControllerRevisionList
 	if err := r.List(ctx, &revisions, client.InNamespace(parent.Namespace), client.MatchingFields{revisionUIDIndex: string(parent.UID)}); err != nil {
 		return "", fmt.Errorf("list SessionService revisions: %w", err)
@@ -169,6 +169,60 @@ func (r *Reconciler) ensureRevision(ctx context.Context, parent *agents.SessionS
 		}
 	}
 	return name, nil
+}
+
+func templateRevision(parent *agents.SessionService) (string, []byte, error) {
+	data, err := json.Marshal(parent.Spec.SandboxTemplateSpec)
+	if err != nil {
+		return "", nil, err
+	}
+	return provisionRevisionName(parent, data), data, nil
+}
+
+// pruneRevisions deletes the oldest unused revisions beyond revisionHistoryLimit.
+// Revisions in status or on any observed member, including deleting ones, are kept.
+// Age follows creation order: a rollback reuses its revision without renumbering it.
+// Pruning a revision that was rolled back to is safe because ensureRevision recreates it.
+func (r *Reconciler) pruneRevisions(ctx context.Context, parent *agents.SessionService, snapshot []agents.Sandbox, status *agents.SessionServiceStatus) error {
+	if satisfied, _, _ := r.Expectations.SatisfiedExpectations(expectationKey(parent)); !satisfied {
+		return nil
+	}
+	var revisions appsv1.ControllerRevisionList
+	if err := r.List(ctx, &revisions, client.InNamespace(parent.Namespace), client.MatchingFields{revisionUIDIndex: string(parent.UID)}); err != nil {
+		return fmt.Errorf("list SessionService revisions: %w", err)
+	}
+	inUse := sets.NewString(status.CurrentRevision, status.UpdateRevision)
+	for i := range snapshot {
+		inUse.Insert(snapshot[i].Labels[sessionbinding.SessionServiceRevisionLabel])
+	}
+	var unused []*appsv1.ControllerRevision
+	for i := range revisions.Items {
+		revision := &revisions.Items[i]
+		if owned(parent, revision) && revision.DeletionTimestamp.IsZero() && !inUse.Has(revision.Name) {
+			unused = append(unused, revision)
+		}
+	}
+	if len(unused) <= revisionHistoryLimit {
+		return nil
+	}
+	sort.Slice(unused, func(i, j int) bool {
+		if unused[i].Revision != unused[j].Revision {
+			return unused[i].Revision > unused[j].Revision
+		}
+		return unused[i].Name < unused[j].Name
+	})
+	var err error
+	for _, revision := range unused[revisionHistoryLimit:] {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return errors.Join(err, ctxErr)
+		}
+		if deleteErr := r.Delete(ctx, revision, client.Preconditions{UID: &revision.UID}); client.IgnoreNotFound(deleteErr) != nil {
+			err = errors.Join(err, fmt.Errorf("delete SessionService revision %s: %w", revision.Name, deleteErr))
+			continue
+		}
+		logf.FromContext(ctx).V(1).Info("Pruned SessionService revision", "revision", revision.Name)
+	}
+	return err
 }
 
 func provisionRevisionName(parent *agents.SessionService, data []byte) string {
@@ -307,6 +361,8 @@ func newMember(parent *agents.SessionService, revision string) *agents.Sandbox {
 	}
 	annotations[sessionbinding.BindingsAnnotation] = "{}"
 	delete(annotations, sessionbinding.StateAnnotation)
+	// The Gateway needs a per-member token even when no runtime is injected.
+	annotations[agents.AnnotationRuntimeAccessToken] = runtimeconfig.NewDefaultAccessToken()
 	return &agents.Sandbox{
 		ObjectMeta: metav1.ObjectMeta{
 			GenerateName:    memberPrefix(parent),

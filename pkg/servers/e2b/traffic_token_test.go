@@ -178,7 +178,7 @@ func TestRefreshTrafficAccessToken(t *testing.T) {
 			CreateSandboxWithStatus(t, client, sandbox)
 			sandboxID := sandboxid.Resolve(sandbox)
 			require.Eventually(t, func() bool {
-				_, err := controller.manager.GetInfra().GetSandbox(t.Context(), infra.GetSandboxOptions{SandboxID: sandboxID})
+				_, err := getTestBackend(controller).GetSandbox(t.Context(), infra.GetSandboxOptions{SandboxID: sandboxID})
 				return err == nil
 			}, time.Second, 10*time.Millisecond)
 
@@ -279,7 +279,7 @@ func TestConnectSandboxDoesNotIssueTrafficAccessToken(t *testing.T) {
 			CreateSandboxWithStatus(t, client, sandbox)
 			sandboxID := sandboxid.Resolve(sandbox)
 			require.Eventually(t, func() bool {
-				_, err := controller.manager.GetInfra().GetSandbox(t.Context(), infra.GetSandboxOptions{SandboxID: sandboxID})
+				_, err := getTestBackend(controller).GetSandbox(t.Context(), infra.GetSandboxOptions{SandboxID: sandboxID})
 				return err == nil
 			}, time.Second, 10*time.Millisecond)
 			user := &models.CreatedTeamAPIKey{ID: keys.AdminKeyID, Team: models.AdminTeam()}

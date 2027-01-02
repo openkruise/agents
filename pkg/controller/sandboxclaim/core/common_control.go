@@ -43,6 +43,7 @@ import (
 	"github.com/openkruise/agents/pkg/controller/sandboxset"
 	"github.com/openkruise/agents/pkg/externalhook"
 	"github.com/openkruise/agents/pkg/features"
+	"github.com/openkruise/agents/pkg/lifecycle"
 	claimengine "github.com/openkruise/agents/pkg/lifecycle/claim"
 	"github.com/openkruise/agents/pkg/utils"
 	annotationutils "github.com/openkruise/agents/pkg/utils/annotations"
@@ -176,25 +177,31 @@ func (c *commonControl) EnsureClaimClaiming(ctx context.Context, args ClaimArgs)
 	remaining := desiredReplicas - currentCount
 	batchSize := min(int(remaining), MaxClaimBatchSize)
 
-	// Step 8: Perform claim
-	claimed, err := c.claimSandboxes(ctx, claim, sandboxSet, batchSize)
+	// Step 8: Perform claim, bounded by an explicit ClaimTimeout so a slow
+	// external approval cannot hold a reconcile worker and locked sandbox past
+	// the user-configured deadline. A nil ClaimTimeout keeps the established
+	// contract of waiting for pool stock indefinitely.
+	hasClaimDeadline := claim.Spec.ClaimTimeout != nil && claim.Spec.ClaimTimeout.Duration > 0 &&
+		args.NewStatus.ClaimStartTime != nil && !args.NewStatus.ClaimStartTime.IsZero()
+	claimStart := time.Now()
+	claimCtx := ctx
+	cancel := func() {}
+	if hasClaimDeadline {
+		claimStart = args.NewStatus.ClaimStartTime.Time
+		claimCtx, cancel = context.WithDeadline(ctx, claimStart.Add(claim.Spec.ClaimTimeout.Duration))
+	}
+	claimed, err := c.claimSandboxes(claimCtx, claim, sandboxSet, batchSize)
+	cancel()
+	args.NewStatus.ClaimedReplicas = currentCount + int32(claimed) // #nosec G115 -- K8s object count
 	if err != nil {
-		if errors.Is(err, externalhook.ErrMisconfigured) || errors.Is(err, externalhook.ErrRejected) || errors.Is(err, externalhook.ErrInvalidMetadata) {
+		if reason := externalWebhookTerminalReason(err); reason != "" {
 			// Terminal configuration error, invalid gate metadata, or definitive
 			// external refusal: retrying only burns pool instances until ClaimTimeout.
 			// Complete with the real reason, retaining any instances this batch
 			// already claimed.
-			reason := "ExternalWebhookMisconfigured"
-			switch {
-			case errors.Is(err, externalhook.ErrInvalidMetadata):
-				reason = "ExternalWebhookInvalidMetadata"
-			case errors.Is(err, externalhook.ErrRejected):
-				reason = "ExternalWebhookRejected"
-			}
 			msg := err.Error()
 			log.Info("External webhook terminal failure, completing claim without retry", "reason", reason, "err", err)
 			c.recorder.Event(claim, "Warning", reason, msg)
-			args.NewStatus.ClaimedReplicas = currentCount + int32(claimed) // #nosec G115 -- K8s object count
 			TransitionToCompleted(args.NewStatus, reason, msg)
 			if claimed > 0 {
 				sandboxset.IncSandboxesClaimedTotal(sandboxSet.Namespace, sandboxSet.Name, claimed)
@@ -204,7 +211,9 @@ func (c *commonControl) EnsureClaimClaiming(ctx context.Context, args ClaimArgs)
 		}
 		if errors.Is(err, ErrInvalidClaimSpec) {
 			// Strip the generic "failed to build claim options" wrapper so users
-			// see the actual validation reason in status and events.
+			// see the actual validation reason in status and events. This must be
+			// checked before the timeout branch: an already-expired deadline must
+			// not mask invalid input as ClaimTimeoutReached.
 			msg := err.Error()
 			if inner := errors.Unwrap(err); inner != nil {
 				msg = inner.Error()
@@ -214,13 +223,18 @@ func (c *commonControl) EnsureClaimClaiming(ctx context.Context, args ClaimArgs)
 			TransitionToCompleted(args.NewStatus, "InvalidClaimSpec", msg)
 			return NoRequeue(), nil
 		}
+		if hasClaimDeadline && errors.Is(claimCtx.Err(), context.DeadlineExceeded) {
+			elapsed := time.Since(claimStart)
+			log.Info("Claim timeout reached while claiming sandboxes", "elapsed", elapsed, "err", err)
+			transitionToCompletedWithTimeout(args.NewStatus, elapsed, claim)
+			return RequeueImmediately(), nil
+		}
 		log.Error(err, "Claim attempts completed with errors",
 			"claimed", claimed, "attempted", batchSize)
 	}
 
 	// Step 9: Update final count and status
-	finalCount := currentCount + int32(claimed) // #nosec G115 -- K8s object count
-	args.NewStatus.ClaimedReplicas = finalCount
+	finalCount := args.NewStatus.ClaimedReplicas
 	args.NewStatus.Message = fmt.Sprintf("Claiming sandboxes: %d/%d claimed", finalCount, desiredReplicas)
 
 	// Step 10: Record results and determine requeue strategy
@@ -276,12 +290,25 @@ func (c *commonControl) EnsureClaimCompleted(ctx context.Context, args ClaimArgs
 		if elapsed >= ttl {
 			log.Info("TTL expired, deleting SandboxClaim", "ttl", ttl, "elapsed", elapsed)
 			c.recorder.Event(claim, "Normal", "SandboxClaimTTLDelete", fmt.Sprintf("Deleting SandboxClaim after TTL of %v", ttl))
-			if err := c.Delete(ctx, claim); err != nil {
+			// The claim comes from the informer cache. If the user deleted it and
+			// created a new claim with the same name, a delete by name alone would
+			// remove the new claim, so delete only the claim with this UID.
+			uid := claim.UID
+			if err := c.Delete(ctx, claim, client.Preconditions{UID: &uid}); err != nil {
 				// The informer cache can lag behind a deletion by the user or another
 				// actor. The claim is already gone, so TTL cleanup has nothing left to
 				// do and must not count the deletion as a TTL expiration.
 				if apierrors.IsNotFound(err) {
 					log.Info("SandboxClaim already deleted, skipping TTL deletion")
+					return NoRequeue(), nil
+				}
+				// A UID conflict means the expired claim is gone and a new claim now
+				// has its name. Leave the new claim alone.
+				if apierrors.IsConflict(err) {
+					log.Info("SandboxClaim was replaced by a new claim with the same name, skipping TTL deletion")
+					// The controller writes a changed status by name, which would mark the new
+					// claim as completed. Leave no change to write.
+					claim.Status.DeepCopyInto(args.NewStatus)
 					return NoRequeue(), nil
 				}
 				log.Error(err, "failed to delete SandboxClaim")
@@ -323,22 +350,28 @@ func (c *commonControl) claimSandboxes(ctx context.Context, claim *agentsv1alpha
 	limiter := rate.NewLimiter(rate.Inf, batchSize)
 	// Attempt to claim sandboxes concurrently using DoItSlowly
 	claimedCount, err := utils.DoItSlowly(batchSize, InitialClaimBatchSize, func() error {
-		// Pass nil for rand so the engine uses global rand (concurrent-safe).
-		sbx, claimMetrics, claimErr := claimengine.TryClaimSandbox(ctx, opts, &c.pickCache, c.cache, claimLockChannel, limiter)
-		// Claim results exist as soon as an instance was bound, so record them on the
-		// failure path too: a post-binding failure is a claim outcome, not a no-op.
-		recordSandboxClaims(claimMetrics.ClaimResults)
-		if claimErr != nil {
+		// Repick within this replica's worker. Exhausted attempts follow the
+		// normal batch requeue policy, even when ClaimTimeout is unset.
+		for attempt := 1; ; attempt++ {
+			sbx, claimMetrics, claimErr := claimengine.TryClaimSandbox(ctx, opts, &c.pickCache, c.cache, claimLockChannel, limiter)
+			// Record bound instances even when post-processing failed.
+			recordSandboxClaims(claimMetrics.ClaimResults)
+			if claimErr == nil {
+				log.Info("Successfully claimed sandbox",
+					"sandbox", sbx.GetName(),
+					"totalCost", claimMetrics.Total,
+					"pickAndLock", claimMetrics.PickAndLock,
+					"initRuntime", claimMetrics.InitRuntime)
+				return nil
+			}
+			var retry claimengine.RetriableError
+			if attempt < claimengine.DefaultMaxClaimAttempts && ctx.Err() == nil &&
+				errors.As(claimErr, &retry) && retry.WarmPoolConflict {
+				continue
+			}
 			log.Error(claimErr, "Failed to claim sandbox")
 			return claimErr
 		}
-
-		log.Info("Successfully claimed sandbox",
-			"sandbox", sbx.GetName(),
-			"totalCost", claimMetrics.Total,
-			"pickAndLock", claimMetrics.PickAndLock,
-			"initRuntime", claimMetrics.InitRuntime)
-		return nil
 	})
 
 	if claimedCount > 0 {
@@ -346,6 +379,20 @@ func (c *commonControl) claimSandboxes(ctx context.Context, claim *agentsv1alpha
 	}
 
 	return claimedCount, err
+}
+
+// externalWebhookTerminalReason maps the external gate terminal errors onto
+// their claim completion reasons.
+func externalWebhookTerminalReason(err error) string {
+	switch {
+	case errors.Is(err, externalhook.ErrInvalidMetadata):
+		return "ExternalWebhookInvalidMetadata"
+	case errors.Is(err, externalhook.ErrRejected):
+		return "ExternalWebhookRejected"
+	case errors.Is(err, externalhook.ErrMisconfigured):
+		return "ExternalWebhookMisconfigured"
+	}
+	return ""
 }
 
 // validateClaimReservedKeys rejects claim specs that set system-owned
@@ -357,8 +404,10 @@ func validateClaimReservedKeys(claim *agentsv1alpha1.SandboxClaim) error {
 	if _, exists := claim.Spec.Labels[agentsv1alpha1.LabelSandboxID]; exists {
 		return fmt.Errorf("%w: label %q is reserved and cannot be set by SandboxClaim", ErrInvalidClaimSpec, agentsv1alpha1.LabelSandboxID)
 	}
-	if _, exists := claim.Spec.Annotations[agentsv1alpha1.AnnotationSandboxID]; exists {
-		return fmt.Errorf("%w: annotation %q is reserved and cannot be set by SandboxClaim", ErrInvalidClaimSpec, agentsv1alpha1.AnnotationSandboxID)
+	for _, key := range []string{agentsv1alpha1.AnnotationSandboxID, agentsv1alpha1.AnnotationTemplateName} {
+		if _, exists := claim.Spec.Annotations[key]; exists {
+			return fmt.Errorf("%w: annotation %q is reserved and cannot be set by SandboxClaim", ErrInvalidClaimSpec, key)
+		}
 	}
 	// A claim may arm the gate by setting the external webhook trigger to
 	// "true", but any other value (including false) is rejected so a claim
@@ -431,7 +480,7 @@ func (c *commonControl) buildClaimOptions(ctx context.Context, claim *agentsv1al
 	}
 	var reserveFailedSandboxFor *time.Duration
 	if claim.Spec.ReserveFailedSandbox {
-		reserveFailedSandboxFor = ptr.To(claimengine.ReserveFailedSandboxForever)
+		reserveFailedSandboxFor = ptr.To(lifecycle.ReserveFailedSandboxForever)
 	}
 	// known-limit: Recycled Sandboxes reset spec only; existing VKPod execution
 	// config may remain stale even when probe claims skip virtual-node candidates.
@@ -486,7 +535,7 @@ func (c *commonControl) buildClaimOptions(ctx context.Context, claim *agentsv1al
 	}
 	if len(claim.Spec.DynamicVolumesMount) > 0 {
 		var err error
-		opts.CSIMount, storageAuthKey, storageAuthValue, err = c.buildCSIMountOptions(ctx, claim.Spec.DynamicVolumesMount)
+		opts.CSIMount, storageAuthKey, storageAuthValue, err = c.buildCSIMountOptions(ctx, claim.Spec.DynamicVolumesMount, claim.Spec.Annotations)
 		if err != nil {
 			return opts, err
 		}
@@ -618,7 +667,7 @@ func (c *commonControl) applyInitRuntimeOptions(ctx context.Context, opts *claim
 
 // buildCSIMountOptions generates CSI mount options and storage-auth annotation
 // metadata from the given mount configurations.
-func (c *commonControl) buildCSIMountOptions(ctx context.Context, mounts []agentsv1alpha1.CSIMountConfig) (*runtimeconfig.CSIMountOptions, string, string, error) {
+func (c *commonControl) buildCSIMountOptions(ctx context.Context, mounts []agentsv1alpha1.CSIMountConfig, annotations map[string]string) (*runtimeconfig.CSIMountOptions, string, string, error) {
 	logger := logf.FromContext(ctx)
 	csiMountOptions := make([]runtimeconfig.MountConfig, 0, len(mounts))
 	csiClient := csiutils.NewCSIMountHandler(c.cache.GetClient(), c.cache.GetAPIReader(), c.storageRegistry, utils.DefaultSandboxDeployNamespace)
@@ -649,15 +698,10 @@ func (c *commonControl) buildCSIMountOptions(ctx context.Context, mounts []agent
 	}
 	opts.MountOptionListRaw = string(csiMountOptionsRaw)
 
-	// Build storage-auth annotation via hook when enterprise agent-identity
-	// storage authentication is enabled.
-	var storageAuthKey, storageAuthValue string
-	if csiutils.BuildStorageAuthAnnotation != nil {
-		storageAuthKey, storageAuthValue, err = csiutils.BuildStorageAuthAnnotation(ctx, c.cache.GetClient(), mounts)
-		if err != nil {
-			logger.Error(err, "failed to build storage auth annotation")
-			return nil, "", "", fmt.Errorf("failed to build storage auth annotation: %v", err)
-		}
+	storageAuthKey, storageAuthValue, err := csiutils.BuildRequestStorageAuthAnnotation(ctx, c.cache.GetClient(), mounts, annotations)
+	if err != nil {
+		logger.Error(err, "failed to build storage auth annotation")
+		return nil, "", "", fmt.Errorf("failed to build storage auth annotation: %v", err)
 	}
 
 	return opts, storageAuthKey, storageAuthValue, nil

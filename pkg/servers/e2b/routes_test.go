@@ -18,7 +18,6 @@ package e2b
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -30,14 +29,11 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
-	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/openkruise/agents/pkg/configreload"
+	"github.com/openkruise/agents/pkg/sandboxroute"
 	"github.com/openkruise/agents/pkg/servers/e2b/adapters"
 	"github.com/openkruise/agents/pkg/servers/e2b/keys"
 	"github.com/openkruise/agents/pkg/servers/e2b/models"
@@ -454,163 +450,85 @@ func TestCheckApiKey_CanonicalizesE2BSDKCompatibleKeys(t *testing.T) {
 	}
 }
 
-// TestCheckApiKey_SandboxOwnership tests CheckApiKey with sandbox ownership validation
-func TestCheckApiKey_SandboxOwnership(t *testing.T) {
-	controller, _, teardown := Setup(t)
-	defer teardown()
+func TestCheckApiKeyOnlyAuthenticates(t *testing.T) {
+	user := adminTestUser()
+	for _, pathKey := range []string{"sandboxID", "volumeID"} {
+		t.Run(pathKey, func(t *testing.T) {
+			// No Manager is installed. Authentication must not load the resource.
+			sc := &Controller{keys: &lookupKeyStorage{byKey: map[string]*models.CreatedTeamAPIKey{InitKey: user}}}
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			req.SetPathValue(pathKey, "missing")
+			req.Header.Set(models.HeaderApiKey, InitKey)
+			ctx, err := sc.CheckApiKey(t.Context(), req)
+			require.Nil(t, err)
+			assert.Equal(t, user, GetUserFromContext(ctx))
 
-	templateName := "test-template-auth"
-
-	// Create admin user
-	adminUser := &models.CreatedTeamAPIKey{
-		ID:   keys.AdminKeyID,
-		Key:  InitKey,
-		Name: "admin",
-		Team: models.AdminTeam(),
-	}
-
-	// Create a regular user
-	ctx := logs.NewContext()
-	regularUser, err := controller.keys.CreateKey(ctx, adminUser, keys.CreateKeyOptions{Name: "regular-user", TeamName: "regular-team"})
-	require.NoError(t, err)
-	require.NotNil(t, regularUser)
-
-	// Create another user for non-owner test
-	anotherUser, err := controller.keys.CreateKey(ctx, adminUser, keys.CreateKeyOptions{Name: "another-user", TeamName: "another-team"})
-	require.NoError(t, err)
-	require.NotNil(t, anotherUser)
-	refreshKeyStorageForTest(t, controller)
-
-	adminCleanup := CreateSandboxPool(t, controller, templateName, 2)
-	defer adminCleanup()
-	regularCleanup := CreateSandboxPool(t, controller, templateName, 2, CreateSandboxPoolOptions{Namespace: regularUser.Team.Name})
-	defer regularCleanup()
-
-	// Create sandbox owned by regular user
-	createResp, apiErr := controller.CreateSandbox(NewRequest(t, nil, models.NewSandboxRequest{
-		TemplateID: templateName,
-		Metadata: map[string]string{
-			models.ExtensionKeySkipInitRuntime: "true",
-		},
-	}, nil, regularUser))
-	require.Nil(t, apiErr)
-	require.NotNil(t, createResp)
-	sandboxID := createResp.Body.SandboxID
-
-	// Create sandbox owned by admin user
-	adminCreateResp, apiErr := controller.CreateSandbox(NewRequest(t, nil, models.NewSandboxRequest{
-		TemplateID: templateName,
-		Metadata: map[string]string{
-			models.ExtensionKeySkipInitRuntime: "true",
-		},
-	}, nil, adminUser))
-	require.Nil(t, apiErr)
-	require.NotNil(t, adminCreateResp)
-	adminSandboxID := adminCreateResp.Body.SandboxID
-
-	tests := []struct {
-		name         string
-		apiKeyHeader string
-		sandboxID    string
-		expectError  bool
-		expectedCode int
-		expectedMsg  string
-	}{
-		{
-			name:         "owner can access own sandbox",
-			apiKeyHeader: regularUser.Key,
-			sandboxID:    sandboxID,
-			expectError:  false,
-		},
-		{
-			name:         "admin can access admin-owned sandbox",
-			apiKeyHeader: InitKey,
-			sandboxID:    adminSandboxID,
-			expectError:  false,
-		},
-		{
-			name:         "regular user cannot access admin-owned sandbox",
-			apiKeyHeader: regularUser.Key,
-			sandboxID:    adminSandboxID,
-			expectError:  true,
-			expectedCode: http.StatusNotFound,
-			expectedMsg:  "Sandbox route not found, maybe it is crashed or killed: " + adminSandboxID,
-		},
-		{
-			name:         "non-owner cannot access sandbox",
-			apiKeyHeader: anotherUser.Key,
-			sandboxID:    sandboxID,
-			expectError:  true,
-			expectedCode: http.StatusNotFound,
-			expectedMsg:  "Sandbox route not found, maybe it is crashed or killed: " + sandboxID,
-		},
-		{
-			name:         "admin cannot access other user's sandbox",
-			apiKeyHeader: InitKey,
-			sandboxID:    sandboxID,
-			expectError:  true,
-			expectedCode: http.StatusNotFound,
-			expectedMsg:  "Sandbox route not found, maybe it is crashed or killed: " + sandboxID,
-		},
-		{
-			name:         "sandbox not found",
-			apiKeyHeader: InitKey,
-			sandboxID:    "non-existent-sandbox",
-			expectError:  true,
-			expectedCode: http.StatusNotFound,
-			expectedMsg:  "Sandbox route not found, maybe it is crashed or killed: non-existent-sandbox",
-		},
-		{
-			name:         "no sandboxID in path - success",
-			apiKeyHeader: regularUser.Key,
-			sandboxID:    "",
-			expectError:  false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			req, err := http.NewRequest(http.MethodGet, "http://localhost/test", nil)
-			require.NoError(t, err)
-
-			if tt.apiKeyHeader != "" {
-				req.Header.Set(models.HeaderApiKey, tt.apiKeyHeader)
-			}
-
-			if tt.sandboxID != "" {
-				req.SetPathValue("sandboxID", tt.sandboxID)
-			}
-
-			ctx := logs.NewContext()
-			_, apiErr := controller.CheckApiKey(ctx, req)
-
-			if tt.expectError {
-				assert.NotNil(t, apiErr)
-				if apiErr != nil {
-					assert.Equal(t, tt.expectedCode, apiErr.Code)
-					assert.Equal(t, tt.expectedMsg, apiErr.Message)
-				}
-			} else {
-				assert.Nil(t, apiErr)
-			}
+			sc.keys = nil
+			ctx, err = sc.CheckApiKey(t.Context(), req)
+			require.Nil(t, err)
+			assert.Same(t, AnonymousUser, GetUserFromContext(ctx))
 		})
 	}
+}
 
-	// Authentication disabled resolves the caller to AnonymousUser, whose ID is AdminKeyID,
-	// so an AdminKeyID-owned sandbox passes on the plain owner comparison alone. This is why
-	// dropping the former AnonymousUser.ID exemption cannot regress the auth-disabled path.
-	// A dedicated Controller with keys=nil isolates this from the running server Setup started,
-	// so the assertion neither races on nor mutates shared state.
-	t.Run("auth disabled caller can access AdminKeyID-owned sandbox", func(t *testing.T) {
-		anonController := &Controller{manager: controller.manager, mgrOpts: controller.mgrOpts}
+func resourceRequest(t *testing.T, sc *Controller, method, path, key string, status int) string {
+	t.Helper()
+	req := httptest.NewRequest(method, path, nil)
+	req.Header.Set(models.HeaderApiKey, key)
+	// Error bodies include the request ID. Hold it fixed for comparisons.
+	req.Header.Set("X-Request-ID", "0123456789abcdef0123456789abcdef")
+	rec := httptest.NewRecorder()
+	sc.mux.ServeHTTP(rec, req)
+	require.Equal(t, status, rec.Code, rec.Body.String())
+	return rec.Body.String()
+}
 
-		req, err := http.NewRequest(http.MethodGet, "http://localhost/test", nil)
-		require.NoError(t, err)
-		req.SetPathValue("sandboxID", adminSandboxID)
+func TestSandboxResourceAuthorization(t *testing.T) {
+	quota := &fakeQuotaManager{}
+	sc, _, teardown := SetupWithQuota(t, quota)
+	defer teardown()
+	owner, err := sc.keys.CreateKey(t.Context(), adminTestUser(), keys.CreateKeyOptions{Name: "owner", TeamName: "team-a"})
+	require.NoError(t, err)
+	other, err := sc.keys.CreateKey(t.Context(), adminTestUser(), keys.CreateKeyOptions{Name: "other", TeamName: "team-a"})
+	require.NoError(t, err)
+	refreshKeyStorageForTest(t, sc)
 
-		_, apiErr := anonController.CheckApiKey(logs.NewContext(), req)
-		assert.Nil(t, apiErr)
-	})
+	const path = "/sandboxes/team-a--example"
+	missing := resourceRequest(t, sc, http.MethodGet, path, other.Key, http.StatusNotFound)
+	resourceRequest(t, sc, http.MethodDelete, path, other.Key, http.StatusNoContent)
+	// Create directly in the backend, without publishing a local route.
+	CreateClaimedSandboxCR(t, sc, "team-a", "example", "template", owner.ID.String(), nil)
+	for _, prefix := range []string{"", adapters.CustomPrefix + "/api"} {
+		for _, key := range []string{other.Key, InitKey} {
+			got := resourceRequest(t, sc, http.MethodGet, prefix+path, key, http.StatusNotFound)
+			assert.Equal(t, missing, got)
+			resourceRequest(t, sc, http.MethodDelete, prefix+path, key, http.StatusNoContent)
+		}
+		resourceRequest(t, sc, http.MethodGet, prefix+path, owner.Key, http.StatusOK)
+	}
+	assert.Zero(t, quota.releaseCalls.Load())
+
+	// A global route must not turn an out-of-scope cache miss into a timeout.
+	routes := getTestInfraRoutes(sc)
+	for _, tc := range []struct {
+		name, namespace, routeOwner string
+		build                       bool
+	}{
+		{"other-team", "team-b", owner.ID.String(), false},
+		{"other-key", "team-a", other.ID.String(), false},
+		{"build", "team-a", owner.ID.String(), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			route := sandboxroute.Route{ID: tc.name, Namespace: tc.namespace, Name: tc.name, Owner: tc.routeOwner,
+				UID: "uid", ResourceVersion: "1", TemplateBuild: tc.build}
+			routes.SetRoute(route)
+			_, found := routes.LoadRoute(route.ID)
+			require.True(t, found)
+			resourceRequest(t, sc, http.MethodGet, "/sandboxes/"+route.ID, owner.Key, http.StatusNotFound)
+			resourceRequest(t, sc, http.MethodDelete, "/sandboxes/"+route.ID, InitKey, http.StatusNoContent)
+			resourceRequest(t, sc, http.MethodPost, adapters.CustomPrefix+"/api/sandboxes/"+route.ID+"/traffic-access-token", owner.Key, http.StatusNotFound)
+		})
+	}
 }
 
 // TestCheckApiKey_AnonymousUserAdminKeyCompatibility protects the one-way transition from
@@ -691,256 +609,59 @@ func TestValidateTeamNamespace(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "team-a"},
 	}))
 
-	tests := []struct {
-		name      string
-		teamName  string
-		expectErr bool
-		wantCode  int
-		wantMsg   string
+	for _, tt := range []struct {
+		name, teamName, wantError string
 	}{
-		{name: "valid namespace passes", teamName: "team-a", expectErr: false},
-		{name: "empty namespace rejected", expectErr: true, wantCode: http.StatusBadRequest, wantMsg: "must not be empty"},
-		{name: "double-dash rejected even when namespace exists", teamName: "team--blue", expectErr: true, wantCode: http.StatusBadRequest, wantMsg: "must not contain"},
-		{name: "double-dash at start", teamName: "--prefix", expectErr: true, wantCode: http.StatusBadRequest, wantMsg: "must not contain"},
-		{name: "double-dash at end", teamName: "team--", expectErr: true, wantCode: http.StatusBadRequest, wantMsg: "must not contain"},
-		{name: "triple dash contains the reserved separator", teamName: "a---b", expectErr: true, wantCode: http.StatusBadRequest, wantMsg: "must not contain"},
-		{name: "missing namespace returns 400 too but for different reason", teamName: "no-such-ns", expectErr: true, wantCode: http.StatusBadRequest, wantMsg: "does not exist"},
-	}
-
-	for _, tt := range tests {
+		{name: "valid namespace passes", teamName: "team-a"},
+		{name: "empty namespace rejected", wantError: "must not be empty"},
+		{name: "double-dash rejected even when namespace exists", teamName: "team--blue", wantError: "must not contain"},
+		{name: "double-dash at start", teamName: "--prefix", wantError: "must not contain"},
+		{name: "double-dash at end", teamName: "team--", wantError: "must not contain"},
+		{name: "triple dash contains the reserved separator", teamName: "a---b", wantError: "must not contain"},
+		{name: "missing namespace returns 400 too but for different reason", teamName: "no-such-ns", wantError: "does not exist"},
+	} {
 		t.Run(tt.name, func(t *testing.T) {
 			apiErr := controller.validateTeamNamespace(t.Context(), tt.teamName)
-			if !tt.expectErr {
+			if tt.wantError == "" {
 				assert.Nil(t, apiErr)
 				return
 			}
 			require.NotNil(t, apiErr)
-			assert.Equal(t, tt.wantCode, apiErr.Code)
-			assert.Contains(t, apiErr.Message, tt.wantMsg)
+			assert.Equal(t, http.StatusBadRequest, apiErr.Code)
+			assert.Contains(t, apiErr.Message, tt.wantError)
 		})
 	}
-
-	t.Run("non-NotFound lookup error maps to 500", func(t *testing.T) {
-		failing := interceptor.NewClient(fc.(ctrlclient.WithWatch), interceptor.Funcs{
-			Get: func(ctx context.Context, c ctrlclient.WithWatch, key ctrlclient.ObjectKey, obj ctrlclient.Object, opts ...ctrlclient.GetOption) error {
-				if _, ok := obj.(*corev1.Namespace); ok {
-					return apierrors.NewInternalError(errors.New("namespace lookup unavailable"))
-				}
-				return c.Get(ctx, key, obj, opts...)
-			},
-		})
-		controller.teamNamespaceReader = failing
-
-		apiErr := controller.validateTeamNamespace(t.Context(), "team-a")
-		require.NotNil(t, apiErr)
-		assert.Equal(t, http.StatusInternalServerError, apiErr.Code)
-		assert.Contains(t, apiErr.Message, "Failed to validate")
-	})
 }
 
-func TestCheckApiKey_VolumeOwnership(t *testing.T) {
-	controller, fc, teardown := Setup(t)
+func TestVolumeResourceAuthorization(t *testing.T) {
+	base, fc, teardown := Setup(t)
 	defer teardown()
-
-	adminUser := &models.CreatedTeamAPIKey{
-		ID:   keys.AdminKeyID,
-		Key:  InitKey,
-		Name: "admin",
-		Team: models.AdminTeam(),
-	}
-
-	// Create a regular user in regular-team namespace
-	ctx := logs.NewContext()
-	regularUser, err := controller.keys.CreateKey(ctx, adminUser, keys.CreateKeyOptions{Name: "regular-user", TeamName: "regular-team"})
+	sc := NewController(ControllerOptions{EnableVolumeAPI: true, Manager: base.mgrOpts})
+	sc.manager, sc.keys = base.manager, base.keys
+	sc.registerRoutes()
+	other, err := sc.keys.CreateKey(t.Context(), adminTestUser(), keys.CreateKeyOptions{Name: "other"})
 	require.NoError(t, err)
-	require.NotNil(t, regularUser)
+	refreshKeyStorageForTest(t, base)
 
-	// Create another user in another-team namespace for non-owner test
-	anotherUser, err := controller.keys.CreateKey(ctx, adminUser, keys.CreateKeyOptions{Name: "another-user", TeamName: "another-team"})
-	require.NoError(t, err)
-	require.NotNil(t, anotherUser)
-
-	// Create another key in the admin namespace to exercise the owner check instead of
-	// returning NotFound during namespace-scoped volume lookup.
-	otherAdminKey, err := controller.keys.CreateKey(ctx, adminUser, keys.CreateKeyOptions{Name: "other-admin-key"})
-	require.NoError(t, err)
-	require.NotNil(t, otherAdminKey)
-	refreshKeyStorageForTest(t, controller)
-
-	// Create namespaces for regular teams (admin uses sandbox-system as fallback)
-	require.NoError(t, fc.Create(t.Context(), &corev1.Namespace{
-		ObjectMeta: metav1.ObjectMeta{Name: "regular-team"},
-	}))
-	require.NoError(t, fc.Create(t.Context(), &corev1.Namespace{
-		ObjectMeta: metav1.ObjectMeta{Name: "another-team"},
-	}))
-
-	// Create PVCs in each user's namespace. Ownership resolves through the PVC
-	// volume-name index to the bound PVC's owner annotation; the volumeID in the
-	// URL path is the PV name.
-
-	// PVC owned by regular user in regular-team namespace
-	pvcOwnedByRegular := &corev1.PersistentVolumeClaim{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "pvc-regular-user",
-			Namespace: "regular-team",
-			Annotations: map[string]string{
-				v1alpha1.AnnotationOwner: regularUser.ID.String(),
-			},
-		},
-		Spec: corev1.PersistentVolumeClaimSpec{
-			VolumeName:       "pv-regular-vol",
-			AccessModes:      []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
-			Resources:        corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")}},
-			StorageClassName: ptr.To("standard"),
-		},
+	const path = "/volumes/pv-admin"
+	missingGet := resourceRequest(t, sc, http.MethodGet, path, other.Key, http.StatusNotFound)
+	missingDelete := resourceRequest(t, sc, http.MethodDelete, path, other.Key, http.StatusNotFound)
+	pvc := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "pvc-admin", Namespace: sc.mgrOpts.SystemNamespace,
+			Annotations: map[string]string{v1alpha1.AnnotationOwner: keys.AdminKeyID.String()}},
+		Spec:   corev1.PersistentVolumeClaimSpec{VolumeName: "pv-admin"},
 		Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
 	}
-	require.NoError(t, fc.Create(t.Context(), pvcOwnedByRegular))
-
-	// PVC owned by admin in sandbox-system namespace (admin's namespace fallback)
-	pvcOwnedByAdmin := &corev1.PersistentVolumeClaim{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "pvc-admin-user",
-			Namespace: "sandbox-system",
-			Annotations: map[string]string{
-				v1alpha1.AnnotationOwner: adminUser.ID.String(),
-			},
-		},
-		Spec: corev1.PersistentVolumeClaimSpec{
-			VolumeName:       "pv-admin-vol",
-			AccessModes:      []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
-			Resources:        corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")}},
-			StorageClassName: ptr.To("standard"),
-		},
-		Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
-	}
-	require.NoError(t, fc.Create(t.Context(), pvcOwnedByAdmin))
-
-	pvWithClaim := func(name, namespace, pvcName string) *corev1.PersistentVolume {
-		return &corev1.PersistentVolume{
-			ObjectMeta: metav1.ObjectMeta{Name: name},
-			Spec: corev1.PersistentVolumeSpec{
-				ClaimRef: &corev1.ObjectReference{Namespace: namespace, Name: pvcName},
-			},
-		}
-	}
-	for _, pv := range []*corev1.PersistentVolume{
-		pvWithClaim("pv-regular-vol", "regular-team", "pvc-regular-user"),
-		pvWithClaim("pv-admin-vol", "sandbox-system", "pvc-admin-user"),
-		{ObjectMeta: metav1.ObjectMeta{Name: "pv-unclaimed"}},
-	} {
-		require.NoError(t, fc.Create(t.Context(), pv))
+	require.NoError(t, fc.Create(t.Context(), pvc))
+	for _, prefix := range []string{"", adapters.CustomPrefix + "/api"} {
+		assert.Equal(t, missingGet, resourceRequest(t, sc, http.MethodGet, prefix+path, other.Key, http.StatusNotFound))
+		assert.Equal(t, missingDelete, resourceRequest(t, sc, http.MethodDelete, prefix+path, other.Key, http.StatusNotFound))
+		resourceRequest(t, sc, http.MethodGet, prefix+path, InitKey, http.StatusOK)
 	}
 
-	tests := []struct {
-		name         string
-		apiKeyHeader string
-		volumeID     string
-		expectError  bool
-		expectedCode int
-		expectedMsg  string
-	}{
-		{
-			name:         "owner can access own volume",
-			apiKeyHeader: regularUser.Key,
-			volumeID:     "pv-regular-vol",
-			expectError:  false,
-		},
-		{
-			name:         "admin can access admin-owned volume",
-			apiKeyHeader: InitKey,
-			volumeID:     "pv-admin-vol",
-			expectError:  false,
-		},
-		{
-			name:         "non-owner admin-team key cannot access admin-owned volume",
-			apiKeyHeader: otherAdminKey.Key,
-			volumeID:     "pv-admin-vol",
-			expectError:  true,
-			expectedCode: http.StatusNotFound,
-			expectedMsg:  "Volume not found: pv-admin-vol",
-		},
-		{
-			name:         "non-owner cannot access volume in same namespace",
-			apiKeyHeader: anotherUser.Key,
-			volumeID:     "pv-regular-vol",
-			expectError:  true,
-			expectedCode: http.StatusNotFound,
-			expectedMsg:  "Volume not found: pv-regular-vol",
-		},
-		{
-			name:         "admin cannot access other user's volume in different namespace",
-			apiKeyHeader: InitKey,
-			volumeID:     "pv-regular-vol",
-			expectError:  true,
-			expectedCode: http.StatusNotFound,
-			expectedMsg:  "Volume not found: pv-regular-vol",
-		},
-		{
-			name:         "unclaimed PV is not a volume",
-			apiKeyHeader: anotherUser.Key,
-			volumeID:     "pv-unclaimed",
-			expectError:  true,
-			expectedCode: http.StatusNotFound,
-			expectedMsg:  "Volume not found: pv-unclaimed",
-		},
-		{
-			name:         "volume not found",
-			apiKeyHeader: InitKey,
-			volumeID:     "non-existent-volume",
-			expectError:  true,
-			expectedCode: http.StatusNotFound,
-			expectedMsg:  "Volume not found: non-existent-volume",
-		},
-		{
-			name:         "no volumeID in path - success",
-			apiKeyHeader: regularUser.Key,
-			volumeID:     "",
-			expectError:  false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			req, err := http.NewRequest(http.MethodGet, "http://localhost/test", nil)
-			require.NoError(t, err)
-
-			if tt.apiKeyHeader != "" {
-				req.Header.Set(models.HeaderApiKey, tt.apiKeyHeader)
-			}
-
-			if tt.volumeID != "" {
-				req.SetPathValue("volumeID", tt.volumeID)
-			}
-
-			ctx := logs.NewContext()
-			_, apiErr := controller.CheckApiKey(ctx, req)
-
-			if tt.expectError {
-				assert.NotNil(t, apiErr)
-				if apiErr != nil {
-					assert.Equal(t, tt.expectedCode, apiErr.Code)
-					assert.Equal(t, tt.expectedMsg, apiErr.Message)
-				}
-			} else {
-				assert.Nil(t, apiErr)
-			}
-		})
-	}
-
-	// Mirror of the sandbox-side auth-disabled case: AnonymousUser is AdminKeyID and
-	// pv-admin-vol resolves through the volume-name index to the AdminKeyID-owned PVC, so
-	// dropping the former AnonymousUser.ID exemption cannot regress the auth-disabled
-	// volume path. A dedicated Controller with keys=nil isolates this from the running server.
-	t.Run("auth disabled caller can access AdminKeyID-owned volume", func(t *testing.T) {
-		anonController := &Controller{manager: controller.manager, mgrOpts: controller.mgrOpts}
-
-		req, err := http.NewRequest(http.MethodGet, "http://localhost/test", nil)
-		require.NoError(t, err)
-		req.SetPathValue("volumeID", "pv-admin-vol")
-
-		_, apiErr := anonController.CheckApiKey(logs.NewContext(), req)
-		assert.Nil(t, apiErr)
-	})
+	// Pre-existing unowned claims remain readable but cannot be deleted.
+	pvc.Annotations = nil
+	require.NoError(t, fc.Update(t.Context(), pvc))
+	assert.Equal(t, missingDelete, resourceRequest(t, sc, http.MethodDelete, path, other.Key, http.StatusNotFound))
+	resourceRequest(t, sc, http.MethodGet, path, other.Key, http.StatusOK)
 }

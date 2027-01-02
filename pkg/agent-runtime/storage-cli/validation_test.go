@@ -221,12 +221,12 @@ func TestValidateGeneralParams(t *testing.T) {
 	}
 }
 
-// TestNoBuiltinDrivers guards the open-source contract that this binary ships
-// without vendor-specific driver registrations. Deployments register their
-// providers through storage.Register from their own packages.
-func TestNoBuiltinDrivers(t *testing.T) {
-	if drivers := storage.Drivers(); len(drivers) != 0 {
-		t.Fatalf("open-source binary must ship without built-in drivers, found: %v", drivers)
+// Only the project-owned Custom FUSE provider ships in the community CLI.
+// Deployments register vendor-specific providers in their own builds.
+func TestCommunityDrivers(t *testing.T) {
+	const want = "customfuseplugin.csi.openkruise.io"
+	if drivers := storage.Drivers(); len(drivers) != 1 || drivers[0] != want {
+		t.Fatalf("expected only %q in the community CLI, got %v", want, drivers)
 	}
 }
 

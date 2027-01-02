@@ -453,6 +453,7 @@ func (m *PodProbeManager) isVirtualNode(ctx context.Context, nodeName string) (b
 //  2. Probe removed from spec: remove the corresponding condition.
 //  3. Normal case: sync the pod condition (status/reason/message) to sandbox.
 func (m *PodProbeManager) syncConditions(box *agentsv1alpha1.Sandbox, pod *corev1.Pod, newStatus *agentsv1alpha1.SandboxStatus) {
+	resumed := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.SandboxConditionResumed))
 	expectedConds := make(map[string]bool)
 	for _, probe := range box.Spec.Probes {
 		condType := agentsv1alpha1.ProbeConditionType(probe.Name)
@@ -479,7 +480,7 @@ func (m *PodProbeManager) syncConditions(box *agentsv1alpha1.Sandbox, pod *corev
 		// accumulated while warming cannot consume the idle threshold.
 		existing := sandboxobservation.Condition(newStatus, condType)
 		transition := probeTransitionTime(existing, podCond)
-		transition = effectiveProbeTransitionTime(box, existing, transition)
+		transition = effectiveProbeTransitionTime(box, existing, resumed, transition)
 		// SetSandboxCondition is idempotent — it skips if status/reason/message all match.
 		utils.SetSandboxCondition(newStatus, metav1.Condition{
 			Type:               condType,
@@ -550,25 +551,27 @@ func probeTransitionTime(existing *metav1.Condition, podCond *corev1.PodConditio
 
 // effectiveProbeTransitionTime prevents probe history accumulated while a
 // Sandbox was warming in a pool from consuming its idle threshold immediately
-// after claim. AnnotationClaimTime is written atomically with the claimed label.
-func effectiveProbeTransitionTime(box *agentsv1alpha1.Sandbox, existing *metav1.Condition, transition metav1.Time) metav1.Time {
-	if box.Labels[agentsv1alpha1.LabelSandboxIsClaimed] != agentsv1alpha1.True {
-		return transition
-	}
-	claimedAt, err := time.Parse(time.RFC3339, box.Annotations[agentsv1alpha1.AnnotationClaimTime])
-	if err != nil {
-		// A claimed pool Sandbox without trustworthy claim metadata must not
-		// inherit warm-up history. Start at first observation and then preserve it.
-		if existing != nil && !existing.LastTransitionTime.IsZero() {
-			return existing.LastTransitionTime
+// after claim or Reclaim resume. AnnotationClaimTime is written atomically with the claimed label.
+func effectiveProbeTransitionTime(box *agentsv1alpha1.Sandbox, existing, resumed *metav1.Condition, transition metav1.Time) metav1.Time {
+	if box.Labels[agentsv1alpha1.LabelSandboxIsClaimed] == agentsv1alpha1.True {
+		claimedAt, err := time.Parse(time.RFC3339, box.Annotations[agentsv1alpha1.AnnotationClaimTime])
+		if err != nil {
+			// A claimed pool Sandbox without trustworthy claim metadata must not
+			// inherit warm-up history. Start at first observation and then preserve it.
+			if existing != nil && !existing.LastTransitionTime.IsZero() {
+				transition = existing.LastTransitionTime
+			} else {
+				transition = metav1.Now()
+			}
+		} else if claimTime := metav1.NewTime(claimedAt); transition.Before(&claimTime) {
+			transition = claimTime
 		}
-		return metav1.Now()
 	}
-	claimTime := metav1.NewTime(claimedAt)
-	if !transition.Before(&claimTime) {
-		return transition
+	// A warm Pod can have been idle since before this Sandbox resumed.
+	if isReclaimAdoptionCondition(resumed) && resumed.Status == metav1.ConditionTrue && transition.Before(&resumed.LastTransitionTime) {
+		return resumed.LastTransitionTime
 	}
-	return claimTime
+	return transition
 }
 
 func isUnclaimedPoolSandbox(box *agentsv1alpha1.Sandbox) bool {

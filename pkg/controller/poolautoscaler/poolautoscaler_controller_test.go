@@ -23,6 +23,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -354,6 +355,31 @@ func TestReconcile(t *testing.T) {
 			expectError:       "",
 			expectSBSReplicas: int32Ptr(10),
 			expectDesired:     int32Ptr(10),
+		},
+		{
+			name: "recreated SandboxSet starts a fresh observation window",
+			objs: []client.Object{
+				newPoolAutoscaler("test-pa", "default", "test-sbs", 30,
+					&agentsv1alpha1.CapacityPolicy{TargetAvailable: intstr.FromInt32(5)}),
+				func() *agentsv1alpha1.SandboxSet {
+					sbs := newSandboxSet("test-sbs", "default", 5, 5, 5)
+					sbs.UID = "new-pool"
+					return sbs
+				}(),
+			},
+			setupMonitors: func(r *Reconciler) {
+				// The previous pool had no available sandboxes for three samples.
+				monitor := &capacityMonitor{targetRef: "test-sbs", targetUID: "old-pool"}
+				now := time.Now()
+				for i := 3; i > 0; i-- {
+					monitor.addSampleIfDue(0, 5, now.Add(-time.Duration(i*samplingIntervalSeconds)*time.Second))
+				}
+				r.monitors[types.NamespacedName{Namespace: "default", Name: "test-pa"}] = monitor
+			},
+			req:                       ctrl.Request{NamespacedName: types.NamespacedName{Name: "test-pa", Namespace: "default"}},
+			expectSBSReplicas:         int32Ptr(5),
+			expectDesired:             int32Ptr(5),
+			expectScalingActiveReason: "InsufficientObservationWindow",
 		},
 		{
 			name: "capacity scaling blocked during observation window warm-up",
@@ -760,6 +786,29 @@ func TestDoScale(t *testing.T) {
 		got := &agentsv1alpha1.SandboxSet{}
 		err = r.Get(context.Background(), types.NamespacedName{Name: "test-sbs", Namespace: "default"}, got)
 		require.NoError(t, err)
+		assert.Equal(t, int32(5), got.Spec.Replicas)
+	})
+
+	t.Run("rejects a stale scale after the SandboxSet is replaced", func(t *testing.T) {
+		ctx := context.Background()
+		original := newSandboxSet("test-sbs", "default", 5, 5, 0)
+		original.UID = "old-pool"
+		r := newTestReconciler(original)
+		key := client.ObjectKeyFromObject(original)
+		snapshot := &agentsv1alpha1.SandboxSet{}
+		require.NoError(t, r.Get(ctx, key, snapshot))
+
+		// Replace the pool between the autoscaler's read and its scale request.
+		require.NoError(t, r.Delete(ctx, original))
+		replacement := newSandboxSet(key.Name, key.Namespace, 5, 5, 5)
+		replacement.UID = "new-pool"
+		require.NoError(t, r.Create(ctx, replacement))
+
+		err := r.doScale(ctx, snapshot, 10)
+		assert.True(t, apierrors.IsConflict(err), "expected a stale scale conflict, got %v", err)
+		got := &agentsv1alpha1.SandboxSet{}
+		require.NoError(t, r.Get(ctx, key, got))
+		assert.Equal(t, replacement.UID, got.UID)
 		assert.Equal(t, int32(5), got.Spec.Replicas)
 	})
 }
@@ -1317,6 +1366,20 @@ func TestValidateObservationParameters(t *testing.T) {
 			interval:       15,
 			expectedWindow: defaultObservationWindowSeconds,
 			expectedInt:    defaultSamplingIntervalSeconds,
+		},
+		{
+			name:           "window equal to interval falls back to defaults",
+			window:         30,
+			interval:       30,
+			expectedWindow: defaultObservationWindowSeconds,
+			expectedInt:    defaultSamplingIntervalSeconds,
+		},
+		{
+			name:           "window one second longer than interval is valid",
+			window:         31,
+			interval:       30,
+			expectedWindow: 31,
+			expectedInt:    30,
 		},
 	}
 

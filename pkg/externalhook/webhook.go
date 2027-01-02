@@ -47,8 +47,17 @@ var ErrRejected = errors.New("external webhook rejected the request")
 // ErrInvalidMetadata reports sandbox metadata rejected by the registered
 // MetadataValidator (for example oversized network parameters). Claims
 // complete terminally with ExternalWebhookInvalidMetadata rather than being
-// classified as platform misconfiguration.
+// classified as platform misconfiguration. Sandbox initialization marks
+// RuntimeInitialized=False with ExternalWebhookInvalidMetadata and stops
+// retrying until the sandbox is recreated or a resume resets the condition.
 var ErrInvalidMetadata = errors.New("external webhook metadata is invalid")
+
+// Distribution-supplied approvers typically discover self-hosted webhook
+// Services and their backing Pods through Kubernetes Endpoints and
+// EndpointSlices. The generated controller ClusterRole therefore grants read
+// access to both even though the community build ships no concrete Approver.
+// +kubebuilder:rbac:groups=core,resources=endpoints,verbs=get;list;watch
+// +kubebuilder:rbac:groups=discovery.k8s.io,resources=endpointslices,verbs=get;list;watch
 
 // Approver is the external webhook implementation supplied by the
 // distribution. Approve blocks until the external system decides and returns

@@ -1,0 +1,67 @@
+# SPDX-License-Identifier: Apache-2.0
+
+apiVersion: agents.kruise.io/v1alpha1
+kind: SandboxSet
+metadata:
+  name: WEEKLY_SNAPSHOT
+spec:
+  replicas: 0
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: weekly-reporter
+    spec:
+      automountServiceAccountToken: false
+      nodeSelector:
+        kubernetes.io/os: linux
+        kubernetes.io/arch: amd64
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: openshell-proxy
+          image: quay.io/ai-openshell/supervisor@sha256:dcb39769b14c2001c0779797e5a201fac435138fdb61c5974f2f6334229620fb
+          restartPolicy: Always
+          args:
+            - --role=network-proxy
+            - --listen=127.0.0.1:3128
+            - --policy-rules=/policy/sandbox-policy.rego
+            - --policy-data=/policy/data.yaml
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: policy
+              mountPath: /policy
+              readOnly: true
+      containers:
+        - name: reporter
+          image: docker.io/curlimages/curl:8.12.1@sha256:94e9e444bcba979c2ea12e27ae39bee4cd10bc7041a472c4727a558e213744e6
+          command: ["sleep", "3600"]
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+      volumes:
+        - name: policy
+          configMap:
+            name: WEEKLY_SNAPSHOT
+---
+apiVersion: agents.kruise.io/v1alpha1
+kind: SandboxClaim
+metadata:
+  name: weekly
+spec:
+  templateName: WEEKLY_SNAPSHOT
+  replicas: 1
+  createOnNoStock: true
+  skipInitRuntime: true
+  waitReadyTimeout: 3m
+  claimTimeout: 5m
+  labels:
+    reports.example.com/task: weekly

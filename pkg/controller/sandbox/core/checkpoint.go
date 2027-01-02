@@ -222,10 +222,6 @@ func (c *CheckpointControl) ensureCheckpointCR(ctx context.Context, box *agentsv
 // restores the pod's writable layer. A sandbox holds at most one active
 // checkpoint at a time (created by the pause or the upgrade flow and cleaned
 // up afterwards), so both fields always belong to a single checkpoint.
-//
-// Unlike the checkpoint creation path, reading here needs no feature gate
-// check: a checkpoint only exists if the creation path created it in the
-// first place.
 func (c *CheckpointControl) GetCheckpointResumeData(ctx context.Context, box *agentsv1alpha1.Sandbox) (*runtime.RawExtension, string) {
 	cpList, cpErr := listCheckpointsForSandbox(ctx, c.Client, box, "")
 	if cpErr != nil {

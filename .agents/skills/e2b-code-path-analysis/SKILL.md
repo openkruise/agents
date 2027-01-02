@@ -122,8 +122,8 @@ Record the context7 library id and the doc source — they go in the output doc'
 1. Read `pkg/servers/e2b/routes.go` and find the route whose method+path matches the HTTP request from Phase 1.
    The route maps to a handler method on `*Controller` (registered for both the native path and the
    `adapters.CustomPrefix + "/api"` path — note both are live).
-2. Note the middleware chain. `CheckApiKey` runs on every sandbox route and, when a `{sandboxID}` is present,
-   resolves ownership via `sc.manager.GetOwnerOfSandbox(sandboxID)` — a cross-replica routing concern.
+2. Note the middleware chain. `CheckApiKey` authenticates the caller. For a `{sandboxID}` route,
+   trace the caller scope from Manager to Infra's owner filter on the final Sandbox observation.
    API-key routes add `CheckCreateAPIKeyPermission` / `CheckDeleteAPIKeyPermission`.
 3. Locate the handler implementation by grepping for the method name (e.g. `func (sc *Controller) PauseSandbox`).
    See the Quick Reference table for the likely file, but confirm by grep.

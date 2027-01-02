@@ -26,7 +26,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/openkruise/agents/pkg/sandbox-manager/consts"
+	"github.com/openkruise/agents/pkg/lifecycle"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
@@ -52,6 +52,21 @@ import (
 	utestutils "github.com/openkruise/agents/pkg/utils/testutils"
 	testutils "github.com/openkruise/agents/test/utils"
 )
+
+func TestNamespaceExistsKeepsLookupError(t *testing.T) {
+	_, fc, err := cachetest.NewTestCache(t)
+	require.NoError(t, err)
+	lookupErr := apierrors.NewInternalError(errors.New("namespace lookup unavailable"))
+	failing := interceptor.NewClient(fc.(client.WithWatch), interceptor.Funcs{
+		Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+			return lookupErr
+		},
+	})
+	backend := &Infra{Cache: staticClientProvider{client: failing}}
+	exists, err := backend.NamespaceExists(t.Context(), "team-a")
+	require.ErrorIs(t, err, lookupErr)
+	assert.False(t, exists)
+}
 
 func createTestSandbox(name, user string, phase v1alpha1.SandboxPhase, ready bool) *v1alpha1.Sandbox {
 	sbx := &v1alpha1.Sandbox{
@@ -193,7 +208,7 @@ func TestInfra_SelectSandboxesWithOptions_NamespaceScoped(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, result, 1)
 	assert.Equal(t, "sandbox-a", result[0].GetName())
-	assert.Equal(t, "team-a", result[0].GetGroup())
+	assert.Equal(t, "team-a", result[0].GetNamespace())
 }
 
 func TestInfra_SelectSandboxesWithOptions_WithoutUserReturnsNamespaceScopedResults(t *testing.T) {
@@ -299,6 +314,23 @@ func TestInfra_GetSandbox(t *testing.T) {
 	}
 }
 
+func TestStandaloneRouteDoesNotSignalDelivery(t *testing.T) {
+	box := makeClaimedSandbox("team-a", "direct", "10.0.0.1")
+	delete(box.Labels, v1alpha1.LabelSandboxIsClaimed)
+	box.ResourceVersion = "10"
+	provider, _, err := cachetest.NewTestCache(t, box)
+	require.NoError(t, err)
+	route, err := AsSandbox(box, provider).GetRoute(t.Context())
+	require.NoError(t, err)
+	require.NotEmpty(t, box.Annotations[v1alpha1.AnnotationOwner])
+	require.Empty(t, route.Owner)
+	instance := &Infra{Cache: provider, Routes: stubRouteReader{route.ID: route}}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	_, err = instance.GetSandbox(ctx, infra.GetSandboxOptions{Namespace: box.Namespace, SandboxID: route.ID})
+	require.ErrorIs(t, err, infra.ErrSandboxNotFound)
+}
+
 func TestInfra_CheckpointClaimBecomesVisibleOnDelivery(t *testing.T) {
 	box := makeClaimedSandbox("team-a", "checkpoint-replica", "10.0.0.1")
 	box.ResourceVersion = "10"
@@ -309,7 +341,7 @@ func TestInfra_CheckpointClaimBecomesVisibleOnDelivery(t *testing.T) {
 	require.NoError(t, err)
 
 	id := sandboxid.Resolve(box)
-	instance := &Infra{Cache: provider, Routes: stubRouteReader{id: box.ResourceVersion}}
+	instance := &Infra{Cache: provider, Routes: stubRouteReader{id: {ResourceVersion: box.ResourceVersion, Owner: box.Annotations[v1alpha1.AnnotationOwner]}}}
 	lookup := infra.GetSandboxOptions{Namespace: box.Namespace, SandboxID: id}
 	owner := box.Annotations[v1alpha1.AnnotationOwner]
 	selection := infra.SelectSandboxesOptions{Namespace: box.Namespace, User: owner}
@@ -325,7 +357,7 @@ func TestInfra_CheckpointClaimBecomesVisibleOnDelivery(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, quota)
 	_, err = AsSandbox(box, provider).GetRoute(ctx)
-	require.ErrorContains(t, err, "undelivered sandbox")
+	require.ErrorContains(t, err, "not eligible")
 
 	box.Annotations[v1alpha1.AnnotationClaimTime] = time.Now().Format(time.RFC3339)
 	require.NoError(t, fakeClient.Update(ctx, box))
@@ -341,7 +373,7 @@ func TestInfra_CheckpointClaimBecomesVisibleOnDelivery(t *testing.T) {
 	quota, err = instance.ListLiveQuotaSandboxesByOwner(ctx, owner)
 	require.NoError(t, err)
 	require.Len(t, quota, 1)
-	assert.Equal(t, "checkpoint-lock", quota[0].LockString)
+	assert.Equal(t, "checkpoint-lock", quota[0].AllocationID)
 }
 
 func TestInfra_GetClaimedSandboxWithOptions_NamespaceScoped(t *testing.T) {
@@ -367,7 +399,7 @@ func TestInfra_GetClaimedSandboxWithOptions_NamespaceScoped(t *testing.T) {
 		SandboxID: sandboxID,
 	})
 	require.NoError(t, err)
-	assert.Equal(t, "team-a", got.GetGroup())
+	assert.Equal(t, "team-a", got.GetNamespace())
 	assert.Equal(t, "sandbox-a", got.GetName())
 
 	got, err = infraInstance.GetSandbox(t.Context(), infra.GetSandboxOptions{
@@ -453,11 +485,11 @@ func TestInfra_GetSandbox_CacheMissWithRoutePollsUntilCacheHit(t *testing.T) {
 	id := sandboxid.Resolve(sbx)
 	retryCache := &retryingClaimedSandboxCache{sandbox: sbx, succeedAfter: 3}
 	infraInstance, stub := newInfraWithRetryingCache(retryCache)
-	setRouteResourceVersion(infraInstance, id, "")
+	infraInstance.Routes.(stubRouteReader)[id] = sandboxroute.Route{Namespace: sbx.Namespace, Owner: "user-x"}
 	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
 	defer cancel()
 
-	got, err := infraInstance.GetSandbox(ctx, infra.GetSandboxOptions{Namespace: "team-a", SandboxID: id})
+	got, err := infraInstance.GetSandbox(ctx, infra.GetSandboxOptions{Namespace: "team-a", SandboxID: id, User: "user-x"})
 
 	require.NoError(t, err)
 	require.NotNil(t, got)
@@ -496,6 +528,23 @@ func TestInfra_GetSandbox_CanceledContextIsNotConvertedToNotFound(t *testing.T) 
 	assert.Equal(t, int64(0), stub.getCalls.Load())
 }
 
+func TestInfra_GetSandbox_StopsWaitingOnStandaloneRoute(t *testing.T) {
+	retryCache := &retryingClaimedSandboxCache{}
+	instance, _ := newInfraWithRetryingCache(retryCache)
+	opts := infra.GetSandboxOptions{Namespace: "team-a", SandboxID: "team-a--example", User: "user"}
+	setRouteResourceVersion(instance, opts.SandboxID, "20")
+	retryCache.afterCall = func(call int64) {
+		if call == 2 {
+			instance.Routes.(stubRouteReader)[opts.SandboxID] = sandboxroute.Route{Namespace: opts.Namespace, ResourceVersion: "21"}
+		}
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	_, err := instance.GetSandbox(ctx, opts)
+	require.ErrorIs(t, err, infra.ErrSandboxNotFound)
+	assert.Equal(t, int64(2), retryCache.getCalls.Load())
+}
+
 func TestInfra_GetSandbox_RetainsRouteRVObservedBeforePoll(t *testing.T) {
 	apiSbx := makeClaimedSandbox("team-a", "route-disappears", "10.0.0.10")
 	apiSbx.ResourceVersion = "20"
@@ -529,6 +578,7 @@ func TestInfra_GetSandbox_StalenessFallback(t *testing.T) {
 		expectRV       bool
 		expectAPICalls int64
 		replaced       bool
+		foreign        bool
 		checkpoint     bool
 	}{
 		{
@@ -565,6 +615,13 @@ func TestInfra_GetSandbox_StalenessFallback(t *testing.T) {
 			expectAPICalls: 0,
 		},
 		{
+			name:           "refreshed owner is outside the requested scope",
+			cacheRV:        "10",
+			routeRV:        "20",
+			expectAPICalls: 1,
+			foreign:        true,
+		},
+		{
 			name:           "newer route cannot redirect lookup to a different UID",
 			cacheRV:        "10",
 			routeRV:        "20",
@@ -582,6 +639,9 @@ func TestInfra_GetSandbox_StalenessFallback(t *testing.T) {
 			}
 			cacheSbx := apiSbx.DeepCopy()
 			cacheSbx.ResourceVersion = tt.cacheRV
+			if tt.foreign {
+				apiSbx.Annotations[v1alpha1.AnnotationOwner] = "other"
+			}
 			if tt.checkpoint {
 				cacheSbx.Labels[v1alpha1.LabelSandboxClaimMethod] = v1alpha1.ClaimMethodCheckpoint
 				apiSbx.Labels[v1alpha1.LabelSandboxClaimMethod] = v1alpha1.ClaimMethodCheckpoint
@@ -608,8 +668,14 @@ func TestInfra_GetSandbox_StalenessFallback(t *testing.T) {
 			got, err := infraInstance.GetSandbox(t.Context(), infra.GetSandboxOptions{
 				Namespace: "team-a",
 				SandboxID: id,
+				User:      "user-x",
 			})
 			assert.Equal(t, tt.expectAPICalls, stub.getCalls.Load())
+			if tt.foreign {
+				require.ErrorIs(t, err, infra.ErrSandboxNotFound)
+				require.Nil(t, got)
+				return
+			}
 			if tt.replaced {
 				require.ErrorIs(t, err, infra.ErrSandboxNotFound)
 				require.ErrorIs(t, err, claim.ErrSandboxIdentityChanged)
@@ -961,17 +1027,17 @@ func TestInfra_CloneSandbox(t *testing.T) {
 	})
 
 	// Call CloneSandbox
-	opts := infra.CloneSandboxOptions{
+	opts := infra.CreateSandboxOptions{
 		User:             user,
-		CheckPointID:     checkpointID,
+		Source:           checkpointID,
 		WaitReadyTimeout: 30 * time.Second,
 	}
-	sbx, metrics, err := infraInstance.CloneSandbox(ctx, opts)
+	sbx, metrics, err := infraInstance.cloneSandbox(ctx, createOptions{CreateSandboxOptions: opts})
 
 	// Verify results
 	require.NoError(t, err)
 	require.NotNil(t, sbx)
-	native := sbx.(*Sandbox)
+	native := sbx
 	assert.Equal(t, user, native.Annotations[v1alpha1.AnnotationOwner])
 	assert.Equal(t, checkpointID, native.Labels[v1alpha1.LabelSandboxTemplate])
 	assert.Equal(t, "true", native.Labels[v1alpha1.LabelSandboxIsClaimed])
@@ -1005,17 +1071,17 @@ func TestInfra_CloneSandboxRetriesWaitReadyFailure(t *testing.T) {
 	}
 	t.Cleanup(func() { DefaultCreateSandbox = origCreateSandbox })
 
-	opts := infra.CloneSandboxOptions{
+	opts := infra.CreateSandboxOptions{
 		User:             "test-user",
-		CheckPointID:     checkpointID,
+		Source:           checkpointID,
 		WaitReadyTimeout: 20 * time.Millisecond,
 		// 5s allows the second attempt to run after the 1s exponential
 		// backoff initial wait, while the first attempt fails fast on
 		// WaitReady (20ms).
-		CloneTimeout: 5 * time.Second,
-		OpenKruise:   infra.OpenKruiseCloneOptions{ReserveFailedSandboxFor: ptr.To(consts.ReserveFailedSandboxNever)},
+		CreateTimeout: 5 * time.Second,
+		OpenKruise:    infra.OpenKruiseCreateOptions{ReserveFailedSandboxFor: ptr.To(lifecycle.ReserveFailedSandboxNever)},
 	}
-	sbx, metrics, err := infraInstance.CloneSandbox(t.Context(), opts)
+	sbx, metrics, err := infraInstance.cloneSandbox(t.Context(), createOptions{CreateSandboxOptions: opts})
 	require.NoError(t, err)
 	require.NotNil(t, sbx)
 	assert.Equal(t, 2, attempts)
@@ -1063,17 +1129,17 @@ func TestInfra_CloneSandboxDoesNotRetryCreateFailure(t *testing.T) {
 			}
 			t.Cleanup(func() { DefaultCreateSandbox = origCreateSandbox })
 
-			opts := infra.CloneSandboxOptions{
+			opts := infra.CreateSandboxOptions{
 				User:             "test-user",
-				CheckPointID:     checkpointID,
+				Source:           checkpointID,
 				WaitReadyTimeout: 30 * time.Second,
 				// 8s accommodates exponential backoff (1s, 2s, 4s) so
 				// transient retries succeed and the always-failing case
 				// still hits the deadline after multiple attempts.
-				CloneTimeout: 8 * time.Second,
-				OpenKruise:   infra.OpenKruiseCloneOptions{ReserveFailedSandboxFor: ptr.To(consts.ReserveFailedSandboxNever)},
+				CreateTimeout: 8 * time.Second,
+				OpenKruise:    infra.OpenKruiseCreateOptions{ReserveFailedSandboxFor: ptr.To(lifecycle.ReserveFailedSandboxNever)},
 			}
-			sbx, metrics, err := infraInstance.CloneSandbox(t.Context(), opts)
+			sbx, metrics, err := infraInstance.cloneSandbox(t.Context(), createOptions{CreateSandboxOptions: opts})
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), tt.expectError)
 			assert.Nil(t, sbx)
@@ -1120,14 +1186,14 @@ func TestInfra_CloneSandboxDoesNotRetryCSIMountFailure(t *testing.T) {
 	}
 	t.Cleanup(func() { DefaultCreateSandbox = origCreateSandbox })
 
-	opts := infra.CloneSandboxOptions{
+	opts := infra.CreateSandboxOptions{
 		User:             "test-user",
-		CheckPointID:     checkpointID,
+		Source:           checkpointID,
 		WaitReadyTimeout: 30 * time.Second,
-		CloneTimeout:     300 * time.Millisecond,
+		CreateTimeout:    300 * time.Millisecond,
 		Mounts:           cloneTestMounts(t, infraInstance, 1),
 	}
-	sbx, metrics, err := infraInstance.CloneSandbox(t.Context(), opts)
+	sbx, metrics, err := infraInstance.cloneSandbox(t.Context(), createOptions{CreateSandboxOptions: opts})
 	require.Error(t, err)
 	assert.Nil(t, sbx)
 	assert.Contains(t, err.Error(), "failed to perform csi mount")
@@ -1140,11 +1206,11 @@ func TestInfra_CloneSandboxTinyTimeoutStillAttempts(t *testing.T) {
 	lookup := &checkpointLookupTestCache{Provider: infraInstance.Cache}
 	infraInstance.Cache = lookup
 
-	sbx, _, err := infraInstance.CloneSandbox(t.Context(), infra.CloneSandboxOptions{
-		User:         "test-user",
-		CheckPointID: "missing-checkpoint",
-		CloneTimeout: RetryInterval / 2,
-	})
+	sbx, _, err := infraInstance.cloneSandbox(t.Context(), createOptions{CreateSandboxOptions: infra.CreateSandboxOptions{
+		User:          "test-user",
+		Source:        "missing-checkpoint",
+		CreateTimeout: RetryInterval / 2,
+	}})
 
 	assert.Nil(t, sbx)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
@@ -1319,18 +1385,15 @@ func (r *stubAPIReader) List(_ context.Context, _ client.ObjectList, _ ...client
 	panic("stubAPIReader.List: unexpected call from GetClaimedSandbox path")
 }
 
-type stubRouteReader map[string]string
+type stubRouteReader map[string]sandboxroute.Route
 
 func (r stubRouteReader) LoadRoute(sandboxID string) (sandboxroute.Route, bool) {
-	resourceVersion, ok := r[sandboxID]
-	if !ok {
-		return sandboxroute.Route{}, false
-	}
-	return sandboxroute.Route{ResourceVersion: resourceVersion}, true
+	route, ok := r[sandboxID]
+	return route, ok
 }
 
 func setRouteResourceVersion(infraInstance *Infra, sandboxID, resourceVersion string) {
-	infraInstance.Routes.(stubRouteReader)[sandboxID] = resourceVersion
+	infraInstance.Routes.(stubRouteReader)[sandboxID] = sandboxroute.Route{Namespace: "team-a", ResourceVersion: resourceVersion, Owner: "user"}
 }
 
 func newInfraWithRetryingCache(cache *retryingClaimedSandboxCache, apiObjects ...*v1alpha1.Sandbox) (*Infra, *stubAPIReader) {
@@ -1827,7 +1890,7 @@ func TestBuildClaimError_PreservesTerminalError(t *testing.T) {
 		name            string
 		err             error
 		lastError       error
-		failures        []infra.PickSandboxFailure
+		failures        []claim.PickSandboxFailure
 		expectErrorCode managererrors.ErrorCode
 		expectCause     bool
 	}{
@@ -1928,6 +1991,53 @@ func TestBuildCloneError(t *testing.T) {
 			if tt.expectSame {
 				assert.Same(t, tt.err, result)
 			}
+		})
+	}
+}
+
+func TestFinishCreationError(t *testing.T) {
+	tests := []struct {
+		name            string
+		err             error
+		operation       string
+		expectErrorCode managererrors.ErrorCode
+		expectContains  string
+	}{
+		{
+			name:            "BadRequest classification is preserved as-is",
+			err:             managererrors.NewError(managererrors.ErrorBadRequest, "quota exceeded"),
+			operation:       "claim",
+			expectErrorCode: managererrors.ErrorBadRequest,
+			// Preserved verbatim, not re-wrapped with operation.
+			expectContains: "quota exceeded",
+		},
+		{
+			name:            "Internal classification is preserved as-is",
+			err:             managererrors.NewError(managererrors.ErrorInternal, "platform issue"),
+			operation:       "claim",
+			expectErrorCode: managererrors.ErrorInternal,
+			expectContains:  "platform issue",
+		},
+		{
+			name:            "NotFound classification is preserved as-is",
+			err:             managererrors.NewError(managererrors.ErrorNotFound, "template missing"),
+			operation:       "claim",
+			expectErrorCode: managererrors.ErrorNotFound,
+			expectContains:  "template missing",
+		},
+		{
+			name:            "untyped error is wrapped as Internal with context",
+			err:             fmt.Errorf("retry exhausted"),
+			operation:       "claim",
+			expectErrorCode: managererrors.ErrorInternal,
+			expectContains:  "failed to claim sandbox: retry exhausted",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := finishCreation(t.Context(), createOptions{}, nil, tt.err, tt.operation)
+			assert.Equal(t, tt.expectErrorCode, managererrors.GetErrCode(result))
+			assert.Contains(t, result.Error(), tt.expectContains)
 		})
 	}
 }

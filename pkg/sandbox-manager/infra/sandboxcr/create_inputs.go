@@ -25,13 +25,13 @@ import (
 
 	"github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/lifecycle/claim"
-	"github.com/openkruise/agents/pkg/sandbox-manager/config"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/sandboxid"
 	"github.com/openkruise/agents/pkg/utils"
 	annotationutils "github.com/openkruise/agents/pkg/utils/annotations"
 	"github.com/openkruise/agents/pkg/utils/csiutils"
+	"github.com/openkruise/agents/pkg/utils/runtime/config"
 	timeoututils "github.com/openkruise/agents/pkg/utils/timeout"
 )
 
@@ -146,7 +146,7 @@ func (mounts requestMounts) applyStorageAuth(annotations map[string]string) {
 	}
 }
 
-func (i *Infra) resolveRequestMounts(ctx context.Context, mounts []infra.MountConfig) (requestMounts, error) {
+func (i *Infra) resolveRequestMounts(ctx context.Context, mounts []infra.MountConfig, metadata map[string]string) (requestMounts, error) {
 	if len(mounts) == 0 {
 		return requestMounts{}, nil
 	}
@@ -175,11 +175,9 @@ func (i *Infra) resolveRequestMounts(ctx context.Context, mounts []infra.MountCo
 		options.MountOptionList = append(options.MountOptionList, config.MountConfig{Driver: driver, PublishRequest: request})
 	}
 	resolved := requestMounts{options: options}
-	if csiutils.BuildStorageAuthAnnotation != nil {
-		resolved.authKey, resolved.authValue, err = csiutils.BuildStorageAuthAnnotation(ctx, i.Cache.GetClient(), configs)
-		if err != nil {
-			return requestMounts{}, managererrors.WrapError(managererrors.ErrorInternal, err, "%s", err)
-		}
+	resolved.authKey, resolved.authValue, err = csiutils.BuildRequestStorageAuthAnnotation(ctx, i.Cache.GetClient(), configs, metadata)
+	if err != nil {
+		return requestMounts{}, managererrors.WrapError(managererrors.ErrorInternal, err, "%s", err)
 	}
 	return resolved, nil
 }

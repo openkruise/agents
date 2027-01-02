@@ -5,6 +5,9 @@ on:
     branches:
       - master
       - release-*
+    paths-ignore:
+      - '.agents/**'
+      - 'AGENTS.md'
   pull_request:
     paths:
       - 'pkg/servers/e2b/volume*.go'
@@ -14,6 +17,7 @@ on:
       - 'pkg/sandbox-manager/api*.go'
       - 'pkg/sandbox-manager/infra/interface.go'
       - 'pkg/sandbox-manager/infra/sandboxcr/volume*.go'
+      - 'pkg/volumesize/**'
       - 'test/e2b/test_volumes.py'
       - 'test/e2b/assets/volume-storageclass.yaml'
       - 'hack/setup-volume-e2e.sh'

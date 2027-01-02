@@ -41,6 +41,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	agents "github.com/openkruise/agents/api/v1alpha1"
+	sessionbinding "github.com/openkruise/agents/pkg/sessionservice/binding"
 	"github.com/openkruise/agents/pkg/utils/defaults"
 )
 
@@ -72,6 +73,11 @@ func TestValidation(t *testing.T) {
 	scheme := runtime.NewScheme()
 	require.NoError(t, agents.AddToScheme(scheme))
 	handler := &ValidatingHandler{Decoder: admission.NewDecoder(scheme)}
+	reclaim := func(o *agents.SessionService) {
+		o.Spec.PauseStrategy = &agents.PauseStrategy{Type: agents.PauseStrategyReclaim}
+		o.Spec.VolumeClaimTemplates = nil
+		o.Spec.Template.Spec.Containers[0].VolumeMounts = nil
+	}
 	for _, tc := range []struct {
 		name    string
 		oldEdit func(*agents.SessionService)
@@ -81,6 +87,20 @@ func TestValidation(t *testing.T) {
 		message string
 	}{
 		{name: "create", allowed: true},
+		{name: "Reclaim without persistent state", edit: reclaim, allowed: true},
+		{name: "Reclaim with memory", edit: func(o *agents.SessionService) {
+			reclaim(o)
+			o.Spec.PersistentContents = []string{"memory"}
+		}, message: "spec.persistentContents"},
+		{name: "add ip persistence to Reclaim", update: true, oldEdit: reclaim, edit: func(o *agents.SessionService) {
+			o.Spec.PersistentContents = []string{"ip"}
+		}, message: "spec.persistentContents"},
+		{name: "enable Reclaim with PVC", update: true, edit: func(o *agents.SessionService) {
+			o.Spec.PauseStrategy = &agents.PauseStrategy{Type: agents.PauseStrategyReclaim}
+		}, message: "spec.volumeClaimTemplates"},
+		{name: "metadata update on legacy Reclaim spec", update: true, allowed: true, oldEdit: func(o *agents.SessionService) {
+			o.Spec.PauseStrategy = &agents.PauseStrategy{Type: agents.PauseStrategyReclaim}
+		}, edit: func(o *agents.SessionService) { o.Finalizers = []string{"example.com/cleanup"} }},
 		{name: "longest service DNS name", edit: func(p *agents.SessionService) { p.Name = strings.Repeat("a", 63) }, allowed: true},
 		{name: "service DNS name too long", edit: func(p *agents.SessionService) { p.Name = strings.Repeat("a", 64) }},
 		{name: "dotted service name", edit: func(p *agents.SessionService) { p.Name = "service.example" }},
@@ -212,6 +232,18 @@ func TestDefaulting(t *testing.T) {
 	scheme := runtime.NewScheme()
 	require.NoError(t, agents.AddToScheme(scheme))
 	handler := &Defaulter{Decoder: admission.NewDecoder(scheme)}
+	t.Run("discard copied credentials only on creation", func(t *testing.T) {
+		obj := fixture()
+		obj.Annotations = map[string]string{sessionbinding.AccessTokenAnnotation: "previous", "example.org/note": "keep"}
+		response := handler.Handle(t.Context(), request(t, obj, nil))
+		require.True(t, response.Allowed)
+		require.Len(t, response.Patches, 1)
+		require.Equal(t, "remove", response.Patches[0].Operation)
+		require.Equal(t, "/metadata/annotations/agents.kruise.io~1access-token", response.Patches[0].Path)
+		response = handler.Handle(t.Context(), request(t, obj, fixture()))
+		require.True(t, response.Allowed)
+		require.Empty(t, response.Patches)
+	})
 	for _, token := range []*bool{nil, ptr.To(false), ptr.To(true)} {
 		obj := fixture()
 		obj.Spec.Template.Spec.AutomountServiceAccountToken = token

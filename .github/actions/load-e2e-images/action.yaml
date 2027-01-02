@@ -1,0 +1,23 @@
+name: Load E2B and gateway images
+description: Import this run's four product images and the cached test images into Kind.
+runs:
+  using: composite
+  steps:
+    - name: Download product images
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        pattern: e2e-image-*
+        path: ${{ runner.temp }}/e2e-images
+        merge-multiple: true
+    - name: Load images into Kind
+      shell: bash
+      run: |
+        # Import the archives directly, without a second copy in the host Docker daemon.
+        for image in agent-sandbox-controller sandbox-manager agent-runtime sandbox-gateway; do
+          echo "Loading $image into $KIND_CLUSTER_NAME"
+          kind load image-archive --name "$KIND_CLUSTER_NAME" "$RUNNER_TEMP/e2e-images/$image.tar"
+        done
+        for image in "$CODE_INTERPRETER_IMG" "$INPLACE_UPDATE_IMG"; do
+          kind load docker-image --name "$KIND_CLUSTER_NAME" "$image"
+          docker rmi "$image"
+        done

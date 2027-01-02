@@ -39,7 +39,7 @@ func TestAllocationRequiresFreshAdmission(t *testing.T) {
 	if err := c.Update(t.Context(), parent); err != nil {
 		t.Fatal(err)
 	}
-	_, err = m.Create(t.Context(), admitted, "000000000000000session")
+	_, err = m.CreateWithRouteFilter(t.Context(), admitted, "000000000000000session", nil)
 	if !errors.Is(err, session.ErrPolicyChanged) {
 		t.Fatalf("changed policy was silently adopted: %v", err)
 	}
@@ -62,7 +62,7 @@ func TestMetadataUpdatePreservesAdmission(t *testing.T) {
 	if err := c.Update(t.Context(), parent); err != nil {
 		t.Fatal(err)
 	}
-	result, err := m.Create(t.Context(), admitted, "000000000000000session")
+	result, err := m.CreateWithRouteFilter(t.Context(), admitted, "000000000000000session", nil)
 	if err != nil || result.Name != "first" {
 		t.Fatalf("unrelated parent update invalidated admission: result=%+v err=%v", result, err)
 	}
@@ -76,7 +76,7 @@ func TestAllocationDoesNotReturnRuntimeCredentials(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	result, err := m.Create(t.Context(), parent, "000000000000000session")
+	result, err := m.CreateWithRouteFilter(t.Context(), parent, "000000000000000session", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -107,7 +107,7 @@ func TestPolicyChangeDoesNotForgetUnknownWriteTarget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = m.Create(t.Context(), parent, "000000000000000session")
+	_, err = m.CreateWithRouteFilter(t.Context(), parent, "000000000000000session", nil)
 	var failure *session.Error
 	if !errors.As(err, &failure) || failure.Reason != "SessionAllocationUnavailable" || !errors.Is(err, session.ErrPolicyChanged) {
 		t.Fatalf("uncertain write allowed admission restart: %v", err)

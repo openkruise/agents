@@ -20,8 +20,6 @@ import (
 	"fmt"
 	"path"
 	"strings"
-
-	"github.com/openkruise/agents/api/v1alpha1"
 )
 
 func validateMountPoint(mountPoint string) error {
@@ -75,6 +73,7 @@ func parseAndValidatePersistentContents(contents string) ([]string, error) {
 		return nil, nil
 	}
 
+	const memory, filesystem = "memory", "filesystem"
 	parts := strings.Split(contents, ",")
 	result := make(map[string]struct{})
 
@@ -85,9 +84,9 @@ func parseAndValidatePersistentContents(contents string) ([]string, error) {
 		}
 
 		// Validate each value
-		if part != v1alpha1.CheckpointPersistentContentMemory && part != v1alpha1.CheckpointPersistentContentFilesystem {
+		if part != memory && part != filesystem {
 			return nil, fmt.Errorf("invalid persistent content %q, only %q and %q are allowed",
-				part, v1alpha1.CheckpointPersistentContentMemory, v1alpha1.CheckpointPersistentContentFilesystem)
+				part, memory, filesystem)
 		}
 
 		result[part] = struct{}{}

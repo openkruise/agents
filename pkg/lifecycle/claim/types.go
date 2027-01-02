@@ -17,114 +17,18 @@ limitations under the License.
 package claim
 
 import (
-	"context"
 	"fmt"
 	"strings"
 	"time"
 
-	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/sandboxmetrics"
+	"github.com/openkruise/agents/pkg/sandboxresource"
 	runtimeclient "github.com/openkruise/agents/pkg/utils/runtime"
 	runtimeconfig "github.com/openkruise/agents/pkg/utils/runtime/config"
 )
-
-const bytesPerMiB = int64(1024 * 1024)
-
-// ResourceList is a neutral, backend-independent summary of a sandbox's CPU,
-// memory, and disk footprint.
-type ResourceList struct {
-	CPUMilli   int64
-	MemoryMB   int64
-	DiskSizeMB int64
-}
-
-// SandboxResource pairs the requested and limiting ResourceList of a sandbox.
-type SandboxResource struct {
-	Requests ResourceList
-	Limits   ResourceList
-}
-
-// Effective returns the per-dimension resource footprint: limits win and
-// requests fill only the dimensions limits leave at zero.
-func (r SandboxResource) Effective() ResourceList {
-	out := r.Limits
-	if out.CPUMilli == 0 {
-		out.CPUMilli = r.Requests.CPUMilli
-	}
-	if out.MemoryMB == 0 {
-		out.MemoryMB = r.Requests.MemoryMB
-	}
-	if out.DiskSizeMB == 0 {
-		out.DiskSizeMB = r.Requests.DiskSizeMB
-	}
-	return out
-}
-
-func memoryBytesToFloorMiB(q resource.Quantity) int64 {
-	return q.Value() / bytesPerMiB
-}
-
-func memoryBytesToCeilMiB(q resource.Quantity) int64 {
-	bytes := q.Value()
-	if bytes <= 0 {
-		return 0
-	}
-	return (bytes + bytesPerMiB - 1) / bytesPerMiB
-}
-
-func calculateResourceList(
-	containers []corev1.Container,
-	pick func(corev1.ResourceRequirements) corev1.ResourceList,
-	memoryToMiB func(resource.Quantity) int64,
-) ResourceList {
-	out := ResourceList{}
-	for _, container := range containers {
-		resources := pick(container.Resources)
-		if resources == nil {
-			continue
-		}
-		if cpu, ok := resources[corev1.ResourceCPU]; ok {
-			out.CPUMilli += cpu.MilliValue()
-		}
-		if memory, ok := resources[corev1.ResourceMemory]; ok {
-			out.MemoryMB += memoryToMiB(memory)
-		}
-		if disk, ok := resources[corev1.ResourceEphemeralStorage]; ok {
-			out.DiskSizeMB += disk.Value() / bytesPerMiB
-		}
-	}
-	return out
-}
-
-// CalculateResourceFromContainers sums resource requests and limits from a list
-// of containers.
-func CalculateResourceFromContainers(containers []corev1.Container) SandboxResource {
-	requests := calculateResourceList(containers, func(r corev1.ResourceRequirements) corev1.ResourceList {
-		return r.Requests
-	}, memoryBytesToFloorMiB)
-	limits := calculateResourceList(containers, func(r corev1.ResourceRequirements) corev1.ResourceList {
-		return r.Limits
-	}, memoryBytesToCeilMiB)
-	return SandboxResource{
-		Requests: requests,
-		Limits:   limits,
-	}
-}
-
-// SandboxAdmission is the neutral quota admission hook pair used by the claim
-// engine. Acquire reserves capacity for a lock string before a sandbox is
-// locked; Release gives it back. Both are optional and may be nil.
-type SandboxAdmission struct {
-	Acquire func(ctx context.Context, lockString string, resource SandboxResource) error
-	Release func(ctx context.Context, lockString string) error
-}
-
-// SandboxAdmissionReleaseTimeout bounds the detached context used to release
-// admission after a failed claim so a slow quota backend cannot block cleanup.
-const SandboxAdmissionReleaseTimeout = 250 * time.Millisecond
 
 // LockType records how a claimed sandbox was secured.
 type LockType string
@@ -135,6 +39,14 @@ const (
 	LockTypeSpeculate = LockType("speculate")
 )
 
+// PinnedBuild binds a claim to one Build. Each attempt reads the current warm stock.
+type PinnedBuild struct {
+	Version  *v1alpha1.SandboxTemplate
+	Revision string // Workload hash shared by equivalent Builds.
+	// Metadata supplies the delivery labels and cold-start identity for this attempt.
+	Metadata metav1.ObjectMeta
+}
+
 // Options drives native claim execution for sandboxcr and the SandboxClaim controller.
 type Options struct {
 	Namespace string `json:"namespace,omitempty"`
@@ -142,11 +54,11 @@ type Options struct {
 	User string `json:"user"`
 	// Template specifies the pool to claim sandbox from, Required
 	Template string `json:"template"`
-	// PrepareNewSandbox supplies a new sandbox instead of selecting from a pool.
-	PrepareNewSandbox func(context.Context) (*Sandbox, error) `json:"-"`
+	// PinnedBuild selects warm stock and the cold-start template for this attempt.
+	PinnedBuild *PinnedBuild `json:"-"`
 	// CandidateCounts is the maximum number of available sandboxes to select from the cache
-	CandidateCounts int               `json:"candidateCounts"`
-	Admission       *SandboxAdmission `json:"-"`
+	CandidateCounts int                               `json:"candidateCounts"`
+	Admission       *sandboxresource.SandboxAdmission `json:"-"`
 	// Set Modifier to modify the Sandbox before it is updated. Returning an error aborts persistence.
 	Modifier func(sandbox Handle) error `json:"-"`
 	// AutoPausePolicy replaces the complete auto-pause policy of the claimed
@@ -162,9 +74,9 @@ type Options struct {
 	ProbeUpdatesEnabled bool `json:"-"`
 	// ReserveFailedSandboxFor controls how long failed sandboxes are kept for debugging.
 	//   nil                          — backend default (DefaultReserveFailedSandboxFor)
-	//   ReserveFailedSandboxNever    — delete immediately
+	//   zero                         — delete immediately
 	//   positive                     — reserve for that duration, then delete
-	//   ReserveFailedSandboxForever  — reserve forever (never delete)
+	//   negative                     — retain without adding a deadline
 	ReserveFailedSandboxFor *time.Duration `json:"reserveFailedSandboxFor"`
 	// Set InplaceUpdate to trigger an inplace-update (image and/or resources)
 	InplaceUpdate *InplaceUpdateOptions `json:"inplaceUpdate"`
@@ -188,10 +100,8 @@ type Options struct {
 	// A creating sandbox lasts for SpeculateCreatingDuration may be picked as a candidate when no available ones in SandboxSets.
 	// Set to 0 to disable speculation feature
 	SpeculateCreatingDuration time.Duration `json:"speculateCreatingDuration"`
-	// UserMetadataKeys records the keys of user-specified labels/annotations
-	// added during claim (from SandboxClaim.Spec). Only the independent Sandbox
-	// controller consumes it, through the cleanup flow that returns the sandbox
-	// to the pool.
+	// UserMetadataKeys tracks claim overrides so the controller can preserve
+	// Pod metadata on Reclaim and clear user metadata on recycle.
 	UserMetadataKeys *v1alpha1.UpdatedMetadataInClaim `json:"-"`
 	// Claim is the SandboxClaim that triggers this claim. May be nil for
 	// non-CRD paths such as the E2B API. IdentityProvider implementations must
@@ -218,20 +128,24 @@ type Options struct {
 // (no in-memory token), so the traffic access token is returned out-of-band on
 // the claimed Handle instead.
 type Metrics struct {
-	ClaimResults        []sandboxmetrics.SandboxClaimResult
-	CreationResults     []SandboxCreationResult
-	Retries             int
-	Total               time.Duration
-	Wait                time.Duration
-	RetryCost           time.Duration
-	PickAndLock         time.Duration
-	WaitReady           time.Duration
-	InitRuntime         time.Duration
-	CSIMount            time.Duration
-	SecurityToken       time.Duration
-	TrafficToken        time.Duration
-	LockType            LockType
-	LastError           error
+	ClaimResults    []sandboxmetrics.SandboxClaimResult
+	CreationResults []SandboxCreationResult
+	Retries         int
+	Total           time.Duration
+	Wait            time.Duration
+	RetryCost       time.Duration
+	PickAndLock     time.Duration
+	WaitReady       time.Duration
+	InitRuntime     time.Duration
+	CSIMount        time.Duration
+	SecurityToken   time.Duration
+	TrafficToken    time.Duration
+	LockType        LockType
+	// LastError is the most recent attempt error. It is excluded from JSON
+	// because error values do not round-trip: they marshal as an empty object,
+	// and a persisted snapshot that cannot be read back is worse than one
+	// without the error text. Failures reach callers through the returned error.
+	LastError           error `json:"-"`
 	PickSandboxFailures []PickSandboxFailure
 }
 

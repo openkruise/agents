@@ -42,6 +42,7 @@ import (
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/autopause"
 	"github.com/openkruise/agents/pkg/sandboxtemplate"
+	"github.com/openkruise/agents/pkg/utils"
 	"github.com/openkruise/agents/pkg/utils/fieldindex"
 	webhookutils "github.com/openkruise/agents/pkg/webhook/utils"
 )
@@ -76,8 +77,7 @@ func (h *SandboxSetValidatingHandler) Handle(ctx context.Context, req admission.
 	// Occupancy is a creation-time concern: names are immutable, so re-checking
 	// an acknowledged pool on UPDATE would turn the create-time name race into
 	// a permanent 409 lockout. Names that are not valid label values can never
-	// equal the template-name label (DNS1123 label, <=63 chars), so the List is
-	// skipped for them entirely.
+	// equal the template-name label, so skip the List for them.
 	if req.Operation == admissionv1.Create && len(utilvalidation.IsValidLabelValue(obj.Name)) == 0 {
 		versions := &agentsv1alpha1.SandboxTemplateList{}
 		if err := h.Client.List(ctx, versions, client.InNamespace(obj.Namespace), client.MatchingFields{fieldindex.IndexNameForTemplateName: obj.Name}); err != nil {
@@ -93,17 +93,29 @@ func (h *SandboxSetValidatingHandler) Handle(ctx context.Context, req admission.
 	// temporarily not Ready. The /scale subresource bypasses this webhook, so
 	// the controller-side validateTemplateRef is the steady-state backstop.
 	templateRefChanged := true
+	reclaimNewlyEnabled := false
+	reclaim := obj.Spec.PauseStrategy != nil && obj.Spec.PauseStrategy.Type == agentsv1alpha1.PauseStrategyReclaim
 	if req.Operation == admissionv1.Update {
 		old := &agentsv1alpha1.SandboxSet{}
 		if err := h.Decoder.DecodeRaw(req.OldObject, old); err != nil {
 			return admission.Errored(http.StatusBadRequest, err)
 		}
 		templateRefChanged = !equality.Semantic.DeepEqual(old.Spec.TemplateRef, obj.Spec.TemplateRef)
+		// Enabling Reclaim also changes volume compatibility for an existing reference.
+		reclaimNewlyEnabled = reclaim && (old.Spec.PauseStrategy == nil ||
+			old.Spec.PauseStrategy.Type != agentsv1alpha1.PauseStrategyReclaim)
 	}
-	if obj.Spec.TemplateRef != nil && templateRefChanged {
+	if obj.Spec.TemplateRef != nil && (templateRefChanged || reclaimNewlyEnabled) {
 		template := &agentsv1alpha1.SandboxTemplate{}
 		err := h.Client.Get(ctx, client.ObjectKey{Namespace: obj.Namespace, Name: obj.Spec.TemplateRef.Name}, template)
 		if err == nil {
+			if reclaim && utils.PodTemplateHasPVC(template.Spec.Template) {
+				return admission.Errored(http.StatusUnprocessableEntity, field.Forbidden(field.NewPath("spec", "templateRef"),
+					"pauseStrategy.type=Reclaim cannot use a template with PVC volumes"))
+			}
+			if !templateRefChanged {
+				return admission.Allowed("")
+			}
 			if sandboxtemplate.IsBuildVersion(template) {
 				if template.DeletionTimestamp != nil || !sandboxtemplate.IsStaticReady(template) {
 					return admission.Errored(http.StatusUnprocessableEntity, field.Forbidden(field.NewPath("spec", "templateRef"), "only Ready static Versions can be referenced"))
@@ -163,6 +175,12 @@ func validateSandboxSetSpec(spec agentsv1alpha1.SandboxSetSpec, fldPath *field.P
 
 	errList = append(errList, autopause.ValidateProbes(spec.Probes, fldPath.Child("probes"))...)
 	errList = append(errList, autopause.ValidateAutoPausePolicy(spec.AutoPausePolicy, spec.Probes, fldPath.Child("autoPausePolicy"))...)
+
+	// A Reclaim pool is defined here, so the combinations it cannot honor are
+	// rejected here rather than later, when every Sandbox the pool creates fails
+	// its own admission.
+	errList = append(errList, webhookutils.ValidateReclaimPauseStrategy(spec.PauseStrategy,
+		len(spec.VolumeClaimTemplates), spec.Template, spec.PersistentContents, fldPath)...)
 
 	return errList
 }

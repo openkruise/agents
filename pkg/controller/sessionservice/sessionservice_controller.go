@@ -45,6 +45,7 @@ import (
 	sessionbinding "github.com/openkruise/agents/pkg/sessionservice/binding"
 	"github.com/openkruise/agents/pkg/utils/expectations"
 	"github.com/openkruise/agents/pkg/utils/fieldindex"
+	runtimeconfig "github.com/openkruise/agents/pkg/utils/runtime/config"
 )
 
 var controllerKind = agents.GroupVersion.WithKind("SessionService")
@@ -61,6 +62,9 @@ const (
 const drainAction expectations.ScaleAction = "drain"
 
 const revisionUIDIndex = "sessionServiceUID"
+
+// revisionHistoryLimit bounds the unused ControllerRevisions kept per SessionService.
+const revisionHistoryLimit = 10
 
 // Add registers the SessionService controller when its API is available.
 func Add(mgr manager.Manager) error {
@@ -133,7 +137,7 @@ func (r *Reconciler) parentExpectationCleanup() predicate.Funcs {
 // +kubebuilder:rbac:groups=agents.kruise.io,resources=sessionservices/scale,verbs=get;update;patch
 // +kubebuilder:rbac:groups=agents.kruise.io,resources=sandboxes,verbs=get;list;watch;create;delete;patch
 // +kubebuilder:rbac:groups=core,resources=events,verbs=create;update;patch
-// +kubebuilder:rbac:groups=apps,resources=controllerrevisions,verbs=get;list;watch;create
+// +kubebuilder:rbac:groups=apps,resources=controllerrevisions,verbs=get;list;watch;create;delete
 
 func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	parent := &agents.SessionService{}
@@ -150,6 +154,26 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	}
 	log := logf.FromContext(ctx).WithValues("sessionService", req.NamespacedName, "sessionServiceUID", parent.UID)
 	ctx = logf.IntoContext(ctx, log)
+	// Only absence requests issuance. Replacing a nonempty value during
+	// reconciliation would silently rotate a credential distributed to clients.
+	// The Gateway rejects malformed values until an administrator corrects
+	// the annotation or removes it to request a new token.
+	if token := parent.Annotations[sessionbinding.AccessTokenAnnotation]; token == "" {
+		// Fence competing issuers and stale observations of a recreated service.
+		// The patch response also supplies the resource version for status updates.
+		base := parent.DeepCopy()
+		if parent.Annotations == nil {
+			parent.Annotations = make(map[string]string)
+		}
+		parent.Annotations[sessionbinding.AccessTokenAnnotation] = runtimeconfig.NewDefaultAccessToken()
+		if err := r.Patch(ctx, parent, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
+			return ctrl.Result{}, fmt.Errorf("issue SessionService access token: %w", err)
+		}
+		log.Info("Issued SessionService access token")
+	} else if r.recorder != nil && !sessionbinding.ValidAccessToken(token) {
+		r.recorder.Eventf(parent, corev1.EventTypeWarning, "InvalidAccessToken",
+			"Invalid access token format. Correct the %s annotation or remove it to issue a new token.", sessionbinding.AccessTokenAnnotation)
+	}
 	var snapshot agents.SandboxList
 	if err := r.List(ctx, &snapshot, client.InNamespace(parent.Namespace),
 		client.MatchingFields{fieldindex.IndexNameForOwnerRefUID: string(parent.UID)},
@@ -176,7 +200,13 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	if !expiry.IsZero() {
 		untilExpiry = max(time.Nanosecond, time.Until(expiry))
 	}
-	if err := errors.Join(sessionErr, replicaErr, r.updateStatus(ctx, parent, status)); err != nil {
+	statusErr := r.updateStatus(ctx, parent, status)
+	var pruneErr error
+	// Prune only after the revisions to keep are committed to status.
+	if replicaErr == nil && statusErr == nil {
+		pruneErr = r.pruneRevisions(ctx, parent, members, status)
+	}
+	if err := errors.Join(sessionErr, replicaErr, statusErr, pruneErr); err != nil {
 		if ctx.Err() != nil {
 			return ctrl.Result{}, err
 		}

@@ -486,6 +486,7 @@ func TestCreateAPIKeyPermissionMiddleware(t *testing.T) {
 		expectCode  int
 		expectTeam  string
 		expectError string
+		cancel      bool
 	}{
 		{
 			name:       "no teamName creates key in caller team",
@@ -534,14 +535,29 @@ func TestCreateAPIKeyPermissionMiddleware(t *testing.T) {
 			user:        adminUser,
 			request:     models.NewTeamAPIKey{Name: "missing-team", TeamName: "missing-team"},
 			expectCode:  http.StatusBadRequest,
-			expectError: "namespace",
+			expectError: "does not exist",
 		},
 		{
 			name:        "admin targeting invalid namespace fails",
 			user:        adminUser,
 			request:     models.NewTeamAPIKey{Name: "invalid-team", TeamName: "INVALID_TEAM"},
 			expectCode:  http.StatusBadRequest,
-			expectError: "namespace",
+			expectError: "does not exist",
+		},
+		{
+			name:        "namespace lookup failure prevents issuance",
+			user:        adminUser,
+			request:     models.NewTeamAPIKey{Name: "lookup-failure", TeamName: "team-a"},
+			expectCode:  http.StatusInternalServerError,
+			expectError: `Failed to validate Kubernetes namespace "team-a": context canceled`,
+			cancel:      true,
+		},
+		{
+			name:       "admin team remains exempt when namespace lookup cannot run",
+			user:       adminUser,
+			request:    models.NewTeamAPIKey{Name: "admin-no-lookup"},
+			expectTeam: models.AdminTeamName,
+			cancel:     true,
 		},
 	}
 
@@ -549,6 +565,11 @@ func TestCreateAPIKeyPermissionMiddleware(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			req := NewRequest(t, nil, tt.request, nil, tt.user)
 			ctx := context.WithValue(logs.NewContext(), userContextKey, tt.user)
+			if tt.cancel {
+				canceled, cancel := context.WithCancel(ctx)
+				cancel()
+				ctx = canceled
+			}
 			ctx, apiError := controller.CheckCreateAPIKeyPermission(ctx, req)
 			if tt.expectError != "" {
 				require.NotNil(t, apiError)
@@ -557,6 +578,12 @@ func TestCreateAPIKeyPermissionMiddleware(t *testing.T) {
 				return
 			}
 			require.Nil(t, apiError)
+			if tt.cancel {
+				request, ok := ctx.Value(newAPIKeyRequestContextKey).(*models.NewTeamAPIKey)
+				require.True(t, ok)
+				assert.Equal(t, tt.expectTeam, request.TeamName)
+				return
+			}
 
 			resp, apiError := controller.CreateAPIKey(req.WithContext(ctx))
 			require.Nil(t, apiError)

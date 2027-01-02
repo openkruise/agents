@@ -233,6 +233,37 @@ func TestSandboxManagerRunStartupOrder(t *testing.T) {
 	}
 }
 
+type initialRouteCache struct {
+	quotaInitCache
+}
+
+func (c *initialRouteCache) Run(context.Context) error {
+	if c.lastHandler == nil {
+		return stderrors.New("route handler not registered before cache startup")
+	}
+	sandbox := getSandboxForApiTest("initial")
+	sandbox.UID = "uid-a"
+	sandbox.ResourceVersion = "10"
+	c.lastHandler.OnAdd(sandbox, true)
+	return nil
+}
+
+func TestSandboxManagerRunInstallsInitialRoute(t *testing.T) {
+	opts := config.InitOptions(config.SandboxManagerOptions{})
+	manager, err := NewSandboxManagerBuilder(opts).
+		WithCustomInfra(func() (infra.Builder, error) {
+			return sandboxcr.NewInfraBuilder(opts).WithCache(&initialRouteCache{}), nil
+		}).Build()
+	require.NoError(t, err)
+	t.Cleanup(func() { manager.Stop(context.Background()) })
+	manager.transportsStarted = true // No listeners are needed to verify local route replay.
+
+	require.NoError(t, manager.Run(t.Context()))
+	route, present := manager.proxy.LoadRoute("default--test-sandbox-initial")
+	require.True(t, present)
+	assert.Equal(t, testUser, route.Owner)
+}
+
 func TestSandboxManagerRunPeerSecurityFailsBeforeProxy(t *testing.T) {
 	events := []string{}
 	recorded := &staticPeers{events: &events}

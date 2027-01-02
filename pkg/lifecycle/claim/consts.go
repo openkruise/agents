@@ -16,26 +16,7 @@ limitations under the License.
 
 package claim
 
-import (
-	"time"
-)
-
-// Neutral pool/claim defaults shared by the sandbox-manager E2B path and the
-// SandboxClaim controller. Manager-only values (quota-redis tuning, ExtProcPort,
-// ShutdownTimeout) stay in pkg/sandbox-manager/consts.
 const (
 	DefaultPoolingCandidateCounts = 100
-	DefaultWaitReadyTimeout       = 60 * time.Second
-	DefaultClaimWorkers           = 500
-	DefaultCreateQPS              = 49
-)
-
-// Sentinel values for ReserveFailedSandboxFor.
-const (
-	// ReserveFailedSandboxNever instructs the backend to delete a failed
-	// sandbox immediately instead of keeping it around.
-	ReserveFailedSandboxNever = time.Duration(0)
-	// ReserveFailedSandboxForever instructs the backend to keep a failed
-	// sandbox indefinitely for debugging.
-	ReserveFailedSandboxForever = time.Duration(-1)
+	DefaultMaxClaimAttempts       = 10
 )

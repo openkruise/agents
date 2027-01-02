@@ -656,31 +656,56 @@ func TestInitialize_ExternalWebhookGate(t *testing.T) {
 	})
 }
 
-func TestDefaultSandboxInitializer_ExternalWebhookRejected(t *testing.T) {
-	externalhook.Register(&fakeGateApprover{err: fmt.Errorf("%w: declined", externalhook.ErrRejected)})
-	t.Cleanup(func() { externalhook.Register(nil) })
-
-	fc := fake.NewClientBuilder().WithScheme(scheme).Build()
-	recorder := record.NewFakeRecorder(10)
-	initializer := &defaultSandboxInitializer{
-		client:          fc,
-		apiReader:       fc,
-		storageRegistry: storages.NewStorageProvider(),
-		recorder:        recorder,
+func TestDefaultSandboxInitializer_ExternalWebhookFailures(t *testing.T) {
+	tests := []struct {
+		name       string
+		initErr    error
+		wantReason string
+	}{
+		{
+			name:       "explicit rejection",
+			initErr:    fmt.Errorf("%w: declined", externalhook.ErrRejected),
+			wantReason: agentsv1alpha1.SandboxConditionRuntimeInitReasonExternalWebhookRejected,
+		},
+		{
+			name:       "invalid metadata",
+			initErr:    fmt.Errorf("%w: too many parameters", externalhook.ErrInvalidMetadata),
+			wantReason: agentsv1alpha1.SandboxConditionRuntimeInitReasonExternalWebhookInvalidMetadata,
+		},
+		{
+			name:       "generic error",
+			initErr:    errors.New("initialization failed"),
+			wantReason: agentsv1alpha1.SandboxConditionRuntimeInitReasonFailed,
+		},
 	}
-	box := &agentsv1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{
-		Name:        "test-sandbox-webhook-rejected",
-		Namespace:   "default",
-		Annotations: map[string]string{agentsv1alpha1.AnnotationExternalSandboxWebhook: "true"},
-	}}
-	newStatus := &agentsv1alpha1.SandboxStatus{}
-	err := initializer.Initialize(t.Context(), box, newStatus)
-	require.Error(t, err)
-	assert.ErrorIs(t, err, externalhook.ErrRejected)
-	initCond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.RuntimeInitialized))
-	require.NotNil(t, initCond)
-	assert.Equal(t, metav1.ConditionFalse, initCond.Status)
-	assert.Equal(t, agentsv1alpha1.SandboxConditionRuntimeInitReasonExternalWebhookRejected, initCond.Reason)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			externalhook.Register(&fakeGateApprover{err: tt.initErr})
+			t.Cleanup(func() { externalhook.Register(nil) })
+
+			fc := fake.NewClientBuilder().WithScheme(scheme).Build()
+			recorder := record.NewFakeRecorder(10)
+			initializer := &defaultSandboxInitializer{
+				client:          fc,
+				apiReader:       fc,
+				storageRegistry: storages.NewStorageProvider(),
+				recorder:        recorder,
+			}
+			box := &agentsv1alpha1.Sandbox{ObjectMeta: metav1.ObjectMeta{
+				Name:        "test-sandbox-webhook-failure",
+				Namespace:   "default",
+				Annotations: map[string]string{agentsv1alpha1.AnnotationExternalSandboxWebhook: "true"},
+			}}
+			newStatus := &agentsv1alpha1.SandboxStatus{}
+			err := initializer.Initialize(t.Context(), box, newStatus)
+			require.Error(t, err)
+			assert.ErrorIs(t, err, tt.initErr)
+			initCond := sandboxobservation.Condition(newStatus, string(agentsv1alpha1.RuntimeInitialized))
+			require.NotNil(t, initCond)
+			assert.Equal(t, metav1.ConditionFalse, initCond.Status)
+			assert.Equal(t, tt.wantReason, initCond.Reason)
+		})
+	}
 }
 
 func TestDefaultSandboxInitializer(t *testing.T) {

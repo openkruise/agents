@@ -17,14 +17,24 @@ limitations under the License.
 package quota
 
 import (
-	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
+	"math"
+
 	quotaspec "github.com/openkruise/agents/pkg/sandbox-manager/quota/spec"
+	"github.com/openkruise/agents/pkg/sandboxresource"
 )
 
-// FootprintFromResource converts an infra SandboxResource to a quota footprint.
-func FootprintFromResource(resource infra.SandboxResource) map[quotaspec.QuotaDimension]int64 {
+// FootprintFromResources counts only limits. Round each unit's memory up
+// before summing so admission and reconciliation charge the same amount.
+func FootprintFromResources(resources []sandboxresource.ResourceUnit) map[quotaspec.QuotaDimension]int64 {
+	var cpuMilli, memoryMiB int64
+	for _, unit := range resources {
+		cpuMilli += min(unit.Limits.CPUMilli, math.MaxInt64-cpuMilli)
+		if n := unit.Limits.MemoryBytes; n > 0 {
+			memoryMiB += 1 + (n-1)/(1<<20)
+		}
+	}
 	return map[quotaspec.QuotaDimension]int64{
-		quotaspec.DimLimitsCPU:    resource.Limits.CPUMilli,
-		quotaspec.DimLimitsMemory: resource.Limits.MemoryMB,
+		quotaspec.DimLimitsCPU:    cpuMilli,
+		quotaspec.DimLimitsMemory: memoryMiB,
 	}
 }

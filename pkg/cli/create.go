@@ -80,7 +80,7 @@ SandboxSet) can be updated this way.`,
 }
 
 func (opts *createSuoOptions) run(imageArgs []string) error {
-	if opts.selector == "" {
+	if strings.TrimSpace(opts.selector) == "" {
 		return fmt.Errorf("--selector (-l) is required")
 	}
 
@@ -92,7 +92,7 @@ func (opts *createSuoOptions) run(imageArgs []string) error {
 }
 
 func runCreateSuoWithClient(client apiv1alpha1.ApiV1alpha1Interface, opts *createSuoOptions, imageArgs []string) error {
-	if opts.selector == "" {
+	if strings.TrimSpace(opts.selector) == "" {
 		return fmt.Errorf("--selector (-l) is required")
 	}
 

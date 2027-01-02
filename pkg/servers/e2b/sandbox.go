@@ -18,8 +18,10 @@ limitations under the License.
 package e2b
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"math"
 	"net/http"
 	"regexp"
 	"strings"
@@ -27,10 +29,10 @@ import (
 
 	"k8s.io/klog/v2"
 
-	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	sandboxmanager "github.com/openkruise/agents/pkg/sandbox-manager"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
+	"github.com/openkruise/agents/pkg/sandboxresource"
 	"github.com/openkruise/agents/pkg/sandboxstate"
 	"github.com/openkruise/agents/pkg/servers/e2b/keys"
 	"github.com/openkruise/agents/pkg/servers/e2b/models"
@@ -64,9 +66,7 @@ func (sc *Controller) getSandboxOfUser(ctx context.Context, sandboxID string, ex
 			Message: "User not found",
 		}
 	}
-	getCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	sbx, err := sc.manager.GetSandbox(getCtx, user.ID.String(), expectedStates, infra.GetSandboxOptions{
+	sbx, err := sc.manager.GetSandbox(ctx, user.ID.String(), expectedStates, infra.GetSandboxOptions{
 		Namespace: sc.getNamespaceOfUser(user),
 		SandboxID: sandboxID,
 	})
@@ -77,7 +77,7 @@ func (sc *Controller) getSandboxOfUser(ctx context.Context, sandboxID string, ex
 			Message: fmt.Sprintf("Cannot get sandbox %s: %v", sandboxID, err),
 		}
 	}
-	log.Info("sandbox found", "sandbox", klog.KRef(sbx.GetGroup(), sbx.GetName()))
+	log.Info("sandbox found", "sandbox", klog.KRef(sbx.GetNamespace(), sbx.GetName()))
 	return sbx, nil
 }
 
@@ -85,8 +85,6 @@ func (sc *Controller) getSandboxOfUser(ctx context.Context, sandboxID string, ex
 // boundary. Inconclusive reads and detected ID conflicts become 500. A claimed
 // sandbox that is still provisioning becomes 409, so clients can tell "not
 // ready yet" from "gone". Other classified failures stay 404 on purpose:
-//   - ErrorNotAllowed: another team owns the sandbox, so its existence must not
-//     leak through a distinguishable status.
 //   - ErrorBadRequest: the sandbox exists but is not in an accepted state; the
 //     E2B contract has no 400 on these endpoints and SDK clients treat the
 //     sandbox as gone.
@@ -127,14 +125,14 @@ func (sc *Controller) convertToE2BSandbox(info infra.SandboxInfo, credentials in
 	}
 	if openKruise := info.OpenKruise; openKruise != nil {
 		if openKruise.ClaimMethod != "" {
-			sandbox.Metadata[agentsv1alpha1.LabelSandboxClaimMethod] = openKruise.ClaimMethod
+			sandbox.Metadata[models.MetadataKeyClaimMethod] = openKruise.ClaimMethod
 		}
 		if openKruise.ReturnSandboxIP && info.IP != "" {
 			sandbox.Metadata[models.MetadataKeyPodIP] = info.IP
 		}
 	}
 	// Write protected resource context last so persisted metadata cannot spoof it.
-	sandbox.Metadata[models.MetadataKeySandboxResource] = fmt.Sprintf("%s/%s", info.Group, info.Name)
+	sandbox.Metadata[models.MetadataKeySandboxResource] = fmt.Sprintf("%s/%s", info.Namespace, info.Name)
 
 	sandbox.StartedAt = "<unknown>"
 	if !info.ClaimTime.IsZero() {
@@ -142,7 +140,7 @@ func (sc *Controller) convertToE2BSandbox(info infra.SandboxInfo, credentials in
 	}
 	_, endAt := ParseTimeout(info)
 	sandbox.EndAt = endAt.Format(time.RFC3339)
-	sandbox.CPUCount, sandbox.MemoryMB, sandbox.DiskSizeMB = e2bResource(info.Resource)
+	sandbox.CPUCount, sandbox.MemoryMB, sandbox.DiskSizeMB = e2bResource(info.Resources)
 	return sandbox
 }
 
@@ -156,19 +154,23 @@ func e2bSandboxState(state string) string {
 	return models.SandboxStateRunning
 }
 
-// e2bResource renders a footprint as E2B display numbers. The limits-win /
-// requests-fill rule lives on infra.SandboxResource.Effective; the only lossy
-// step here is truncating milli-CPU to whole cores.
-func e2bResource(resource infra.SandboxResource) (int64, int64, int64) {
-	effective := resource.Effective()
-	return e2bCPUCount(effective.CPUMilli), effective.MemoryMB, effective.DiskSizeMB
-}
-
-// e2bCPUCount renders milli-CPU as the whole-core count E2B reports;
-// sub-core values truncate toward zero. Both the sandbox and template
-// responses share this rule, so it has exactly one definition.
-func e2bCPUCount(milliCPU int64) int64 {
-	return milliCPU / 1000
+// Instance responses round each unit to MiB before summing, then fall
+// back to requests only for dimensions with no aggregate limit.
+func e2bResource(resources []sandboxresource.ResourceUnit) (int64, int64, int64) {
+	const mib = 1 << 20
+	var requestCPU, requestMemory, requestDisk int64
+	var limitCPU, limitMemory, limitDisk int64
+	for _, unit := range resources {
+		requestCPU += min(unit.Requests.CPUMilli, math.MaxInt64-requestCPU)
+		requestMemory += unit.Requests.MemoryBytes / mib
+		requestDisk += unit.Requests.DiskBytes / mib
+		limitCPU += min(unit.Limits.CPUMilli, math.MaxInt64-limitCPU)
+		if n := unit.Limits.MemoryBytes; n > 0 {
+			limitMemory += 1 + (n-1)/mib
+		}
+		limitDisk += unit.Limits.DiskBytes / mib
+	}
+	return cmp.Or(limitCPU, requestCPU) / 1000, cmp.Or(limitMemory, requestMemory), cmp.Or(limitDisk, requestDisk)
 }
 
 func ValidateMetadataKey(key string) bool {

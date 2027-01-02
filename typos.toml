@@ -7,6 +7,8 @@ WITHO = "WITHO"
 nce = "nce"
 
 [default.extend-identifiers]
+# Linux /proc/<pid>/status field for inheritable capabilities.
+CapInh = "CapInh"
 # Contributor handle; without this, typos splits it on the digit and flags "nce".
 nce3xin = "nce3xin"
 

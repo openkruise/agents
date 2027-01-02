@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: Apache-2.0
+
+version: 1
+network_policies:
+  reports:
+    binaries:
+      - path: "/**"
+    endpoints:
+      - host: reports.openshell-reports.svc.cluster.local
+        port: 8080
+        protocol: rest
+        enforcement: enforce
+        rules:
+          - allow: { method: GET, path: /reports/weekly }

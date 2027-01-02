@@ -28,6 +28,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -146,10 +147,15 @@ func TestInitialRevisionAndTemplateCopy(t *testing.T) {
 	if len(members.Items) != 2 {
 		t.Fatalf("created %d members", len(members.Items))
 	}
+	var previousToken string
 	for _, sbx := range members.Items {
-		if !maps.Equal(sbx.Annotations, memberAnnotations) || !maps.Equal(sbx.Spec.Template.Annotations, templateAnnotations) {
-			t.Fatalf("member annotations must preserve the template and initialize only bindings: sandbox=%v template=%v", sbx.Annotations, sbx.Spec.Template.Annotations)
-		}
+		token := sbx.Annotations[agents.AnnotationRuntimeAccessToken]
+		require.NoError(t, uuid.Validate(token))
+		require.NotEqual(t, previousToken, token)
+		previousToken = token
+		memberAnnotations[agents.AnnotationRuntimeAccessToken] = token
+		require.Equal(t, memberAnnotations, sbx.Annotations)
+		require.Equal(t, templateAnnotations, sbx.Spec.Template.Annotations)
 		if sbx.Spec.Template.Labels[sessionbinding.SessionServiceUIDLabel] != string(parent.UID) || sbx.Labels[sessionbinding.SessionServiceRevisionLabel] == "" || sbx.Spec.StartupMode != parent.Spec.StartupMode || sbx.Spec.PauseStrategy.Type != agents.PauseStrategyStop || len(sbx.Spec.Runtimes) != 1 || len(sbx.Spec.PersistentContents) != 1 {
 			t.Fatalf("bad member: %+v", sbx)
 		}
@@ -226,6 +232,50 @@ func TestInitialRevisionAndTemplateCopy(t *testing.T) {
 			if !reflect.DeepEqual(before, &parent.Spec.SandboxTemplateSpec) {
 				t.Fatal("member mutation changed SessionService creation input")
 			}
+		})
+	}
+}
+
+func TestMemberCredentialsFromTemplate(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		withRuntime bool
+		malformed   bool
+	}{
+		{name: "business only"},
+		{name: "agent-runtime without exposed runtime port", withRuntime: true},
+		{name: "malformed init request is preserved", withRuntime: true, malformed: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			parent := serving(1)
+			parent.Annotations = map[string]string{sessionbinding.AccessTokenAnnotation: "parent-token"}
+			parent.Spec.Template.Annotations = map[string]string{
+				sessionbinding.AccessTokenAnnotation: "template-token",
+				agents.AnnotationRuntimeAccessToken:  "shared-token",
+				agents.AnnotationEnvdAccessToken:     "legacy-token",
+				agents.AnnotationRuntimeURL:          "http://old.example.org",
+				agents.AnnotationEnvdURL:             "http://legacy.example.org",
+				agents.AnnotationRuntimeTLSPort:      "",
+				agents.AnnotationInitRuntimeRequest:  `{"accessToken":"shared-token","envVars":{"APP_MODE":"test"}}`,
+			}
+			if tt.withRuntime {
+				parent.Spec.Runtimes = []agents.RuntimeConfig{{Name: agents.RuntimeConfigForInjectAgentRuntime}}
+			}
+			if tt.malformed {
+				parent.Spec.Template.Annotations[agents.AnnotationInitRuntimeRequest] = "{"
+			}
+			before := parent.DeepCopy()
+			sbx := newMember(parent, "revision")
+			require.Equal(t, before, parent)
+			require.Equal(t, parent.Spec.Runtimes, sbx.Spec.Runtimes)
+			require.Equal(t, parent.Spec.Template.Annotations, sbx.Spec.Template.Annotations)
+			token := sbx.Annotations[agents.AnnotationRuntimeAccessToken]
+			require.NoError(t, uuid.Validate(token))
+			require.NotEqual(t, parent.Spec.Template.Annotations[agents.AnnotationRuntimeAccessToken], token)
+			want := maps.Clone(parent.Spec.Template.Annotations)
+			want[sessionbinding.BindingsAnnotation] = "{}"
+			want[agents.AnnotationRuntimeAccessToken] = token
+			require.Equal(t, want, sbx.Annotations)
 		})
 	}
 }
@@ -1557,6 +1607,174 @@ func TestRollingRollbackReusesRevisionSnapshot(t *testing.T) {
 	if len(revisions.Items) != 2 {
 		t.Fatalf("expected v1 and v2 snapshots, got %d", len(revisions.Items))
 	}
+}
+
+func TestPruneRevisions(t *testing.T) {
+	const total = revisionHistoryLimit + 5
+	name := func(i int) string { return fmt.Sprintf("rev-%02d", i) }
+	names := func(from, to int) []string {
+		var out []string
+		for i := from; i <= to; i++ {
+			out = append(out, name(i))
+		}
+		return out
+	}
+	failure := errors.New("delete failed")
+	for _, tt := range []struct {
+		name            string
+		count           int
+		current, update int
+		setup           func(parent *agents.SessionService, r *Reconciler, revisions []*appsv1.ControllerRevision) []agents.Sandbox
+		deleteErr       error
+		want            []string
+	}{
+		{name: "within limit", count: revisionHistoryLimit + 1, current: revisionHistoryLimit + 1, update: revisionHistoryLimit + 1, want: names(1, revisionHistoryLimit+1)},
+		{name: "oldest pruned", count: total, current: total, update: total, want: names(5, total)},
+		{name: "status revisions kept", count: total, current: 1, update: 2, want: append(names(1, 2), names(6, total)...)},
+		{name: "deleting member revision kept", count: total, current: total, update: total,
+			setup: func(parent *agents.SessionService, _ *Reconciler, _ []*appsv1.ControllerRevision) []agents.Sandbox {
+				box := member(parent, "deleting")
+				now := metav1.Now()
+				box.DeletionTimestamp = &now
+				box.Labels[sessionbinding.SessionServiceRevisionLabel] = name(1)
+				return []agents.Sandbox{*box}
+			}, want: append(names(1, 1), names(5, total)...)},
+		{name: "foreign revision ignored", count: total, current: total, update: total,
+			setup: func(_ *agents.SessionService, _ *Reconciler, revisions []*appsv1.ControllerRevision) []agents.Sandbox {
+				revisions[0].OwnerReferences[0].UID = "other"
+				return nil
+			}, want: append(names(1, 1), names(5, total)...)},
+		{name: "pending expectations", count: total, current: total, update: total,
+			setup: func(parent *agents.SessionService, r *Reconciler, _ []*appsv1.ControllerRevision) []agents.Sandbox {
+				r.Expectations.ExpectScale(expectationKey(parent), expectations.Create, "pending")
+				return nil
+			}, want: names(1, total)},
+		{name: "already deleted", count: total, current: total, update: total, deleteErr: apierrors.NewNotFound(appsv1.Resource("controllerrevisions"), "gone"), want: names(1, total)},
+		{name: "delete failure", count: total, current: total, update: total, deleteErr: failure, want: names(1, total)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			parent := serving(1)
+			r := NewReconciler(nil)
+			var revisions []*appsv1.ControllerRevision
+			for i := 1; i <= tt.count; i++ {
+				revisions = append(revisions, &appsv1.ControllerRevision{
+					ObjectMeta: metav1.ObjectMeta{
+						Namespace: parent.Namespace, Name: name(i), UID: types.UID(name(i)),
+						Labels:          map[string]string{sessionbinding.SessionServiceUIDLabel: string(parent.UID)},
+						OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(parent, controllerKind)},
+					},
+					Revision: int64(i),
+				})
+			}
+			var snapshot []agents.Sandbox
+			if tt.setup != nil {
+				snapshot = tt.setup(parent, r, revisions)
+			}
+			builder := indexedClientBuilder(testScheme(t))
+			for _, revision := range revisions {
+				builder.WithObjects(revision)
+			}
+			deletes := 0
+			r.Client = interceptor.NewClient(builder.Build(), interceptor.Funcs{Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				deletes++
+				options := (&client.DeleteOptions{}).ApplyOptions(opts)
+				require.NotNil(t, options.Preconditions)
+				require.Equal(t, obj.GetUID(), *options.Preconditions.UID)
+				if tt.deleteErr != nil {
+					return tt.deleteErr
+				}
+				return c.Delete(ctx, obj, opts...)
+			}})
+			status := &agents.SessionServiceStatus{CurrentRevision: name(tt.current), UpdateRevision: name(tt.update)}
+			err := r.pruneRevisions(t.Context(), parent, snapshot, status)
+			if tt.deleteErr != nil && !apierrors.IsNotFound(tt.deleteErr) {
+				require.ErrorIs(t, err, tt.deleteErr)
+			} else {
+				require.NoError(t, err)
+			}
+			if tt.deleteErr != nil {
+				require.Equal(t, total-1-revisionHistoryLimit, deletes, "one failure must not stop the others")
+			}
+			var left appsv1.ControllerRevisionList
+			require.NoError(t, r.List(t.Context(), &left))
+			var got []string
+			for i := range left.Items {
+				got = append(got, left.Items[i].Name)
+			}
+			require.ElementsMatch(t, tt.want, got)
+		})
+	}
+}
+
+func TestReconcilePrunesAfterStatusUpdate(t *testing.T) {
+	failure := errors.New("write failed")
+	for _, tt := range []struct {
+		name                 string
+		statusErr, deleteErr error
+		wantDeletes          int
+	}{
+		{name: "status update fails", statusErr: failure},
+		{name: "delete fails", deleteErr: failure, wantDeletes: 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			parent := serving(0)
+			builder := indexedClientBuilder(testScheme(t)).WithStatusSubresource(parent).WithObjects(parent)
+			for i := 1; i <= revisionHistoryLimit+1; i++ {
+				builder.WithObjects(&appsv1.ControllerRevision{
+					ObjectMeta: metav1.ObjectMeta{
+						Namespace: parent.Namespace, Name: fmt.Sprintf("rev-%02d", i),
+						Labels:          map[string]string{sessionbinding.SessionServiceUIDLabel: string(parent.UID)},
+						OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(parent, controllerKind)},
+					},
+					Revision: int64(i),
+				})
+			}
+			deletes := 0
+			c := interceptor.NewClient(builder.Build(), interceptor.Funcs{
+				SubResourceUpdate: func(ctx context.Context, c client.Client, name string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+					if tt.statusErr != nil {
+						return tt.statusErr
+					}
+					return c.SubResource(name).Update(ctx, obj, opts...)
+				},
+				Delete: func(context.Context, client.WithWatch, client.Object, ...client.DeleteOption) error {
+					deletes++
+					return tt.deleteErr
+				},
+			})
+			_, err := NewReconciler(c).Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(parent)})
+			require.ErrorIs(t, err, failure)
+			require.Equal(t, tt.wantDeletes, deletes)
+		})
+	}
+}
+
+func TestRolloutsBoundRevisionHistory(t *testing.T) {
+	parent, c, r, _ := rollingFixture(t, 1)
+	const rollouts = revisionHistoryLimit + 5
+	for i := 2; i <= rollouts; i++ {
+		parent.Spec.Template.Spec.Containers[0].Image = fmt.Sprintf("app:v%d", i)
+		require.NoError(t, c.Update(t.Context(), parent))
+		previous := parent.Status.CurrentRevision
+		for range 10 {
+			reconcileRolling(t, r, parent)
+			var members agents.SandboxList
+			require.NoError(t, c.List(t.Context(), &members))
+			for j := range members.Items {
+				box := &members.Items[j]
+				if box.Status.Phase == "" {
+					box.Status.Phase = agents.SandboxRunning
+					box.Status.Conditions = []metav1.Condition{{Type: "Ready", Status: metav1.ConditionTrue}}
+					require.NoError(t, c.Update(t.Context(), box))
+				}
+			}
+		}
+		require.NotEqual(t, previous, parent.Status.CurrentRevision, "rollout %d did not finish", i)
+		require.Equal(t, parent.Status.UpdateRevision, parent.Status.CurrentRevision)
+	}
+	var revisions appsv1.ControllerRevisionList
+	require.NoError(t, c.List(t.Context(), &revisions))
+	require.Len(t, revisions.Items, revisionHistoryLimit+1)
 }
 
 func TestMemberNamePrefixAndRevisionIdentity(t *testing.T) {

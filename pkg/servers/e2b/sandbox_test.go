@@ -17,6 +17,7 @@ limitations under the License.
 package e2b
 
 import (
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -30,6 +31,7 @@ import (
 	agentsv1alpha1 "github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra/sandboxcr"
+	"github.com/openkruise/agents/pkg/sandboxresource"
 	"github.com/openkruise/agents/pkg/sandboxstate"
 	"github.com/openkruise/agents/pkg/servers/e2b/adapters"
 	"github.com/openkruise/agents/pkg/servers/e2b/models"
@@ -374,24 +376,43 @@ func TestConvertToE2BSandboxIdentityMetadata(t *testing.T) {
 func TestE2BResource(t *testing.T) {
 	tests := []struct {
 		name       string
-		resource   infra.SandboxResource
+		resources  []sandboxresource.ResourceUnit
 		wantCPU    int64
 		wantMemory int64
 		wantDisk   int64
 	}{
 		{
 			name: "uses limit cpu and memory",
-			resource: infra.SandboxResource{
-				Requests: infra.ResourceList{CPUMilli: 1000, MemoryMB: 1024},
-				Limits:   infra.ResourceList{CPUMilli: 4000, MemoryMB: 8192},
-			},
+			resources: []sandboxresource.ResourceUnit{{
+				Requests: sandboxresource.ResourceAmounts{CPUMilli: 1000, MemoryBytes: 1024 << 20},
+				Limits:   sandboxresource.ResourceAmounts{CPUMilli: 4000, MemoryBytes: 8192 << 20},
+			}},
 			wantCPU:    4,
 			wantMemory: 8192,
 		},
 		{
+			name: "aggregate limits win and each memory limit rounds up",
+			resources: []sandboxresource.ResourceUnit{
+				{Limits: sandboxresource.ResourceAmounts{CPUMilli: 1500, MemoryBytes: 513 << 19, DiskBytes: 3 << 19}},
+				{Requests: sandboxresource.ResourceAmounts{CPUMilli: 2000, DiskBytes: 2 << 30}, Limits: sandboxresource.ResourceAmounts{MemoryBytes: 513 << 19, DiskBytes: 3 << 19}},
+			},
+			wantCPU:    1,
+			wantMemory: 514,
+			wantDisk:   2,
+		},
+		{
+			name: "aggregate CPU limit cannot wrap negative",
+			resources: []sandboxresource.ResourceUnit{
+				{Limits: sandboxresource.ResourceAmounts{CPUMilli: math.MaxInt64}},
+				{Limits: sandboxresource.ResourceAmounts{CPUMilli: 1000}},
+			},
+			wantCPU: math.MaxInt64 / 1000,
+		},
+		{
 			name: "falls back to request resources",
-			resource: infra.SandboxResource{
-				Requests: infra.ResourceList{CPUMilli: 2000, MemoryMB: 2048, DiskSizeMB: 3072},
+			resources: []sandboxresource.ResourceUnit{
+				{Requests: sandboxresource.ResourceAmounts{CPUMilli: 1500, MemoryBytes: 2049 << 19, DiskBytes: 3073 << 19}},
+				{Requests: sandboxresource.ResourceAmounts{CPUMilli: 500, MemoryBytes: 2049 << 19, DiskBytes: 3073 << 19}},
 			},
 			wantCPU:    2,
 			wantMemory: 2048,
@@ -401,7 +422,7 @@ func TestE2BResource(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			cpu, memory, disk := e2bResource(tt.resource)
+			cpu, memory, disk := e2bResource(tt.resources)
 			assert.Equal(t, tt.wantCPU, cpu)
 			assert.Equal(t, tt.wantMemory, memory)
 			assert.Equal(t, tt.wantDisk, disk)

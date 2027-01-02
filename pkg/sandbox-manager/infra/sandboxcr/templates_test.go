@@ -22,12 +22,14 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
@@ -38,12 +40,16 @@ import (
 
 	"github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/cache/cachetest"
+	"github.com/openkruise/agents/pkg/lifecycle/claim"
+	"github.com/openkruise/agents/pkg/lifecycle/pool"
 	"github.com/openkruise/agents/pkg/sandbox-manager/config"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	"github.com/openkruise/agents/pkg/sandboxid"
 	"github.com/openkruise/agents/pkg/sandboxtemplate"
+	sessionbinding "github.com/openkruise/agents/pkg/sessionservice/binding"
 	"github.com/openkruise/agents/pkg/templatebuild"
+	runtimeconfig "github.com/openkruise/agents/pkg/utils/runtime/config"
 )
 
 func createBuildObject(t *testing.T, c client.Client, obj client.Object) {
@@ -52,9 +58,11 @@ func createBuildObject(t *testing.T, c client.Client, obj client.Object) {
 	require.NoError(t, c.Status().Update(t.Context(), obj))
 }
 
+const readyBuildID = "01234567-89ab-4cde-8fab-0123456789ab"
+
 func readyBuildVersion() *v1alpha1.SandboxTemplate {
 	return &v1alpha1.SandboxTemplate{
-		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "st-01234567890123456789", UID: types.UID("version-uid"), Generation: 1, CreationTimestamp: metav1.NewTime(time.Unix(100, 0)), Labels: map[string]string{v1alpha1.LabelTemplateName: "app", "scope": "manager"}},
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "st-" + readyBuildID, UID: types.UID("version-uid"), Generation: 1, CreationTimestamp: metav1.NewTime(time.Unix(100, 0)), Labels: map[string]string{v1alpha1.LabelTemplateName: "app", "scope": "manager"}},
 		Spec:       v1alpha1.SandboxTemplateSpec{Template: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: sandboxtemplate.BuildContainerName, Image: "busybox:1.37"}}}}},
 		Status:     v1alpha1.SandboxTemplateStatus{Phase: v1alpha1.SandboxTemplatePhaseReady, ObservedGeneration: 1},
 	}
@@ -75,6 +83,7 @@ func TestTemplateScopeLabels(t *testing.T) {
 		{name: "syntax", selector: "scope in (", invalid: true},
 		{name: "unsatisfiable", selector: "scope=a,scope=b", invalid: true},
 		{name: "claimed", selector: v1alpha1.LabelSandboxIsClaimed + "=true", invalid: true},
+		{name: "session member", selector: sessionbinding.SessionServiceUIDLabel, invalid: true},
 		{name: "selector cannot assign worker identity", selector: v1alpha1.LabelSandboxID + "=other", invalid: true},
 		{name: "selector matches template name", selector: v1alpha1.LabelTemplateName + "=app", want: map[string]string{}},
 		{name: "selector requires a different template", selector: v1alpha1.LabelTemplateName + "=other", invalid: true},
@@ -84,12 +93,13 @@ func TestTemplateScopeLabels(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			i := &Infra{sandboxNamespace: tt.namespace, sandboxLabelSelector: tt.selector}
-			got, err := i.templateScopeLabels("default", "app", "")
+			got, err := i.templateScopeLabels("default", "app", readyBuildID)
 			if tt.invalid {
 				assert.Equal(t, managererrors.ErrorUnavailable, managererrors.GetErrCode(err))
 			} else {
 				require.NoError(t, err)
 				tt.want[v1alpha1.LabelTemplateName] = "app"
+				tt.want[v1alpha1.LabelSandboxID] = readyBuildID
 				assert.Equal(t, tt.want, got)
 			}
 		})
@@ -100,15 +110,19 @@ func TestCreateTemplateBuild(t *testing.T) {
 	i, c := NewTestInfra(t)
 	i.sandboxLabelSelector = "scope=manager"
 	opts := infra.CreateTemplateBuildOptions{
-		Namespace: "default", Name: "app", BuildID: "st-reserved",
-		CPUCount: 2, MemoryMB: 1536, Runtimes: []string{"agent-runtime"},
+		Namespace: "default", Name: "app", BuildID: readyBuildID, BuildSandboxID: readyBuildID,
+		CPUCount: 2, MemoryMB: 1536, Tags: []string{"v1", "latest"},
 	}
 	ctx := t.Context()
 	require.NoError(t, i.CreateTemplateBuild(ctx, opts))
 	var v v1alpha1.SandboxTemplate
-	require.NoError(t, c.Get(ctx, client.ObjectKey{Namespace: opts.Namespace, Name: opts.BuildID}, &v))
+	require.NoError(t, c.Get(ctx, client.ObjectKey{Namespace: opts.Namespace, Name: "st-" + opts.BuildID}, &v))
 	assert.Equal(t, "manager", v.Labels["scope"])
 	assert.Equal(t, opts.Name, v.Labels[v1alpha1.LabelTemplateName])
+	tags := templateTags(t.Context(), &v)
+	require.Len(t, tags, 2)
+	assert.WithinDuration(t, time.Now(), tags["v1"], time.Minute)
+	assert.Equal(t, tags["v1"], tags["latest"], "reservation stamps all tags together")
 	assert.Equal(t, v1alpha1.SandboxTemplateBackendKubernetes, v.Spec.Backend)
 	require.Len(t, v.Spec.Template.Spec.Containers, 1)
 	container := v.Spec.Template.Spec.Containers[0]
@@ -153,7 +167,7 @@ func TestSubmitTemplateBuild(t *testing.T) {
 		{name: "idempotent despite newer reservation", sibling: draftVersion("newer", 200), mutate: func(v *v1alpha1.SandboxTemplate, o *infra.SubmitTemplateBuildOptions) {
 			v.Spec.Template.Spec.Containers[0].Image = o.Image
 			v.Spec.Runtimes = append(v.Spec.Runtimes, v1alpha1.RuntimeConfig{Name: "custom"})
-			o.Runtimes = []string{"custom", "agent-runtime"}
+			o.OpenKruise.Runtimes = []string{"custom", "agent-runtime"}
 			v.Spec.BuildOptions = &v1alpha1.SandboxTemplateBuildOptions{Steps: wantSteps}
 			v.Spec.Checkpoint = &v1alpha1.CheckpointStrategy{Enable: true}
 			v.Spec.ArtifactsAcceleration = &v1alpha1.ArtifactsAccelerationStrategy{Enable: true}
@@ -162,17 +176,19 @@ func TestSubmitTemplateBuild(t *testing.T) {
 		{name: "different definition", mutate: func(v *v1alpha1.SandboxTemplate, o *infra.SubmitTemplateBuildOptions) {
 			v.Spec.Template.Spec.Containers[0].Image = "other:1"
 		}, code: managererrors.ErrorConflict},
-		{name: "runtime mismatch", mutate: func(v *v1alpha1.SandboxTemplate, o *infra.SubmitTemplateBuildOptions) { o.Runtimes = []string{"other"} }, code: managererrors.ErrorConflict},
+		{name: "runtime mismatch", mutate: func(v *v1alpha1.SandboxTemplate, o *infra.SubmitTemplateBuildOptions) {
+			o.OpenKruise.Runtimes = []string{"other"}
+		}, code: managererrors.ErrorConflict},
 		{name: "runtime missing", mutate: func(v *v1alpha1.SandboxTemplate, o *infra.SubmitTemplateBuildOptions) {
 			v.Spec.Runtimes = append(v.Spec.Runtimes, v1alpha1.RuntimeConfig{Name: "custom"})
-			o.Runtimes = []string{"agent-runtime"}
+			o.OpenKruise.Runtimes = []string{"agent-runtime"}
 		}, code: managererrors.ErrorConflict},
 		{name: "runtime multiplicity changed", mutate: func(v *v1alpha1.SandboxTemplate, o *infra.SubmitTemplateBuildOptions) {
 			v.Spec.Runtimes = []v1alpha1.RuntimeConfig{{Name: "agent-runtime"}, {Name: "custom"}, {Name: "custom"}}
-			o.Runtimes = []string{"custom", "agent-runtime", "agent-runtime"}
+			o.OpenKruise.Runtimes = []string{"custom", "agent-runtime", "agent-runtime"}
 		}, code: managererrors.ErrorConflict},
 		{name: "matching runtimes", mutate: func(v *v1alpha1.SandboxTemplate, o *infra.SubmitTemplateBuildOptions) {
-			o.Runtimes = []string{"agent-runtime"}
+			o.OpenKruise.Runtimes = []string{"agent-runtime"}
 		}},
 		{name: "nil pod", mutate: func(v *v1alpha1.SandboxTemplate, o *infra.SubmitTemplateBuildOptions) { v.Spec.Template = nil }, code: managererrors.ErrorBadRequest},
 		{name: "missing container", mutate: func(v *v1alpha1.SandboxTemplate, o *infra.SubmitTemplateBuildOptions) {
@@ -185,15 +201,15 @@ func TestSubmitTemplateBuild(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			i, c := NewTestInfra(t)
-			v := draftVersion("st-01234567890123456789", 100)
+			v := draftVersion("st-"+readyBuildID, 100)
 			v.Spec.Runtimes = []v1alpha1.RuntimeConfig{{Name: "agent-runtime"}}
 			o := infra.SubmitTemplateBuildOptions{
-				Namespace: v.Namespace, Name: "app", BuildID: v.Name, Image: "busybox:1.37",
+				Namespace: v.Namespace, Name: "app", BuildID: readyBuildID, Image: "busybox:1.37",
 				Steps: []templatebuild.Step{
 					{Command: &templatebuild.Command{Command: "echo ready", User: "worker", Cwd: "/work", Env: map[string]string{"A": "1"}}},
 					{Copy: &templatebuild.Copy{Src: "src", Dest: "/work/", User: "worker", Mode: ptr.To(int32(0755)), FilesHash: strings.Repeat("a", 64)}},
 				},
-				CaptureFilesystem: true, AccelerateArtifacts: true,
+				OpenKruise: infra.OpenKruiseTemplateBuildOptions{AccelerateArtifacts: true},
 			}
 			if tt.mutate != nil {
 				tt.mutate(v, &o)
@@ -268,7 +284,7 @@ func TestCatalogDeletePreconditions(t *testing.T) {
 			i, c := NewTestInfra(t)
 			v := readyBuildVersion()
 			v.Finalizers = []string{"keep"}
-			build := templateBuildFromVersion(v)
+			build := toTemplateBuild(t.Context(), v)
 			if tt.replaced {
 				v.UID = "replacement"
 			}
@@ -280,7 +296,7 @@ func TestCatalogDeletePreconditions(t *testing.T) {
 					require.NoError(t, c.Delete(t.Context(), v))
 					if tt.observedDeleting {
 						require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(v), v))
-						build = templateBuildFromVersion(v)
+						build = toTemplateBuild(t.Context(), v)
 					}
 				}
 			}
@@ -362,26 +378,26 @@ func TestRetryBuildConflict(t *testing.T) {
 func TestPinnedTemplateBuildValidation(t *testing.T) {
 	for _, tt := range []struct {
 		name   string
-		mutate func(*infra.TemplateBuild)
+		mutate func(*buildRef)
 	}{
 		{"stale generation", nil},
-		{"missing version", func(b *infra.TemplateBuild) { b.BuildID = "missing" }},
-		{"uid changed", func(b *infra.TemplateBuild) { b.UID = "other" }},
-		{"name changed", func(b *infra.TemplateBuild) { b.Name = "other" }},
-		{"artifact changed", func(b *infra.TemplateBuild) { b.CheckpointID = "other" }},
+		{"missing version", func(b *buildRef) { b.BuildID = "missing" }},
+		{"uid changed", func(b *buildRef) { b.UID = "other" }},
+		{"name changed", func(b *buildRef) { b.Name = "other" }},
+		{"artifact changed", func(b *buildRef) { b.CheckpointID = "other" }},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			i, c := NewTestInfra(t)
 			v := readyBuildVersion()
 			createBuildObject(t, c, v)
-			b := templateBuildFromVersion(v)
+			b := toBuildRef(v)
 			if tt.mutate != nil {
 				tt.mutate(&b)
 			} else {
 				v.Generation++
 				require.NoError(t, c.Update(t.Context(), v))
 			}
-			_, err := getPinnedReadyVersion(t.Context(), i.Cache.GetClient(), &b)
+			_, err := getPinnedReadyBuild(t.Context(), i.Cache.GetClient(), &b)
 			assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(err))
 		})
 	}
@@ -432,26 +448,99 @@ func TestTemplateBuildSandboxExclusions(t *testing.T) {
 	assert.True(t, ok)
 }
 
+func TestTemplateBuildClaimInventory(t *testing.T) {
+	for _, stock := range []string{"empty", "locked", "ready while queued"} {
+		t.Run(stock, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				i, c := NewTestInfra(t, config.SandboxManagerOptions{MaxClaimWorkers: 1})
+				v := readyBuildVersion()
+				createBuildObject(t, c, v)
+				b := toBuildRef(v)
+				recorder := &resourceRecordingAdmission{}
+				opts := createOptions{build: &b, CreateSandboxOptions: infra.CreateSandboxOptions{
+					Namespace: v.Namespace, Source: b.Name, User: "test-user", CreateTimeout: time.Second,
+					OpenKruise: infra.OpenKruiseCreateOptions{CreateOnNoStock: ptr.To(false)},
+					Admission:  recorder.admission(),
+				}}
+
+				// Hold the only worker until the request is queued and the pool is populated.
+				i.claimLockChannel <- struct{}{}
+				done := make(chan struct{})
+				var delivered *Sandbox
+				var metrics claim.Metrics
+				var err error
+				go func() {
+					defer close(done)
+					delivered, metrics, err = i.claimSandbox(t.Context(), opts)
+				}()
+				synctest.Wait()
+				if stock != "empty" {
+					hash, hashErr := pool.RevisionHash(&v.Spec)
+					require.NoError(t, hashErr)
+					owner := GetSbsOwnerReference()[0]
+					createBuildObject(t, c, &v1alpha1.SandboxSet{
+						ObjectMeta: metav1.ObjectMeta{Name: owner.Name, UID: owner.UID, Namespace: v.Namespace},
+						Spec:       v1alpha1.SandboxSetSpec{TemplateRef: &v1alpha1.SandboxTemplateRef{Name: v.Name}},
+						Status:     v1alpha1.SandboxSetStatus{UpdateRevision: hash},
+					})
+					createAvailableSandboxForFailureRecord(t, c, v.Name, func(sbx *v1alpha1.Sandbox) {
+						sbx.Spec.Template.Spec.Containers[0].Resources.Limits = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("750m")}
+						sbx.Labels[v1alpha1.LabelTemplateHash] = hash
+						sbx.Annotations[v1alpha1.AnnotationTemplateName] = b.Name
+						if stock == "locked" {
+							sbx.Annotations[v1alpha1.AnnotationLock] = "other"
+						}
+					})
+				}
+				<-i.claimLockChannel
+				<-done
+				assert.Empty(t, metrics.CreationResults)
+				if stock == "ready while queued" {
+					require.NoError(t, err)
+					assert.Equal(t, claim.LockTypeUpdate, metrics.LockType)
+					assert.Zero(t, metrics.Retries)
+					snapshot, ok := quotaSnapshotFromSandbox(delivered.Sandbox)
+					require.True(t, ok)
+					require.Len(t, recorder.attempts, 1)
+					require.Len(t, snapshot.Resources, 1)
+					assert.Equal(t, int64(750), snapshot.Resources[0].Limits.CPUMilli)
+					assert.Equal(t, snapshot.Resources, recorder.attempts[0])
+				} else {
+					assert.Empty(t, recorder.attempts)
+					require.ErrorContains(t, err, "no available sandboxes")
+					assert.Empty(t, metrics.LockType)
+				}
+			})
+		})
+	}
+}
+
 func TestTemplateBuildMaterialization(t *testing.T) {
 	i, _ := NewTestInfra(t)
 	v, cp := capturedBuildFixture()
 	v.Labels[v1alpha1.LabelSandboxID] = "build-aaaaaaaaaaaac"
-	b := templateBuildFromVersion(v)
-	_, err := newSandboxFromTemplateBuild(t.Context(), &b, "", i.Cache)
-	assert.Equal(t, managererrors.ErrorBadRequest, managererrors.GetErrCode(err), "captured Builds require clone")
-	buildInit := config.InitRuntimeOptions{AccessToken: "build-runtime-token", EnvVars: map[string]string{"BUILD": "1"}}
+	b := toBuildRef(v)
+	candidate := pool.NewSandboxFromTemplate(v, templateMetadata(v, &b))
+	assert.NotContains(t, candidate.Labels, v1alpha1.LabelSandboxIsClaimed)
+	assert.NotContains(t, candidate.Annotations, v1alpha1.AnnotationOwner)
+	assert.NotContains(t, candidate.Annotations, v1alpha1.AnnotationClaimTime)
+
+	buildInit := runtimeconfig.InitRuntimeOptions{AccessToken: "build-runtime-token", EnvVars: map[string]string{"BUILD": "1"}}
 	raw, err := json.Marshal(buildInit)
 	require.NoError(t, err)
 	cp.Annotations = map[string]string{v1alpha1.AnnotationInitRuntimeRequest: string(raw)}
 	for _, tt := range []struct {
 		name string
-		init *config.InitRuntimeOptions
+		init *runtimeconfig.InitRuntimeOptions
 	}{
 		{"skip init", nil},
-		{"fresh init", &config.InitRuntimeOptions{AccessToken: "fresh", EnvVars: map[string]string{"NEW": "2"}}},
+		{"fresh init", &runtimeconfig.InitRuntimeOptions{AccessToken: "fresh", EnvVars: map[string]string{"NEW": "2"}}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			opts := infra.CloneSandboxOptions{TemplateBuild: &b, CheckPointID: b.CheckpointID}
+			opts := createOptions{
+				CreateSandboxOptions: infra.CreateSandboxOptions{Source: b.CheckpointID, Namespace: b.Namespace},
+				build:                &b,
+			}
 			if tt.init != nil {
 				opts.InitRuntime = &infra.InitRuntimeOptions{EnvVars: tt.init.EnvVars}
 				opts.AccessToken = tt.init.AccessToken
@@ -459,6 +548,7 @@ func TestTemplateBuildMaterialization(t *testing.T) {
 			sbx, init, err := prepareSandboxFromCheckpoint(t.Context(), opts, v, cp, i.Cache, requestMounts{}, nil)
 			require.NoError(t, err)
 			assert.Equal(t, tt.init, init)
+			assert.Equal(t, v.Name, sbx.Annotations[v1alpha1.AnnotationSandboxTemplate])
 			assert.NotContains(t, sbx.Labels, v1alpha1.LabelSandboxID)
 			token := sbx.Annotations[v1alpha1.AnnotationRuntimeAccessToken]
 			assert.NotEmpty(t, token)
@@ -467,7 +557,7 @@ func TestTemplateBuildMaterialization(t *testing.T) {
 				assert.NotContains(t, sbx.Annotations, v1alpha1.AnnotationInitRuntimeRequest)
 				return
 			}
-			var saved config.InitRuntimeOptions
+			var saved runtimeconfig.InitRuntimeOptions
 			require.NoError(t, json.Unmarshal([]byte(sbx.Annotations[v1alpha1.AnnotationInitRuntimeRequest]), &saved))
 			assert.Equal(t, *tt.init, saved)
 			assert.Equal(t, tt.init.AccessToken, token)

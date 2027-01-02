@@ -23,8 +23,8 @@ import (
 
 	"github.com/openkruise/agents/api/v1alpha1"
 	"github.com/openkruise/agents/pkg/cache"
-	"github.com/openkruise/agents/pkg/lifecycle/claim"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
+	"github.com/openkruise/agents/pkg/sandboxresource/podresource"
 	"github.com/openkruise/agents/pkg/sandboxtemplate"
 	"github.com/openkruise/agents/pkg/utils"
 )
@@ -105,7 +105,7 @@ func quotaEventFromUpdateObject(oldObj, newObj any) (infra.QuotaSandboxEvent, bo
 		return infra.QuotaSandboxEvent{}, false
 	}
 	oldSnapshot, oldOK := quotaSnapshotFromSandbox(sandboxFromQuotaEvent(oldObj, false))
-	if oldOK && oldSnapshot == event.Snapshot {
+	if oldOK && oldSnapshot.Equal(event.Snapshot) {
 		return infra.QuotaSandboxEvent{}, false
 	}
 	return event, true
@@ -136,25 +136,18 @@ func quotaSnapshotFromSandbox(sbx *v1alpha1.Sandbox) (infra.QuotaSandboxSnapshot
 	}
 	live := utils.IsLiveForQuota(sbx)
 	return infra.QuotaSandboxSnapshot{
-		Owner:      sbx.GetAnnotations()[v1alpha1.AnnotationOwner],
-		LockString: quotaLockStringOf(sbx),
-		Resource:   quotaSandboxResourceOf(sbx),
-		Live:       live,
+		Owner:        sbx.GetAnnotations()[v1alpha1.AnnotationOwner],
+		AllocationID: quotaAllocationIDOf(sbx),
+		Resources:    podresource.ResourceUnits(sbx.Spec.Template),
+		Live:         live,
 		// Do not change this predicate during the refactor.
 		Running: live && !sbx.Spec.Paused,
 	}, true
 }
 
-func quotaLockStringOf(sbx *v1alpha1.Sandbox) string {
+func quotaAllocationIDOf(sbx *v1alpha1.Sandbox) string {
 	if sbx == nil {
 		return ""
 	}
 	return sbx.GetAnnotations()[v1alpha1.AnnotationLock]
-}
-
-func quotaSandboxResourceOf(sbx *v1alpha1.Sandbox) infra.SandboxResource {
-	if sbx == nil {
-		return infra.SandboxResource{}
-	}
-	return claim.GetResource(sbx)
 }

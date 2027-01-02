@@ -2,9 +2,6 @@
 
 This directory implements the Manager layer defined by the repository guide.
 
-- Select Build versions and coordinate delivery through neutral Infra.
-  Leave artifact resolution and runtime injection to the backend.
-
 ## Sandbox Identity
 
 - Use the public Sandbox ID as the instance identity in Manager business

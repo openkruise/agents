@@ -64,6 +64,9 @@ func (s *Store) snapshot(ctx context.Context, serving session.SessionService) (s
 		if err != nil {
 			return session.SessionServiceSnapshot{}, nil, fmt.Errorf("%w: member route: %v", session.ErrSessionServiceUnavailable, err)
 		}
+		// Only the member's own Runtime credential is eligible for authenticated
+		// service traffic. The legacy envd fallback is for Runtime-only forwarding.
+		route.AccessToken = box.Annotations[agents.AnnotationRuntimeAccessToken]
 		ready := false
 		for _, c := range box.Status.Conditions {
 			if c.Type == string(agents.SandboxConditionReady) {

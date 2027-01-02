@@ -55,9 +55,12 @@ The CRUD paths and the `Volume {volumeID, name}` model match the upstream
 E2B OpenAPI specification. The model additionally carries a `token` field
 reserved for a volume access credential; it is always empty for now.
 
-All volume operations, including the storage-class reads used by create
-validation, are reached through `SandboxManager` delegates
-(API → Manager → Infra); the API layer holds no direct Infra reference.
+All volume operations go through SandboxManager. The API parses the
+request and calls CreateVolume once. The OpenKruise backend selects the
+StorageClass, supplies missing settings and validates them before it
+creates the PVC. The neutral interface carries capacity as `ByteSize int64`.
+Explicit sizes and defaults round up to whole bytes and must fit in a
+signed 64-bit integer. Zero in the internal request means size was omitted.
 
 The `x-e2b-kruise-volume-storage-class` create header is optional. When
 omitted, the request resolves the default StorageClass marked with the
@@ -67,8 +70,7 @@ marked classes the most recently created wins. The Kubernetes
 consulted, so the volume default is independent of the cluster's PVC
 defaulting. No marked class fails the request with `400`. A failed
 StorageClass read (Get or List backend error) is a server-side failure and
-maps to `500`, not `400`. The resolved class
-is written back into the request and subject to the same
+maps to `500`, not `400`. The resolved class is subject to the same
 WaitForFirstConsumer rejection as an explicit class.
 
 Two StorageClass annotations supply defaults for omitted create headers:
@@ -228,7 +230,7 @@ PVC, so a PV without a matching PVC returns `404` on both. `GET /volumes`
   error, PVC outside the caller's namespace, PV without a bound PVC,
   recreated same-named PVC resolving as the current binder, multiple bound
   PVCs for one PV failing as ambiguous, missing volume, and unowned-PVC
-  access through the API-key middleware.
+  access through the authenticated GET and DELETE handlers.
 - Delete tests: owner delete succeeds; foreign-owned, empty-user, and
   unowned deletes are denied and leave the PVC intact; and a claim
   replaced between lookup and delete survives the precondition-guarded

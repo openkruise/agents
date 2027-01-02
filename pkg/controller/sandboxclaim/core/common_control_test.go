@@ -25,6 +25,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"math/big"
 	"net"
@@ -34,6 +35,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
@@ -55,6 +57,7 @@ import (
 	"github.com/openkruise/agents/pkg/cache/cachetest"
 	"github.com/openkruise/agents/pkg/externalhook"
 	"github.com/openkruise/agents/pkg/features"
+	"github.com/openkruise/agents/pkg/lifecycle"
 	claimengine "github.com/openkruise/agents/pkg/lifecycle/claim"
 	"github.com/openkruise/agents/pkg/sandboxtemplate"
 	"github.com/openkruise/agents/pkg/utils/csiutils"
@@ -219,6 +222,7 @@ func TestCommonControl_BuildCheckpointClaimSandbox(t *testing.T) {
 		configurationDelta bool
 		podDelta           string
 		mounts             []agentsv1alpha1.CSIMountConfig
+		emptyGeneratedAuth bool
 		memory             bool
 		withRuntime        bool
 		disableProbes      bool
@@ -267,6 +271,7 @@ func TestCommonControl_BuildCheckpointClaimSandbox(t *testing.T) {
 		{name: "apply configuration differences only to the Sandbox CR", configurationDelta: true, podDelta: `{"spec":{"containers":[{"name":"injected","image":"runtime:v1"}]}}`},
 		{name: "Claim does not decode or apply Pod patches", configurationDelta: true, podDelta: `{"spec":{"containers":"invalid"}}`},
 		{name: "empty mount list does not inherit Checkpoint annotations", mounts: []agentsv1alpha1.CSIMountConfig{}},
+		{name: "empty generated authorization preserves explicit Claim authorization", mounts: requestedMounts, emptyGeneratedAuth: true},
 		{name: "use explicit dynamic mounts from the Claim", mounts: requestedMounts},
 		{name: "memory snapshot uses explicit dynamic mounts from the Claim", mounts: requestedMounts, memory: true},
 		{name: "template-armed external webhook copied to sandbox metadata", wantWebhookTrigger: true, mutate: func(_ *agentsv1alpha1.SandboxClaim, _ *agentsv1alpha1.Checkpoint, spec *agentsv1alpha1.SandboxSpec) {
@@ -363,6 +368,15 @@ func TestCommonControl_BuildCheckpointClaimSandbox(t *testing.T) {
 				tt.mutate(claim, cp, spec)
 			}
 			before := spec.DeepCopy()
+			if tt.emptyGeneratedAuth {
+				original := csiutils.BuildStorageAuthAnnotation
+				called := false
+				t.Cleanup(func() { csiutils.BuildStorageAuthAnnotation = original; assert.True(t, called) })
+				csiutils.BuildStorageAuthAnnotation = func(context.Context, client.Client, []agentsv1alpha1.CSIMountConfig) (string, string, error) {
+					called = true
+					return agentsv1alpha1.AnnotationStorageAuth, "", nil
+				}
+			}
 			box, err := control.buildCheckpointClaimSandbox(context.Background(), claim, cp, spec)
 			assert.Equal(t, before, spec, "creating replicas must not modify the shared restore configuration")
 			if tt.wantInvalid {
@@ -660,6 +674,9 @@ func TestCommonControl_CheckpointClaimCreation(t *testing.T) {
 		}},
 		{name: "reserved identity annotation", wantReason: "InvalidClaimSpec", mutate: func(claim *agentsv1alpha1.SandboxClaim, _ *agentsv1alpha1.Checkpoint) {
 			claim.Spec.Annotations = map[string]string{agentsv1alpha1.AnnotationSandboxTemplate: "spoofed"}
+		}},
+		{name: "reserved pool template name", wantReason: "InvalidClaimSpec", mutate: func(claim *agentsv1alpha1.SandboxClaim, _ *agentsv1alpha1.Checkpoint) {
+			claim.Spec.Annotations = map[string]string{agentsv1alpha1.AnnotationTemplateName: "other"}
 		}},
 		{name: "invalid delivery label", wantReason: "InvalidClaimSpec", mutate: func(claim *agentsv1alpha1.SandboxClaim, _ *agentsv1alpha1.Checkpoint) { claim.Name = "invalid/name" }},
 		{name: "zero replicas", wantReason: "InvalidClaimSpec", mutate: func(claim *agentsv1alpha1.SandboxClaim, _ *agentsv1alpha1.Checkpoint) {
@@ -1198,9 +1215,7 @@ func TestCommonControl_EnsureClaimClaiming(t *testing.T) {
 	}
 }
 
-func TestCommonControl_EnsureClaimClaiming_ClaimedGreaterThanZero(t *testing.T) {
-	// This test covers the `if claimed > 0` branch in EnsureClaimClaiming,
-	// ensuring sandboxset.IncSandboxesClaimedTotal is invoked.
+func newClaimablePool() (*agentsv1alpha1.SandboxClaim, *agentsv1alpha1.SandboxSet, *agentsv1alpha1.Sandbox) {
 	sbsName := "claimable-template"
 	sbsUID := types.UID("sbs-uid-claimable")
 	claimUID := types.UID("claim-uid-claimable")
@@ -1267,6 +1282,69 @@ func TestCommonControl_EnsureClaimClaiming_ClaimedGreaterThanZero(t *testing.T) 
 		},
 	}
 
+	return claim, sandboxSet, availableSandbox
+}
+
+func TestCommonControl_EnsureClaimClaiming_WarmPoolConflict(t *testing.T) {
+	conflict := apierrors.NewConflict(agentsv1alpha1.Resource("sandboxes"), "warm", fmt.Errorf("modified"))
+	for _, tt := range []struct {
+		name        string
+		writeErr    error
+		failures    int
+		wantUpdates int
+		wantClaimed int32
+		wantRequeue RequeueStrategy
+	}{
+		{"repick through the tenth attempt", conflict, 9, 10, 1, RequeueImmediately()},
+		{"stop after ten conflicts", conflict, 10, 10, 0, RequeueAfter(ClaimRetryInterval)},
+		{"unknown write outcome", apierrors.NewTimeoutError("unknown", 0), 1, 1, 0, RequeueAfter(ClaimRetryInterval)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				claim, set, ready := newClaimablePool()
+				candidate := func(i int) *agentsv1alpha1.Sandbox {
+					sbx := ready.DeepCopy()
+					sbx.Name = fmt.Sprintf("warm-%d", i)
+					sbx.UID = types.UID(sbx.Name)
+					t.Cleanup(func() { expectations.ResourceVersionExpectationDelete(sbx) })
+					return sbx
+				}
+				pool, fc, err := cachetest.NewTestCache(t, claim, set, candidate(0))
+				require.NoError(t, err)
+				updates := 0
+				intercepted := cachetest.InterceptClient(pool, interceptor.Funcs{
+					Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+						assert.Equal(t, fmt.Sprintf("warm-%d", updates), obj.GetName())
+						updates++
+						if updates <= tt.failures {
+							// Only a fresh pool lookup can see the next ready sandbox.
+							next := candidate(updates)
+							assert.NoError(t, c.Create(ctx, next))
+							next.Status = ready.Status
+							assert.NoError(t, c.Status().Update(ctx, next))
+							return tt.writeErr
+						}
+						return c.Update(ctx, obj, opts...)
+					},
+				})
+				control := NewCommonControl(fc, record.NewFakeRecorder(10), intercepted, nil)
+				status := &agentsv1alpha1.SandboxClaimStatus{Phase: agentsv1alpha1.SandboxClaimPhaseClaiming}
+				start := time.Now()
+				strategy, err := control.EnsureClaimClaiming(t.Context(), ClaimArgs{Claim: claim, SandboxSet: set, NewStatus: status})
+				require.NoError(t, err)
+				assert.Zero(t, time.Since(start), "a warm lock conflict must not delay the next pick")
+				assert.Equal(t, tt.wantUpdates, updates)
+				assert.Equal(t, tt.wantClaimed, status.ClaimedReplicas)
+				assert.Equal(t, tt.wantRequeue, strategy)
+			})
+		})
+	}
+}
+
+func TestCommonControl_EnsureClaimClaiming_ClaimedGreaterThanZero(t *testing.T) {
+	// This test covers the `if claimed > 0` branch in EnsureClaimClaiming,
+	// ensuring sandboxset.IncSandboxesClaimedTotal is invoked.
+	claim, sandboxSet, availableSandbox := newClaimablePool()
 	cache, fakeClient, err := cachetest.NewTestCache(t, claim, sandboxSet, availableSandbox)
 	require.NoError(t, err, "Failed to create cache")
 
@@ -1678,6 +1756,13 @@ func (rejectingGateApprover) Approve(context.Context, *agentsv1alpha1.Sandbox) e
 	return fmt.Errorf("%w: declined", externalhook.ErrRejected)
 }
 
+type blockingGateApprover struct{}
+
+func (blockingGateApprover) Approve(ctx context.Context, _ *agentsv1alpha1.Sandbox) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
 func TestCommonControl_EnsureClaimClaiming_ExternalWebhookRejected(t *testing.T) {
 	externalhook.Register(rejectingGateApprover{})
 	t.Cleanup(func() { externalhook.Register(nil) })
@@ -1820,6 +1905,263 @@ func TestCommonControl_EnsureClaimClaiming_ExternalWebhookInvalidMetadata(t *tes
 	default:
 		t.Fatal("expected ExternalWebhookInvalidMetadata warning event")
 	}
+}
+
+func TestCommonControl_CheckpointClaimWebhookGuards(t *testing.T) {
+	tpl := func(armed bool) *agentsv1alpha1.SandboxTemplate {
+		tmpl := &agentsv1alpha1.SandboxTemplate{
+			ObjectMeta: metav1.ObjectMeta{Name: "baseline", Namespace: "default", UID: "template-uid"},
+			Spec:       agentsv1alpha1.SandboxTemplateSpec{Template: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "app:v1"}}}}},
+		}
+		if armed {
+			tmpl.Spec.Template.Annotations = map[string]string{agentsv1alpha1.AnnotationExternalSandboxWebhook: "true"}
+		}
+		return tmpl
+	}
+	newClaim := func() *agentsv1alpha1.SandboxClaim {
+		return &agentsv1alpha1.SandboxClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: "checkpoint-claim", Namespace: "default", UID: "checkpoint-claim-uid"},
+			Spec: agentsv1alpha1.SandboxClaimSpec{
+				CheckpointName: "snapshot",
+				Replicas:       ptr.To(int32(1)),
+				ClaimTimeout:   &metav1.Duration{Duration: time.Minute},
+			},
+		}
+	}
+	newCheckpoint := func() *agentsv1alpha1.Checkpoint {
+		return &agentsv1alpha1.Checkpoint{
+			ObjectMeta: metav1.ObjectMeta{Name: "snapshot", Namespace: "default"},
+			Status: agentsv1alpha1.CheckpointStatus{
+				Phase: agentsv1alpha1.CheckpointSucceeded, CheckpointId: "snapshot-id",
+				SandboxTemplateName: "baseline", SandboxTemplateUID: "template-uid",
+			},
+		}
+	}
+	run := func(t *testing.T, claim *agentsv1alpha1.SandboxClaim, objects ...client.Object) (*commonControl, client.Client, *record.FakeRecorder) {
+		t.Helper()
+		cache, cli, err := cachetest.NewTestCache(t, objects...)
+		require.NoError(t, err)
+		t.Cleanup(func() { checkpointClaimCreateExpectations.DeleteExpectations(string(claim.UID)) })
+		recorder := record.NewFakeRecorder(10)
+		return NewCommonControl(cli, recorder, cache, nil).(*commonControl), cli, recorder
+	}
+	start := metav1.Now()
+
+	t.Run("missing approver fails before creating a replica", func(t *testing.T) {
+		externalhook.Register(nil)
+		t.Cleanup(func() { externalhook.Register(nil) })
+		claim := newClaim()
+		control, cli, recorder := run(t, claim, newCheckpoint(), tpl(true))
+		status := &agentsv1alpha1.SandboxClaimStatus{Phase: agentsv1alpha1.SandboxClaimPhaseClaiming, ClaimStartTime: &start}
+		strategy, err := control.EnsureClaimClaiming(t.Context(), ClaimArgs{Claim: claim, NewStatus: status})
+		require.NoError(t, err)
+		assert.Equal(t, RequeueImmediately(), strategy)
+		assert.Equal(t, agentsv1alpha1.SandboxClaimPhaseCompleted, status.Phase)
+		cond := GetClaimCondition(status, string(agentsv1alpha1.SandboxClaimConditionCompleted))
+		require.NotNil(t, cond)
+		assert.Equal(t, "ExternalWebhookMisconfigured", cond.Reason)
+		select {
+		case event := <-recorder.Events:
+			assert.Contains(t, event, "Warning ExternalWebhookMisconfigured")
+		default:
+			t.Fatal("expected ExternalWebhookMisconfigured event")
+		}
+		boxes := &agentsv1alpha1.SandboxList{}
+		require.NoError(t, cli.List(t.Context(), boxes))
+		assert.Empty(t, boxes.Items, "precheck must reject before creating restore replicas")
+	})
+
+	t.Run("invalid metadata fails before creating a replica", func(t *testing.T) {
+		externalhook.Register(rejectingGateApprover{})
+		t.Cleanup(func() { externalhook.Register(nil) })
+		externalhook.RegisterMetadataValidator(func(annotations, labels map[string]string) error {
+			if annotations["network.agents.alibabacloud.com/bad"] != "" {
+				return fmt.Errorf("bad gate parameters")
+			}
+			return nil
+		})
+		t.Cleanup(func() { externalhook.RegisterMetadataValidator(nil) })
+		claim := newClaim()
+		claim.Spec.Annotations = map[string]string{"network.agents.alibabacloud.com/bad": "x"}
+		control, _, recorder := run(t, claim, newCheckpoint(), tpl(true))
+		status := &agentsv1alpha1.SandboxClaimStatus{Phase: agentsv1alpha1.SandboxClaimPhaseClaiming, ClaimStartTime: &start}
+		strategy, err := control.EnsureClaimClaiming(t.Context(), ClaimArgs{Claim: claim, NewStatus: status})
+		require.NoError(t, err)
+		assert.Equal(t, RequeueImmediately(), strategy)
+		assert.Equal(t, agentsv1alpha1.SandboxClaimPhaseCompleted, status.Phase)
+		cond := GetClaimCondition(status, string(agentsv1alpha1.SandboxClaimConditionCompleted))
+		require.NotNil(t, cond)
+		assert.Equal(t, "ExternalWebhookInvalidMetadata", cond.Reason)
+		select {
+		case event := <-recorder.Events:
+			assert.Contains(t, event, "Warning ExternalWebhookInvalidMetadata")
+		default:
+			t.Fatal("expected ExternalWebhookInvalidMetadata event")
+		}
+	})
+
+	t.Run("template-only metadata is not rejected by the restore precheck", func(t *testing.T) {
+		externalhook.Register(rejectingGateApprover{})
+		t.Cleanup(func() { externalhook.Register(nil) })
+		externalhook.RegisterMetadataValidator(func(annotations, labels map[string]string) error {
+			if annotations["network.agents.alibabacloud.com/bad"] != "" {
+				return fmt.Errorf("bad gate parameters")
+			}
+			return nil
+		})
+		t.Cleanup(func() { externalhook.RegisterMetadataValidator(nil) })
+		armed := tpl(true)
+		armed.Spec.Template.Annotations["network.agents.alibabacloud.com/bad"] = "x"
+		armed.Spec.Template.Labels = map[string]string{agentsv1alpha1.AnnotationExternalSandboxWebhook: "true"}
+		claim := newClaim()
+		control, cli, _ := run(t, claim, newCheckpoint(), armed)
+		status := &agentsv1alpha1.SandboxClaimStatus{Phase: agentsv1alpha1.SandboxClaimPhaseClaiming, ClaimStartTime: &start}
+		strategy, err := control.EnsureClaimClaiming(t.Context(), ClaimArgs{Claim: claim, NewStatus: status})
+		require.NoError(t, err)
+		assert.Equal(t, RequeueAfter(ClaimRetryInterval), strategy)
+		assert.Equal(t, agentsv1alpha1.SandboxClaimPhaseClaiming, status.Phase)
+		boxes := &agentsv1alpha1.SandboxList{}
+		require.NoError(t, cli.List(t.Context(), boxes))
+		require.Len(t, boxes.Items, 1, "effective restore metadata must mirror the builder")
+		assert.Equal(t, "true", boxes.Items[0].Labels[agentsv1alpha1.AnnotationExternalSandboxWebhook])
+		assert.Equal(t, "true", boxes.Items[0].Annotations[agentsv1alpha1.AnnotationExternalSandboxWebhook])
+	})
+
+	t.Run("runtime webhook rejection completes the claim", func(t *testing.T) {
+		externalhook.Register(rejectingGateApprover{})
+		t.Cleanup(func() { externalhook.Register(nil) })
+		claim := newClaim()
+		replica := &agentsv1alpha1.Sandbox{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "replica-0", Namespace: "default", UID: "replica-uid", CreationTimestamp: metav1.Now(),
+				Annotations: map[string]string{
+					agentsv1alpha1.AnnotationOwner:                  string(claim.UID),
+					agentsv1alpha1.AnnotationExternalSandboxWebhook: "true",
+				},
+			},
+			Status: agentsv1alpha1.SandboxStatus{
+				Phase:      agentsv1alpha1.SandboxRunning,
+				Conditions: []metav1.Condition{{Type: string(agentsv1alpha1.SandboxConditionReady), Status: metav1.ConditionTrue}},
+				PodInfo:    agentsv1alpha1.PodInfo{PodIP: "10.0.0.1"},
+			},
+		}
+		control, _, recorder := run(t, claim, newCheckpoint(), tpl(true), replica)
+		status := &agentsv1alpha1.SandboxClaimStatus{Phase: agentsv1alpha1.SandboxClaimPhaseClaiming, ClaimStartTime: &start}
+		strategy, err := control.EnsureClaimClaiming(t.Context(), ClaimArgs{Claim: claim, NewStatus: status})
+		require.NoError(t, err)
+		assert.Equal(t, RequeueImmediately(), strategy)
+		assert.Equal(t, agentsv1alpha1.SandboxClaimPhaseCompleted, status.Phase)
+		cond := GetClaimCondition(status, string(agentsv1alpha1.SandboxClaimConditionCompleted))
+		require.NotNil(t, cond)
+		assert.Equal(t, "ExternalWebhookRejected", cond.Reason)
+		select {
+		case event := <-recorder.Events:
+			assert.Contains(t, event, "Warning ExternalWebhookRejected")
+		default:
+			t.Fatal("expected ExternalWebhookRejected event")
+		}
+	})
+}
+
+func TestCommonControl_EnsureClaimClaiming_ClaimTimeoutBoundsWebhookWait(t *testing.T) {
+	externalhook.Register(blockingGateApprover{})
+	t.Cleanup(func() { externalhook.Register(nil) })
+
+	sbs := &agentsv1alpha1.SandboxSet{ObjectMeta: metav1.ObjectMeta{Name: "gate-template", Namespace: "default", UID: "gate-sbs-uid"}}
+	sbx := &agentsv1alpha1.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "armed-sbx", Namespace: "default", CreationTimestamp: metav1.Now(),
+			Annotations:     map[string]string{agentsv1alpha1.AnnotationExternalSandboxWebhook: "true"},
+			Labels:          map[string]string{agentsv1alpha1.LabelSandboxTemplate: sbs.Name},
+			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(sbs, agentsv1alpha1.SandboxSetControllerKind)},
+		},
+		Status: agentsv1alpha1.SandboxStatus{
+			Phase:      agentsv1alpha1.SandboxRunning,
+			Conditions: []metav1.Condition{{Type: string(agentsv1alpha1.SandboxConditionReady), Status: metav1.ConditionTrue}},
+			PodInfo:    agentsv1alpha1.PodInfo{PodIP: "10.0.0.1"},
+		},
+	}
+	claim := &agentsv1alpha1.SandboxClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "timeout-claim", Namespace: "default", UID: "timeout-claim-uid"},
+		Spec: agentsv1alpha1.SandboxClaimSpec{
+			TemplateName: sbs.Name,
+			Replicas:     ptr.To(int32(1)),
+			ClaimTimeout: &metav1.Duration{Duration: 80 * time.Millisecond},
+		},
+	}
+	cache, cli, err := cachetest.NewTestCache(t, sbs, sbx)
+	require.NoError(t, err)
+	control := NewCommonControl(cli, record.NewFakeRecorder(10), cache, nil)
+	start := metav1.Now()
+	status := &agentsv1alpha1.SandboxClaimStatus{Phase: agentsv1alpha1.SandboxClaimPhaseClaiming, ClaimStartTime: &start}
+
+	started := time.Now()
+	strategy, err := control.EnsureClaimClaiming(t.Context(), ClaimArgs{Claim: claim, SandboxSet: sbs, NewStatus: status})
+	elapsed := time.Since(started)
+	require.NoError(t, err)
+	assert.Equal(t, RequeueImmediately(), strategy)
+	assert.Less(t, elapsed, time.Second, "claim timeout must bound the synchronous webhook wait")
+	assert.Equal(t, agentsv1alpha1.SandboxClaimPhaseCompleted, status.Phase)
+	cond := GetClaimCondition(status, string(agentsv1alpha1.SandboxClaimConditionTimedOut))
+	require.NotNil(t, cond)
+	assert.Equal(t, "ClaimTimeoutReached", cond.Reason)
+}
+
+func TestCommonControl_EnsureClaimClaiming_ClaimTimeoutContract(t *testing.T) {
+	newControl := func(t *testing.T, claim *agentsv1alpha1.SandboxClaim) (*commonControl, *agentsv1alpha1.SandboxSet) {
+		t.Helper()
+		sbs := &agentsv1alpha1.SandboxSet{
+			ObjectMeta: metav1.ObjectMeta{Name: "timeout-contract-template", Namespace: "default", UID: types.UID("timeout-contract-sbs-uid")},
+		}
+		cacheProvider, cli, err := cachetest.NewTestCache(t, claim, sbs)
+		require.NoError(t, err)
+		return NewCommonControl(cli, record.NewFakeRecorder(10), cacheProvider, nil).(*commonControl), sbs
+	}
+	start := metav1.NewTime(time.Now().Add(-2 * time.Minute))
+	newStatus := func() *agentsv1alpha1.SandboxClaimStatus {
+		return &agentsv1alpha1.SandboxClaimStatus{Phase: agentsv1alpha1.SandboxClaimPhaseClaiming, ClaimStartTime: &start}
+	}
+
+	t.Run("nil ClaimTimeout keeps waiting for pool stock", func(t *testing.T) {
+		claim := &agentsv1alpha1.SandboxClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: "nil-timeout-claim", Namespace: "default", UID: types.UID("nil-timeout-claim-uid")},
+			Spec: agentsv1alpha1.SandboxClaimSpec{
+				TemplateName:    "timeout-contract-template",
+				Replicas:        ptr.To(int32(1)),
+				CreateOnNoStock: false,
+				SkipInitRuntime: true,
+			},
+		}
+		control, sbs := newControl(t, claim)
+		status := newStatus()
+		strategy, err := control.EnsureClaimClaiming(t.Context(), ClaimArgs{Claim: claim, SandboxSet: sbs, NewStatus: status})
+		require.NoError(t, err)
+		assert.Equal(t, RequeueAfter(ClaimRetryInterval), strategy)
+		assert.Equal(t, agentsv1alpha1.SandboxClaimPhaseClaiming, status.Phase)
+		assert.Equal(t, int32(0), status.ClaimedReplicas)
+		assert.Nil(t, GetClaimCondition(status, string(agentsv1alpha1.SandboxClaimConditionTimedOut)))
+	})
+
+	t.Run("expired explicit timeout does not mask invalid claim spec", func(t *testing.T) {
+		claim := &agentsv1alpha1.SandboxClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: "invalid-after-timeout-claim", Namespace: "default", UID: types.UID("invalid-after-timeout-claim-uid")},
+			Spec: agentsv1alpha1.SandboxClaimSpec{
+				TemplateName: "timeout-contract-template",
+				Replicas:     ptr.To(int32(1)),
+				ClaimTimeout: &metav1.Duration{Duration: time.Minute},
+				Labels:       map[string]string{agentsv1alpha1.LabelSandboxID: "spoofed-id"},
+			},
+		}
+		control, sbs := newControl(t, claim)
+		status := newStatus()
+		strategy, err := control.EnsureClaimClaiming(t.Context(), ClaimArgs{Claim: claim, SandboxSet: sbs, NewStatus: status})
+		require.NoError(t, err)
+		assert.Equal(t, NoRequeue(), strategy)
+		assert.Equal(t, agentsv1alpha1.SandboxClaimPhaseCompleted, status.Phase)
+		cond := GetClaimCondition(status, string(agentsv1alpha1.SandboxClaimConditionCompleted))
+		require.NotNil(t, cond)
+		assert.Equal(t, "InvalidClaimSpec", cond.Reason)
+	})
 }
 
 func TestCommonControl_EnsureClaimClaiming_ProbePoolReuse(t *testing.T) {
@@ -2517,6 +2859,107 @@ func TestCommonControl_EnsureClaimCompleted(t *testing.T) {
 	}
 }
 
+func TestCommonControl_EnsureClaimCompleted_TTLDeletesOnlyTheExpiredClaim(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = agentsv1alpha1.AddToScheme(scheme)
+
+	pastTime := metav1.NewTime(time.Now().Add(-10 * time.Second))
+
+	tests := []struct {
+		name string
+		// storedUID is the UID of the claim the API server holds under the
+		// expired claim's name.
+		storedUID     types.UID
+		expectDeleted bool
+		expectedCount float64
+	}{
+		{
+			name:          "expired claim is still stored",
+			storedUID:     "expired-uid",
+			expectDeleted: true,
+			expectedCount: 1,
+		},
+		{
+			name:          "expired claim was replaced by a new claim with the same name",
+			storedUID:     "new-uid",
+			expectDeleted: false,
+			expectedCount: 0,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sandboxClaimExpiredTotal.Reset()
+
+			// The cached claim, as the reconciler sees it when the TTL fires.
+			cached := &agentsv1alpha1.SandboxClaim{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:       "test-claim",
+					Namespace:  "default",
+					UID:        "expired-uid",
+					Generation: 2,
+				},
+				Spec: agentsv1alpha1.SandboxClaimSpec{
+					TemplateName:      "test-template",
+					TTLAfterCompleted: &metav1.Duration{Duration: 5 * time.Second},
+				},
+				Status: agentsv1alpha1.SandboxClaimStatus{
+					ObservedGeneration: 1,
+					Phase:              agentsv1alpha1.SandboxClaimPhaseCompleted,
+					CompletionTime:     &pastTime,
+				},
+			}
+			// The spec was edited after the last status write, so the reconciler has a
+			// changed status to write.
+			newStatus := cached.Status.DeepCopy()
+			newStatus.ObservedGeneration = cached.Generation
+			stored := cached.DeepCopy()
+			stored.UID = tt.storedUID
+
+			// Delete like the API server: by name, unless a UID precondition
+			// names a different object.
+			fakeClient := fake.NewClientBuilder().
+				WithScheme(scheme).
+				WithObjects(stored).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+						options := &client.DeleteOptions{}
+						options.ApplyOptions(opts)
+						current := &agentsv1alpha1.SandboxClaim{}
+						if err := c.Get(ctx, client.ObjectKeyFromObject(obj), current); err != nil {
+							return err
+						}
+						if options.Preconditions != nil && options.Preconditions.UID != nil && *options.Preconditions.UID != current.UID {
+							return apierrors.NewConflict(agentsv1alpha1.Resource("sandboxclaims"), obj.GetName(), errors.New("UID precondition failed"))
+						}
+						return c.Delete(ctx, obj, opts...)
+					},
+				}).
+				Build()
+
+			control := NewCommonControl(fakeClient, record.NewFakeRecorder(10), nil, nil)
+			strategy, err := control.EnsureClaimCompleted(context.Background(), ClaimArgs{
+				Claim:     cached,
+				NewStatus: newStatus,
+			})
+
+			require.NoError(t, err)
+			assert.Equal(t, NoRequeue(), strategy)
+
+			got := &agentsv1alpha1.SandboxClaim{}
+			err = fakeClient.Get(context.Background(), client.ObjectKeyFromObject(stored), got)
+			if tt.expectDeleted {
+				assert.True(t, apierrors.IsNotFound(err), "expected the expired claim to be deleted, got %v", err)
+			} else {
+				require.NoError(t, err, "the new claim with the same name must not be deleted")
+				assert.Equal(t, tt.storedUID, got.UID)
+				assert.Equal(t, cached.Status, *newStatus, "the controller must have no status change to write to the new claim")
+			}
+			assert.Equal(t, tt.expectedCount, testutil.ToFloat64(sandboxClaimExpiredTotal.WithLabelValues("default")))
+		})
+	}
+}
+
 func TestCommonControl_buildClaimOptions(t *testing.T) {
 	scheme := runtime.NewScheme()
 	_ = agentsv1alpha1.AddToScheme(scheme)
@@ -3138,7 +3581,7 @@ func TestCommonControl_buildClaimOptions(t *testing.T) {
 			expectError: false,
 			validate: func(t *testing.T, opts claimengine.Options) {
 				require.NotNil(t, opts.ReserveFailedSandboxFor)
-				assert.Equal(t, claimengine.ReserveFailedSandboxNever, *opts.ReserveFailedSandboxFor)
+				assert.Equal(t, lifecycle.ReserveFailedSandboxNever, *opts.ReserveFailedSandboxFor)
 			},
 		},
 		{
@@ -4796,6 +5239,7 @@ func TestBuildClaimOptions_CSIMount_Test(t *testing.T) {
 				},
 				Spec: agentsv1alpha1.SandboxClaimSpec{
 					TemplateName: "test-template",
+					Annotations:  map[string]string{"security.agents.kruise.io/storage-auth": `[{"credentialProviderName":"custom"}]`},
 					DynamicVolumesMount: []agentsv1alpha1.CSIMountConfig{
 						{
 							PvName:     "test-pv-nas",
@@ -4807,6 +5251,12 @@ func TestBuildClaimOptions_CSIMount_Test(t *testing.T) {
 				},
 			},
 			setup: func(t *testing.T) {
+				originalMerge := csiutils.MergeStorageAuthAnnotation
+				csiutils.MergeStorageAuthAnnotation = func(explicit, generated string) (string, error) {
+					require.JSONEq(t, `[{"credentialProviderName":"custom"}]`, explicit)
+					return generated[:len(generated)-1] + `,{"credentialProviderName":"custom"}]`, nil
+				}
+				t.Cleanup(func() { csiutils.MergeStorageAuthAnnotation = originalMerge })
 				// Register the BuildStorageAuthAnnotation hook to simulate enterprise deployment
 				csiutils.BuildStorageAuthAnnotation = func(_ context.Context, _ client.Client, mounts []agentsv1alpha1.CSIMountConfig) (string, string, error) {
 					type storageAuthItem struct {
@@ -4867,7 +5317,8 @@ func TestBuildClaimOptions_CSIMount_Test(t *testing.T) {
 				var items []map[string]interface{}
 				err := json.Unmarshal([]byte(storageAuthVal), &items)
 				require.NoError(t, err, "storage-auth should be valid JSON")
-				assert.Len(t, items, 1, "Expected 1 storage auth item")
+				require.Len(t, items, 2)
+				assert.Equal(t, "custom", items[1]["credentialProviderName"])
 				assert.Equal(t, "my-cred-provider", items[0]["credentialProviderName"], "credentialProviderName mismatch")
 				attrs, ok := items[0]["attributes"].(map[string]interface{})
 				require.True(t, ok, "attributes should be a map")

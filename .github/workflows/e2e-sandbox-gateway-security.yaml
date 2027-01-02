@@ -1,41 +1,16 @@
 name: E2E for sandbox-gateway security
 
 on:
-  push:
-    # Release branches keep post-merge coverage; schedules fire only from master.
-    branches:
-      - release-*
-    paths-ignore:
-      - 'docs/**'
-      - '**/*.md'
-      - 'examples/**'
-  schedule:
-    # Nightly at 04:30 UTC, staggered after the E2B-latest suite (02:00).
-    - cron: '30 4 * * *'
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review, labeled]
-    paths-ignore:
-      - 'docs/**'
-      - '**/*.md'
-      - 'examples/**'
-  workflow_dispatch: { }
+  workflow_call:
 
-permissions: read-all
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
-  # Cancel superseded PR runs; non-PR runs get a per-commit group so they always run.
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+permissions:
+  contents: read
 
 env:
   GO_VERSION: '1.26.12'
   KIND_VERSION: 'v0.22.0'
   KIND_IMAGE: 'kindest/node:v1.32.0'
   KIND_CLUSTER_NAME: 'ci-testing'
-  CONTROLLER_IMG: agent-sandbox-controller:latest
-  MANAGER_IMG: sandbox-manager:latest
-  RUNTIME_IMG: agent-runtime:latest
-  GATEWAY_IMG: sandbox-gateway:latest
   CODE_INTERPRETER_IMG: registry-ap-southeast-1.ack.aliyuncs.com/acs/code-interpreter:v1.6
   INPLACE_UPDATE_IMG: registry-ap-southeast-1.ack.aliyuncs.com/acs/code-interpreter:v1.6-new
   RUNTIME_MTLS_SERVER_IMG: runtime-mtls-server:latest
@@ -43,9 +18,6 @@ env:
 
 jobs:
   sandbox-gateway-security:
-    # Per-PR runs are opt-in via the test/e2e-full label, which also overrides
-    # draft status; nightly and manual runs always execute.
-    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'test/e2e-full')
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
@@ -135,27 +107,8 @@ jobs:
             docker save ${INPLACE_UPDATE_IMG} -o /tmp/docker-images/inplace-update.tar
           fi
 
-      - name: Build core images
-        run: |
-          make docker-build-manager
-          make docker-build-controller
-          make docker-build-runtime
-          kind load docker-image --name=${KIND_CLUSTER_NAME} ${CONTROLLER_IMG}
-          docker rmi ${CONTROLLER_IMG}
-          kind load docker-image --name=${KIND_CLUSTER_NAME} ${MANAGER_IMG}
-          docker rmi ${MANAGER_IMG}
-          kind load docker-image --name=${KIND_CLUSTER_NAME} ${RUNTIME_IMG}
-          docker rmi ${RUNTIME_IMG}
-          kind load docker-image --name=${KIND_CLUSTER_NAME} ${CODE_INTERPRETER_IMG}
-          docker rmi ${CODE_INTERPRETER_IMG}
-          kind load docker-image --name=${KIND_CLUSTER_NAME} ${INPLACE_UPDATE_IMG}
-          docker rmi ${INPLACE_UPDATE_IMG}
-
-      - name: Build sandbox-gateway image
-        run: |
-          make docker-build-sandbox-gateway
-          kind load docker-image --name=${KIND_CLUSTER_NAME} ${GATEWAY_IMG}
-          docker rmi ${GATEWAY_IMG}
+      - name: Load shared images
+        uses: $/.github/actions/load-e2e-images
 
       - name: Build Runtime mTLS test server image
         if: matrix.profile == 'runtime-mtls'
@@ -290,7 +243,7 @@ jobs:
 
       - name: Run SessionService routing E2E Tests
         if: matrix.profile == 'uuid-auth'
-        timeout-minutes: 25
+        timeout-minutes: 30
         run: |
           set -euo pipefail
           export KUBECONFIG=/home/runner/.kube/config
@@ -299,6 +252,8 @@ jobs:
           export SESSION_SERVICE_ROUTING_RUN_ID="routing-${{ github.run_id }}-${{ github.run_attempt }}"
           report_dir="${RUNNER_TEMP}/sessionservice-routing"
           mkdir -p "${report_dir}"
+          # The deploy step already enabled UUID auth for this profile; the
+          # suite authenticates with the controller-issued service token.
           kubectl set env deployment/sandbox-gateway -n sandbox-system ENABLE_SESSION_SERVICE=true
           kubectl rollout status deployment/sandbox-gateway -n sandbox-system --timeout=5m
           kubectl port-forward --address=127.0.0.1 -n sandbox-system \

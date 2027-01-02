@@ -17,17 +17,23 @@ limitations under the License.
 package sandboxcr
 
 import (
+	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/openkruise/agents/api/v1alpha1"
+	"github.com/openkruise/agents/pkg/cache/cachetest"
 	managererrors "github.com/openkruise/agents/pkg/sandbox-manager/errors"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
+	"github.com/openkruise/agents/pkg/sandboxtemplate"
 	"github.com/openkruise/agents/pkg/templatebuild"
+	testutils "github.com/openkruise/agents/test/utils"
 )
 
 func TestCatalogBuildList(t *testing.T) {
@@ -46,7 +52,7 @@ func TestCatalogBuildList(t *testing.T) {
 	builds, err := i.ListTemplateBuilds(t.Context(), "default", "")
 	require.NoError(t, err)
 	require.Len(t, builds, 1)
-	assert.Equal(t, v.Name, builds[0].BuildID)
+	assert.Equal(t, readyBuildID, builds[0].BuildID)
 	assert.Equal(t, v.CreationTimestamp.Time, builds[0].CreatedAt)
 	named, err := i.ListTemplateBuilds(t.Context(), v.Namespace, v.Labels[v1alpha1.LabelTemplateName])
 	require.NoError(t, err)
@@ -58,19 +64,19 @@ func TestCatalogBuildList(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, other)
 
-	candidates, err := i.ListTemplateBuildCandidates(t.Context(), v.Namespace, "app")
+	resolved, err := i.resolveBuildRef(t.Context(), v.Namespace, "app")
 	require.NoError(t, err)
-	assert.Equal(t, []infra.TemplateBuildCandidate{{
-		BuildID: v.Name, UID: string(v.UID), CreatedAt: v.CreationTimestamp.Time, Deliverable: true, CheckpointID: "checkpoint-id",
-	}}, candidates)
+	assert.Equal(t, &buildRef{
+		Namespace: v.Namespace, Name: "app", BuildID: readyBuildID, UID: string(v.UID), CheckpointID: "checkpoint-id",
+	}, resolved)
 	for _, name := range []string{"missing", ""} {
-		missing, err := i.ListTemplateBuildCandidates(t.Context(), v.Namespace, name)
+		missing, err := i.resolveBuildRef(t.Context(), v.Namespace, name)
 		require.NoError(t, err)
-		assert.Empty(t, missing, "an empty candidate name must not list all Builds")
+		assert.Nil(t, missing, "an empty source must not select a Build")
 	}
 }
 
-func TestGetAndFindReadyTemplateBuild(t *testing.T) {
+func TestGetAndResolveTemplateBuild(t *testing.T) {
 	for _, tt := range []struct {
 		name              string
 		missing, ordinary bool
@@ -86,16 +92,21 @@ func TestGetAndFindReadyTemplateBuild(t *testing.T) {
 			if !tt.missing {
 				createBuildObject(t, c, v)
 			}
-			build, err := i.GetTemplateBuild(t.Context(), infra.GetTemplateBuildOptions{Namespace: v.Namespace, Name: "app", BuildID: v.Name})
-			resolved, findErr := i.FindReadyTemplateBuild(t.Context(), v.Namespace, v.Name)
-			require.NoError(t, findErr)
+			build, err := i.GetTemplateBuild(t.Context(), infra.GetTemplateBuildOptions{Namespace: v.Namespace, Name: "app", BuildID: readyBuildID})
+			resolved, findErr := i.ResolveTemplateBuild(t.Context(), v.Namespace, "app", readyBuildID)
 			if tt.missing || tt.ordinary {
+				assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(findErr))
 				assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(err))
 				assert.Nil(t, resolved)
 			} else {
 				require.NoError(t, err)
-				assert.Equal(t, v.Name, build.BuildID)
-				assert.Equal(t, &build, resolved)
+				require.NoError(t, findErr)
+				assert.Equal(t, readyBuildID, build.BuildID)
+				require.NotNil(t, resolved)
+				assert.Equal(t, build, resolved.Build)
+				bare, err := i.resolveBuildRef(t.Context(), v.Namespace, readyBuildID)
+				require.NoError(t, err)
+				assert.Nil(t, bare, "a bare UUID must not select a Build by ID")
 			}
 		})
 	}
@@ -159,9 +170,9 @@ func TestTemplateBuildReadiness(t *testing.T) {
 			if tt.mutate != nil {
 				tt.mutate(v)
 			}
-			b := templateBuildFromVersion(v)
+			b := toTemplateBuild(t.Context(), v)
 			assert.Equal(t, tt.state, b.State)
-			assert.Equal(t, tt.checkpoint, b.CheckpointID)
+			assert.Equal(t, tt.checkpoint, toBuildRef(v).CheckpointID)
 			assert.Equal(t, tt.ready, b.Deliverable)
 			assert.Equal(t, "app", b.Name)
 			assert.Equal(t, string(v.UID), b.UID)
@@ -184,17 +195,16 @@ func TestCatalogDeletingBuildHiddenFromOperations(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, builds, 1)
 	assert.True(t, builds[0].Deleting)
-	_, err = i.GetTemplateBuild(t.Context(), infra.GetTemplateBuildOptions{Namespace: v.Namespace, BuildID: v.Name})
+	_, err = i.GetTemplateBuild(t.Context(), infra.GetTemplateBuildOptions{Namespace: v.Namespace, BuildID: readyBuildID})
 	assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(err))
-	err = i.SubmitTemplateBuild(t.Context(), infra.SubmitTemplateBuildOptions{Namespace: v.Namespace, BuildID: v.Name, Image: "busybox:1.37"})
+	err = i.SubmitTemplateBuild(t.Context(), infra.SubmitTemplateBuildOptions{Namespace: v.Namespace, BuildID: readyBuildID, Image: "busybox:1.37"})
 	assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(err))
-	_, err = i.FindReadyTemplateBuild(t.Context(), v.Namespace, v.Name)
+	_, err = i.ResolveTemplateBuild(t.Context(), v.Namespace, "app", readyBuildID)
 	assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(err))
-	candidates, err := i.ListTemplateBuildCandidates(t.Context(), v.Namespace, "app")
-	require.NoError(t, err)
-	assert.Equal(t, []infra.TemplateBuildCandidate{{
-		BuildID: v.Name, UID: string(v.UID), CreatedAt: v.CreationTimestamp.Time,
-	}}, candidates)
+	_, err = i.ResolveTemplateBuild(t.Context(), v.Namespace, "app", "")
+	assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(err))
+	_, err = i.resolveBuildRef(t.Context(), v.Namespace, "app")
+	assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(err))
 	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(v), v))
 	assert.NotNil(t, v.DeletionTimestamp)
 }
@@ -202,17 +212,17 @@ func TestCatalogDeletingBuildHiddenFromOperations(t *testing.T) {
 func TestTemplateBuildCheckpoint(t *testing.T) {
 	tests := []struct {
 		name   string
-		mutate func(*v1alpha1.Checkpoint, *infra.TemplateBuild)
+		mutate func(*v1alpha1.Checkpoint, *buildRef)
 	}{
-		{name: "valid"}, {name: "empty id", mutate: func(cp *v1alpha1.Checkpoint, b *infra.TemplateBuild) { b.CheckpointID = "" }}, {name: "checkpoint id", mutate: func(cp *v1alpha1.Checkpoint, b *infra.TemplateBuild) { cp.Status.CheckpointId = "other" }}, {name: "missing owner", mutate: func(cp *v1alpha1.Checkpoint, b *infra.TemplateBuild) { cp.OwnerReferences = nil }}, {name: "owner uid", mutate: func(cp *v1alpha1.Checkpoint, b *infra.TemplateBuild) { cp.OwnerReferences[0].UID = "other" }}, {name: "deleting", mutate: func(cp *v1alpha1.Checkpoint, b *infra.TemplateBuild) {
+		{name: "valid"}, {name: "empty id", mutate: func(cp *v1alpha1.Checkpoint, b *buildRef) { b.CheckpointID = "" }}, {name: "checkpoint id", mutate: func(cp *v1alpha1.Checkpoint, b *buildRef) { cp.Status.CheckpointId = "other" }}, {name: "missing owner", mutate: func(cp *v1alpha1.Checkpoint, b *buildRef) { cp.OwnerReferences = nil }}, {name: "owner uid", mutate: func(cp *v1alpha1.Checkpoint, b *buildRef) { cp.OwnerReferences[0].UID = "other" }}, {name: "deleting", mutate: func(cp *v1alpha1.Checkpoint, b *buildRef) {
 			now := metav1.Now()
 			cp.DeletionTimestamp = &now
-		}}, {name: "pending", mutate: func(cp *v1alpha1.Checkpoint, b *infra.TemplateBuild) { cp.Status.Phase = v1alpha1.CheckpointPending }},
+		}}, {name: "pending", mutate: func(cp *v1alpha1.Checkpoint, b *buildRef) { cp.Status.Phase = v1alpha1.CheckpointPending }},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			v, cp := capturedBuildFixture()
-			b := templateBuildFromVersion(v)
+			b := toBuildRef(v)
 			if tt.mutate != nil {
 				tt.mutate(cp, &b)
 			}
@@ -230,22 +240,134 @@ func TestCapturedTemplateCheckpointLookup(t *testing.T) {
 	i, c := NewTestInfra(t)
 	v, cp := capturedBuildFixture()
 	createBuildObject(t, c, v)
-	b := templateBuildFromVersion(v)
+	b := toBuildRef(v)
 	cp.Name = "other"
 	createBuildObject(t, c, cp)
-	opts := infra.CloneSandboxOptions{Namespace: v.Namespace, CheckPointID: b.CheckpointID, TemplateBuild: &b}
-	_, _, _, err := findCheckpointAndTemplateById(t.Context(), opts, i.Cache, CloneAttemptMetrics{})
+	_, _, err := getTemplateBuildCheckpoint(t.Context(), i.Cache, &b)
 	assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(err), "a different object with the same backend ID is not the published artifact")
 	cp = cp.DeepCopy()
 	cp.Name, cp.ResourceVersion, cp.UID = "artifact", "", ""
 	createBuildObject(t, c, cp)
-	template, got, _, err := findCheckpointAndTemplateById(t.Context(), opts, i.Cache, CloneAttemptMetrics{})
+	template, got, err := getTemplateBuildCheckpoint(t.Context(), i.Cache, &b)
 	require.NoError(t, err)
 	assert.Equal(t, v.Name, template.Name)
 	assert.Equal(t, "artifact", got.Name)
 
 	v.Status.Artifacts[0].Name = ""
 	require.NoError(t, c.Status().Update(t.Context(), v))
-	_, _, _, err = findCheckpointAndTemplateById(t.Context(), opts, i.Cache, CloneAttemptMetrics{})
+	_, _, err = getTemplateBuildCheckpoint(t.Context(), i.Cache, &b)
 	assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(err))
+}
+
+func tagFixture(name, id string, created int64, phase v1alpha1.SandboxTemplateBuildPhase, tags string) *v1alpha1.SandboxTemplate {
+	v := testutils.NewTemplateVersion("default", name, id, phase, created)
+	v.Annotations = map[string]string{sandboxtemplate.TemplateTagsAnnotation: tags}
+	return v
+}
+
+func TestResolveTemplateBuildByTag(t *testing.T) {
+	i, c := NewTestInfra(t)
+	fixtures := []*v1alpha1.SandboxTemplate{
+		tagFixture("app", "a", 250, v1alpha1.SandboxTemplatePhaseReady, `{"v1":"2026-12-08T10:00:00Z"}`),
+		tagFixture("app", "b", 200, v1alpha1.SandboxTemplatePhaseReady, `{"v1":"2026-12-08T11:00:00Z","v2":"2026-12-08T12:00:00Z"}`),
+		tagFixture("app", "c", 300, v1alpha1.SandboxTemplatePhasePending, `{"v1":"2026-12-08T13:00:00Z"}`),
+		tagFixture("app", "invalid", 400, v1alpha1.SandboxTemplatePhaseReady, "not json"),
+		tagFixture("other", "d", 400, v1alpha1.SandboxTemplatePhaseReady, `{"v1":"2026-12-08T14:00:00Z"}`),
+	}
+	for _, v := range fixtures {
+		createBuildObject(t, c, v)
+	}
+	for _, tag := range []string{"v1", "v2"} {
+		entry, err := i.ResolveTemplateBuild(t.Context(), "default", "app", tag)
+		require.NoError(t, err)
+		require.NotNil(t, entry)
+		assert.Equal(t, "b", entry.Build.BuildID)
+		assert.Len(t, entry.Builds, 1)
+	}
+	_, err := i.ResolveTemplateBuild(t.Context(), "default", "app", "missing")
+	assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(err))
+}
+
+func TestAssignTemplateBuildTags(t *testing.T) {
+	t.Run("reassignment refreshes a held tag", func(t *testing.T) {
+		i, c := NewTestInfra(t)
+		v := tagFixture("app", "a", 100, v1alpha1.SandboxTemplatePhaseReady, `{"v1":"2026-12-08T10:00:00Z"}`)
+		createBuildObject(t, c, v)
+		id, err := i.AssignTemplateBuildTags(t.Context(), v.Namespace, "app", "v1", []string{"v1", "prod"})
+		require.NoError(t, err)
+		assert.Equal(t, "a", id)
+		updated := &v1alpha1.SandboxTemplate{}
+		require.NoError(t, c.Get(t.Context(), client.ObjectKey{Namespace: "default", Name: "st-a"}, updated))
+		tags := templateTags(t.Context(), updated)
+		assert.WithinDuration(t, time.Now(), tags["prod"], time.Minute)
+		assert.Equal(t, tags["prod"], tags["v1"])
+
+		// Removing v1 from a stale version must preserve the concurrent prod assignment.
+		changed, err := i.updateBuildTags(t.Context(), v, nil, []string{"v1"})
+		require.NoError(t, err)
+		require.True(t, changed)
+		require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(v), updated))
+		assert.Equal(t, map[string]time.Time{"prod": tags["prod"]}, templateTags(t.Context(), updated))
+		changed, err = i.updateBuildTags(t.Context(), updated, nil, []string{"v1"})
+		require.NoError(t, err)
+		require.False(t, changed)
+	})
+	t.Run("unavailable target", func(t *testing.T) {
+		i, c := NewTestInfra(t)
+		v := readyBuildVersion()
+		v.Finalizers = []string{"keep"}
+		createBuildObject(t, c, v)
+		assign := func(name, id string) {
+			t.Helper()
+			_, err := i.AssignTemplateBuildTags(t.Context(), v.Namespace, name, id, []string{"v1"})
+			assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(err))
+		}
+		assign("app", "missing")
+		assign("other", readyBuildID)
+		require.NoError(t, c.Delete(t.Context(), v))
+		assign("app", readyBuildID)
+	})
+}
+
+func TestRemoveTemplateBuildTags(t *testing.T) {
+	i, c := NewTestInfra(t)
+	a := tagFixture("app", "a", 100, v1alpha1.SandboxTemplatePhaseReady, `{"v1":"2026-12-08T10:00:00Z","v2":"2026-12-08T11:00:00.5Z"}`)
+	b := tagFixture("app", "b", 200, v1alpha1.SandboxTemplatePhasePending, `{"v1":"2026-12-08T12:00:00Z"}`)
+	deleting := tagFixture("app", "c", 300, v1alpha1.SandboxTemplatePhaseReady, `{"v1":"2026-12-08T13:00:00Z"}`)
+	for _, v := range []*v1alpha1.SandboxTemplate{a, b, deleting} {
+		createBuildObject(t, c, v)
+	}
+	require.NoError(t, c.Delete(t.Context(), deleting))
+	patches, reads := 0, 0
+	i.Cache = cachetest.InterceptClient(i.Cache, interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			reads++
+			return c.Get(ctx, key, obj, opts...)
+		},
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			patches++
+			return c.Patch(ctx, obj, patch, opts...)
+		},
+	})
+	for range 2 {
+		require.NoError(t, i.RemoveTemplateBuildTags(t.Context(), a.Namespace, "app", []string{"v1"}))
+	}
+	assert.Equal(t, 2, patches, "only the two live holders need a patch on the first removal")
+	assert.Zero(t, reads, "the list already contains each Version")
+
+	annotations := func(v *v1alpha1.SandboxTemplate) map[string]string {
+		current := &v1alpha1.SandboxTemplate{}
+		require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(v), current))
+		return current.Annotations
+	}
+	const key = sandboxtemplate.TemplateTagsAnnotation
+	assert.JSONEq(t, `{"v2":"2026-12-08T11:00:00.5Z"}`, annotations(a)[key], "unrelated tags retain their timestamps")
+	assert.NotContains(t, annotations(b), key, "the last tag removes the annotation")
+	assert.Equal(t, deleting.Annotations[key], annotations(deleting)[key], "deleting Builds are left alone")
+
+	for _, name := range []string{"", "missing"} {
+		err := i.RemoveTemplateBuildTags(t.Context(), "default", name, []string{"v2"})
+		assert.Equal(t, managererrors.ErrorNotFound, managererrors.GetErrCode(err))
+	}
+	assert.Contains(t, annotations(a)[key], "v2")
 }

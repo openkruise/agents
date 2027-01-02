@@ -128,9 +128,9 @@ func TestValidateLifecycleTimeout(t *testing.T) {
 	} {
 		t.Run(tt.field, func(t *testing.T) {
 			lifecycle := infra.LifecycleOptions{RelativeTimeout: tt.offsets}
-			_, claimErr := (&Infra{}).claimOptions(t.Context(), infra.ClaimSandboxOptions{Lifecycle: lifecycle})
-			_, cloneErr := ValidateAndInitCloneOptions(infra.CloneSandboxOptions{
-				User: "user", CheckPointID: "checkpoint", Lifecycle: lifecycle,
+			_, claimErr := (&Infra{}).claimOptions(t.Context(), infra.CreateSandboxOptions{Lifecycle: lifecycle})
+			_, cloneErr := ValidateAndInitCloneOptions(infra.CreateSandboxOptions{
+				User: "user", Source: "checkpoint", Lifecycle: lifecycle,
 			})
 			for _, err := range []error{claimErr, cloneErr} {
 				require.Equal(t, managererrors.ErrorBadRequest, managererrors.GetErrCode(err))

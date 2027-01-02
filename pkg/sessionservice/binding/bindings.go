@@ -25,10 +25,13 @@ import (
 	"regexp"
 	"time"
 
+	"github.com/google/uuid"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 const (
+	// AccessTokenAnnotation identifies the service credential on the parent SessionService.
+	AccessTokenAnnotation       = "agents.kruise.io/access-token" // #nosec G101 -- Kubernetes annotation key. The controller generates the token at runtime.
 	SessionServiceUIDLabel      = "agents.kruise.io/session-service-uid"
 	SessionServiceRevisionLabel = "agents.kruise.io/session-service-revision"
 	BindingsAnnotation          = "agents.kruise.io/session-bindings"
@@ -128,6 +131,11 @@ func Encode(annotations map[string]string, bindings Bindings) (map[string]string
 		return nil, err
 	}
 	return result, nil
+}
+
+// ValidAccessToken accepts only the hyphenated UUID format issued for a SessionService.
+func ValidAccessToken(token string) bool {
+	return len(token) == 36 && uuid.Validate(token) == nil
 }
 
 // ValidSessionID accepts the persisted, case-sensitive ASCII session identity.

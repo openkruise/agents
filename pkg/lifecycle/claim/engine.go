@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"sort"
 	"strings"
@@ -46,8 +47,12 @@ import (
 	cacheutils "github.com/openkruise/agents/pkg/cache/utils"
 	"github.com/openkruise/agents/pkg/externalhook"
 	"github.com/openkruise/agents/pkg/identity"
+	"github.com/openkruise/agents/pkg/lifecycle"
 	"github.com/openkruise/agents/pkg/lifecycle/pool"
 	"github.com/openkruise/agents/pkg/sandboxmetrics"
+	"github.com/openkruise/agents/pkg/sandboxobservation"
+	"github.com/openkruise/agents/pkg/sandboxresource"
+	"github.com/openkruise/agents/pkg/sandboxresource/podresource"
 	"github.com/openkruise/agents/pkg/sandboxstate"
 	"github.com/openkruise/agents/pkg/tracing"
 	"github.com/openkruise/agents/pkg/utils"
@@ -110,7 +115,7 @@ func ValidateAndInitClaimOptions(opts Options) (Options, error) {
 		opts.ClaimTimeout = DefaultClaimTimeout
 	}
 	if opts.WaitReadyTimeout <= 0 {
-		opts.WaitReadyTimeout = DefaultWaitReadyTimeout
+		opts.WaitReadyTimeout = lifecycle.DefaultWaitReadyTimeout
 	}
 	if opts.ReserveFailedSandboxFor == nil {
 		opts.ReserveFailedSandboxFor = ptr.To(DefaultReserveFailedSandboxFor)
@@ -189,11 +194,27 @@ func unsupportedResourceNames(requests, limits corev1.ResourceList) []corev1.Res
 	return names
 }
 
-func ReleaseAdmission(ctx context.Context, admission *SandboxAdmission, lockString string) {
+// AcquireAdmission reserves resources before persisting a claim or clone.
+// If the context is canceled after acquisition, it releases the reservation.
+func AcquireAdmission(ctx context.Context, admission *sandboxresource.SandboxAdmission, lockString string, template *corev1.PodTemplateSpec) error {
+	if admission != nil && admission.Acquire != nil {
+		if err := admission.Acquire(ctx, lockString, podresource.ResourceUnits(template)); err != nil {
+			klog.FromContext(ctx).Error(err, "failed to acquire sandbox admission", "lockString", lockString)
+			return err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		ReleaseAdmission(ctx, admission, lockString)
+		return err
+	}
+	return nil
+}
+
+func ReleaseAdmission(ctx context.Context, admission *sandboxresource.SandboxAdmission, lockString string) {
 	if admission == nil || admission.Acquire == nil || admission.Release == nil || lockString == "" {
 		return
 	}
-	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), quotaReleaseTimeout)
+	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sandboxresource.AdmissionReleaseTimeout)
 	defer cancel()
 	if err := admission.Release(releaseCtx, lockString); err != nil {
 		klog.FromContext(releaseCtx).Error(err, "failed to release sandbox admission", "lockString", lockString)
@@ -270,6 +291,16 @@ func TryClaimSandbox(ctx context.Context, opts Options, pickCache *sync.Map, cac
 		}
 	}()
 	log.Info("sandbox picked", "sandbox", klog.KObj(sbx.Sandbox), "lockType", lockType)
+
+	// Apply the selected Version on a private copy before webhook validation.
+	// The Pod template retains the Version that supplied the warm instance.
+	if lockType != LockTypeCreate {
+		sbx.Sandbox = sbx.Sandbox.DeepCopy()
+		if pin := opts.PinnedBuild; pin != nil {
+			maps.Copy(sbx.Labels, pin.Metadata.Labels)
+			maps.Copy(sbx.Annotations, pin.Metadata.Annotations)
+		}
+	}
 
 	// External webhook feasibility: an armed sandbox needs a registered
 	// approver and valid parameters. Gate enforcement follows the candidate's
@@ -365,14 +396,7 @@ func acquireClaimWorker(ctx context.Context, claimLockChannel chan struct{}) (fu
 func lockPickedSandbox(ctx context.Context, sbx *Sandbox, lockType LockType, opts Options, lockString string,
 	cache infracache.Provider) error {
 	log := klog.FromContext(ctx)
-	if admission := opts.Admission; admission != nil && admission.Acquire != nil {
-		if err := admission.Acquire(ctx, lockString, sbx.GetResource()); err != nil {
-			log.Error(err, "failed to acquire sandbox admission", "lockString", lockString)
-			return err
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		ReleaseAdmission(ctx, opts.Admission, lockString)
+	if err := AcquireAdmission(ctx, opts.Admission, lockString, sbx.Spec.Template); err != nil {
 		return err
 	}
 
@@ -395,7 +419,11 @@ func lockPickedSandbox(ctx context.Context, sbx *Sandbox, lockType LockType, opt
 		return ClassifyCreateError(err, "failed to lock sandbox via create")
 	}
 	if conflict {
-		return RetriableError{Message: fmt.Sprintf("failed to lock sandbox: %s", err), cause: err}
+		return RetriableError{
+			Message:          fmt.Sprintf("failed to lock sandbox: %s", err),
+			cause:            err,
+			WarmPoolConflict: lockType == LockTypeUpdate,
+		}
 	}
 	// Non-conflict update errors: keep raw (already stops retry loop)
 	return err
@@ -557,7 +585,7 @@ func RunClaimPostProcesses(ctx context.Context, sbx *Sandbox, lockType LockType,
 // reserveFor. A nil reserveFor falls back to DefaultReserveFailedSandboxFor.
 // It is exported so the sandbox-manager clone path reuses the same cleanup and
 // admission-release semantics as the claim engine.
-func ClearFailedSandbox(ctx context.Context, sbx *Sandbox, err error, reserveFor *time.Duration, admission *SandboxAdmission, lockString string) error {
+func ClearFailedSandbox(ctx context.Context, sbx *Sandbox, err error, reserveFor *time.Duration, admission *sandboxresource.SandboxAdmission, lockString string) error {
 	if err == nil || sbx == nil {
 		return err
 	}
@@ -601,7 +629,7 @@ func reserveFailedSandbox(ctx context.Context, sbx *Sandbox, opts timeoututils.O
 		labels[v1alpha1.LabelSandboxReservedFailed] = v1alpha1.True
 		s.SetLabels(labels)
 
-		if !opts.ShutdownTime.IsZero() && !timeoututils.Equal(timeoututils.GetTimeoutFromSandbox(s), opts) {
+		if !opts.ShutdownTime.IsZero() && !timeoututils.Equal(sandboxobservation.Timeout(s), opts) {
 			ApplyTimeout(s, opts)
 			changed = true
 		}
@@ -638,6 +666,36 @@ func getPickFailureKey(sbx *v1alpha1.Sandbox) string {
 	return getPickKey(sbx)
 }
 
+func listClaimCandidates(ctx context.Context, opts Options, cache infracache.Provider) ([]*v1alpha1.Sandbox, string, error) {
+	key := opts.Template
+	pin := opts.PinnedBuild
+	if pin != nil {
+		key = infracache.BuildPoolKey(pin.Version.Labels[v1alpha1.LabelTemplateName], pin.Revision, pin.Version.Spec.StartupMode)
+	}
+	objects, err := cache.ListSandboxesInPool(ctx, infracache.ListSandboxesInPoolOptions{Namespace: opts.Namespace, Pool: key})
+	if pin != nil {
+		indexed := len(objects)
+		if err == nil {
+			objects, err = pool.CandidatesForBuild(ctx, cache.GetClient(), objects, pin.Version, pin.Revision)
+		}
+		if err != nil {
+			return nil, "", WrapError(CodeUnavailable, err, "list warm sandboxes for version %s: %v", pin.Version.Name, err)
+		}
+		klog.FromContext(ctx).V(logs.DebugLogLevel).Info("warm build candidates", "namespace", opts.Namespace,
+			"version", pin.Version.Name, "revision", pin.Revision, "indexed", indexed, "eligible", len(objects))
+		return objects, "", nil
+	}
+	if err != nil || len(objects) == 0 {
+		return nil, "", err
+	}
+	// Revision only affects ordering, so don't wait for it on the claim path.
+	sbs, err := cache.PickSandboxSet(ctx, infracache.PickSandboxSetOptions{Namespace: opts.Namespace, Name: opts.Template, NoWait: true})
+	if err != nil || sbs == nil {
+		return objects, "", nil
+	}
+	return objects, sbs.Status.UpdateRevision, nil
+}
+
 func pickAnAvailableSandbox(ctx context.Context, opts Options, pickCache *sync.Map, cache infracache.Provider) (*Sandbox, LockType, error) {
 	template := opts.Template
 	ctx = logs.Extend(ctx, "action", "pickAnAvailableSandbox")
@@ -645,29 +703,16 @@ func pickAnAvailableSandbox(ctx context.Context, opts Options, pickCache *sync.M
 	if err := ctx.Err(); err != nil {
 		return nil, "", err
 	}
-	if opts.PrepareNewSandbox != nil {
-		sbx, err := opts.PrepareNewSandbox(ctx)
-		if err != nil {
-			return nil, "", err
-		}
-		return sbx, LockTypeCreate, nil
-	}
-	objects, err := cache.ListSandboxesInPool(ctx, infracache.ListSandboxesInPoolOptions{Namespace: opts.Namespace, Pool: template})
+	objects, updateRevision, err := listClaimCandidates(ctx, opts, cache)
 	if err != nil {
 		return nil, "", err
 	}
 	if len(objects) == 0 {
 		if opts.CreateOnNoStock {
 			log.Info("will create a new sandbox", "reason", "NoStock")
-			return newSandboxFromSandboxSet(ctx, opts, cache)
+			return newSandboxForClaim(ctx, opts, cache)
 		}
 		return nil, "", NoAvailableError(template, "no stock")
-	}
-
-	// Get the SandboxSet's current update revision to prefer matching sandboxes.
-	var updateRevision string
-	if sbs, sErr := cache.PickSandboxSet(ctx, infracache.PickSandboxSetOptions{Namespace: opts.Namespace, Name: template}); sErr == nil && sbs != nil {
-		updateRevision = sbs.Status.UpdateRevision
 	}
 
 	// The claim-required probes derive from the claim's auto-pause policy minus
@@ -710,7 +755,7 @@ func pickAnAvailableSandbox(ctx context.Context, opts Options, pickCache *sync.M
 	// Step 3: create new sandbox
 	if opts.CreateOnNoStock {
 		log.Info("will create a new sandbox")
-		return newSandboxFromSandboxSet(ctx, opts, cache)
+		return newSandboxForClaim(ctx, opts, cache)
 	}
 	return nil, "", sel.pickFailureError(log, template, requiredProbeNames, pickErr)
 }
@@ -771,7 +816,7 @@ func collectCandidates(ctx context.Context, opts Options, objects []*v1alpha1.Sa
 			continue
 		}
 		if len(opts.Probes) > 0 {
-			if checkErr := checkCandidateProbeUpdates(ctx, obj, opts.ProbeUpdatesEnabled, cache.GetClient()); checkErr != nil {
+			if checkErr := checkCandidateProbeUpdates(ctx, obj.Status.NodeName, opts.ProbeUpdatesEnabled, cache.GetClient()); checkErr != nil {
 				if err := ctx.Err(); err != nil {
 					return candidateSelection{}, err
 				}
@@ -890,12 +935,7 @@ type probeUpdateSkipTally struct {
 	unread      int
 }
 
-func (t *probeUpdateSkipTally) add(err error) {
-	var skip *probeUpdateSkipError
-	if !errors.As(err, &skip) {
-		t.unread++
-		return
-	}
+func (t *probeUpdateSkipTally) add(skip *probeUpdateSkipError) {
 	switch skip.kind {
 	case probeUpdateSkipDisabled:
 		t.disabled++
@@ -931,18 +971,18 @@ func (t *probeUpdateSkipTally) Error() string {
 
 // checkCandidateProbeUpdates rejects pool candidates whose existing Pods cannot
 // receive claim probes. Node reads use the caller's informer-backed client.
-func checkCandidateProbeUpdates(ctx context.Context, sbx *v1alpha1.Sandbox, enabled bool, c client.Client) error {
+func checkCandidateProbeUpdates(ctx context.Context, nodeName string, enabled bool, c client.Client) *probeUpdateSkipError {
 	if !enabled {
 		return &probeUpdateSkipError{kind: probeUpdateSkipDisabled, msg: "probe updates are disabled"}
 	}
-	if sbx.Status.NodeName == "" {
+	if nodeName == "" {
 		return &probeUpdateSkipError{kind: probeUpdateSkipUnscheduled, msg: "sandbox has no scheduled node"}
 	}
 	node := &corev1.Node{}
-	if err := c.Get(ctx, client.ObjectKey{Name: sbx.Status.NodeName}, node); err != nil {
+	if err := c.Get(ctx, client.ObjectKey{Name: nodeName}, node); err != nil {
 		return &probeUpdateSkipError{
 			kind:  probeUpdateSkipUnread,
-			msg:   fmt.Sprintf("cannot determine probe update support for node %s: %v", sbx.Status.NodeName, err),
+			msg:   fmt.Sprintf("cannot determine probe update support for node %s: %v", nodeName, err),
 			cause: err,
 		}
 	}
@@ -999,7 +1039,8 @@ func pickFromCandidates(ctx context.Context, candidates []*v1alpha1.Sandbox, pic
 				log.Info("expectation of picked candidate is out-of-date", "key", key)
 				pickCache.Delete(key)
 			} else {
-				log.Info("candidate picked", "sandbox", klog.KObj(obj))
+				log.Info("candidate picked", "sandbox", klog.KObj(obj), "pool", obj.Labels[v1alpha1.LabelSandboxPool],
+					"sourceVersion", obj.Annotations[v1alpha1.AnnotationSandboxTemplate])
 				return obj, nil
 			}
 		} else {
@@ -1013,14 +1054,16 @@ func pickFromCandidates(ctx context.Context, candidates []*v1alpha1.Sandbox, pic
 	return nil, errors.New("all candidates are picked")
 }
 
-// FilteredAnnotationsOnCreation lists annotation keys stripped from a sandbox
-// built cold from a SandboxSet. It is populated by the sandbox-manager driver.
-var FilteredAnnotationsOnCreation []string
-
-func newSandboxFromSandboxSet(ctx context.Context, opts Options, cache infracache.Provider) (*Sandbox, LockType, error) {
+func materializeColdStart(ctx context.Context, opts Options, cache infracache.Provider) (*v1alpha1.Sandbox, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if pin := opts.PinnedBuild; pin != nil {
+		return pool.NewSandboxFromTemplate(pin.Version, pin.Metadata), nil
+	}
 	sbs, err := cache.PickSandboxSet(ctx, infracache.PickSandboxSetOptions{Namespace: opts.Namespace, Name: opts.Template})
 	if err != nil {
-		return nil, "", NoAvailableError(opts.Template, "cannot create new sandbox: "+err.Error())
+		return nil, NoAvailableError(opts.Template, "cannot create new sandbox: "+err.Error())
 	}
 	var refTemplate *v1alpha1.SandboxTemplate
 	if sbs.Spec.Template == nil && sbs.Spec.TemplateRef != nil {
@@ -1029,11 +1072,10 @@ func newSandboxFromSandboxSet(ctx context.Context, opts Options, cache infracach
 			Namespace: sbs.Namespace,
 			Name:      sbs.Spec.TemplateRef.Name,
 		}, refTemplate); err != nil {
-			return nil, "", NoAvailableError(opts.Template, "cannot resolve sandbox template: "+err.Error())
+			return nil, NoAvailableError(opts.Template, "cannot resolve sandbox template: "+err.Error())
 		}
-		if refTemplate.Spec.Template == nil {
-			return nil, "", NoAvailableError(opts.Template,
-				fmt.Sprintf("sandbox template %s/%s has no pod template", sbs.Namespace, sbs.Spec.TemplateRef.Name))
+		if err := pool.ValidateResolvedTemplate(sbs, refTemplate); err != nil {
+			return nil, NoAvailableError(opts.Template, err.Error())
 		}
 	}
 	sbx := pool.NewSandboxFromSandboxSet(sbs, refTemplate)
@@ -1042,6 +1084,14 @@ func newSandboxFromSandboxSet(ctx context.Context, opts Options, cache infracach
 	if sbs.Spec.Template != nil && sbs.Status.CurrentRevision != "" {
 		sbx.Annotations[v1alpha1.AnnotationSandboxTemplate] = sbs.Status.CurrentRevision
 	}
+	return sbx, nil
+}
+
+func newSandboxForClaim(ctx context.Context, opts Options, cache infracache.Provider) (*Sandbox, LockType, error) {
+	sbx, err := materializeColdStart(ctx, opts, cache)
+	if err != nil {
+		return nil, "", err
+	}
 	if mergedCount := len(autopause.MergeProbes(sbx.Spec.Probes, opts.Probes)); mergedCount > autopause.MaxSandboxProbes {
 		return nil, "", NoAvailableError(opts.Template,
 			fmt.Sprintf("new sandbox merged probes exceed the Sandbox limit of %d (%d probes)", autopause.MaxSandboxProbes, mergedCount))
@@ -1049,11 +1099,8 @@ func newSandboxFromSandboxSet(ctx context.Context, opts Options, cache infracach
 	if missing := missingRequiredProbeNames(sbx.Spec.Probes, autopause.RequiredProbeNames(opts.AutoPausePolicy, opts.Probes)); len(missing) > 0 {
 		return nil, "", NoAvailableError(opts.Template, fmt.Sprintf("new sandbox does not declare required probes %v", missing))
 	}
-	// sandbox manager creates high-priority sandbox
+	// User requests take priority over pool replenishment.
 	sbx.Annotations[v1alpha1.SandboxAnnotationPriority] = "100"
-	for _, anno := range FilteredAnnotationsOnCreation {
-		delete(sbx.Annotations, anno)
-	}
 	return NewSandbox(sbx, cache), LockTypeCreate, nil
 }
 
@@ -1125,9 +1172,6 @@ func modifyPickedSandbox(sbx *Sandbox, lockType LockType, opts Options) error {
 	claimMethod, err := claimMethodForLock(lockType)
 	if err != nil {
 		return err
-	}
-	if lockType != LockTypeCreate {
-		sbx.Sandbox = sbx.Sandbox.DeepCopy()
 	}
 	// Merge the claim probes before the modifier below so every later step
 	// sees the final probe set: a policy rule may reference a probe the claim

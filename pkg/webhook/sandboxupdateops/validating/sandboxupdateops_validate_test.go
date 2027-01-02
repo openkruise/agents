@@ -126,6 +126,45 @@ func TestCreate_SelectorInvalid(t *testing.T) {
 	require.Contains(t, resp.Result.Message, "selector")
 }
 
+func TestCreate_SelectorMustNotBeEmpty(t *testing.T) {
+	tests := []struct {
+		name     string
+		selector *metav1.LabelSelector
+		allowed  bool
+	}{
+		{name: "empty selector", selector: &metav1.LabelSelector{}},
+		{
+			name: "empty match labels and expressions",
+			selector: &metav1.LabelSelector{
+				MatchLabels:      map[string]string{},
+				MatchExpressions: []metav1.LabelSelectorRequirement{},
+			},
+		},
+		{
+			name: "match expressions only",
+			selector: &metav1.LabelSelector{
+				MatchExpressions: []metav1.LabelSelectorRequirement{
+					{Key: "app", Operator: metav1.LabelSelectorOpExists},
+				},
+			},
+			allowed: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			obj := validOps()
+			obj.Spec.Selector = tt.selector
+			h := newTestHandler()
+			resp := h.Handle(context.TODO(), makeCreateRequest(t, obj))
+			require.Equal(t, tt.allowed, resp.Allowed, "response: %v", resp.Result)
+			if !tt.allowed {
+				require.Contains(t, resp.Result.Message, "spec.selector")
+				require.Contains(t, resp.Result.Message, "must not be empty")
+			}
+		})
+	}
+}
+
 func TestCreate_MaxUnavailableInvalidFormat(t *testing.T) {
 	obj := validOps()
 	obj.Spec.UpdateStrategy.MaxUnavailable = &intstr.IntOrString{Type: intstr.String, StrVal: "abc"}

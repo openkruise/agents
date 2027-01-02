@@ -28,6 +28,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/openkruise/agents/pkg/sandbox-manager/infra"
 	quotaspec "github.com/openkruise/agents/pkg/sandbox-manager/quota/spec"
+	"github.com/openkruise/agents/pkg/sandboxresource"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -410,8 +411,8 @@ func TestAntiDriftEventReconcile(t *testing.T) {
 				require.Len(t, backend.acquireCalls, 1)
 				got := backend.acquireCalls[0].params
 				assert.Equal(t, tt.event.Snapshot.Owner, got.User)
-				assert.Equal(t, tt.event.Snapshot.LockString, got.LockString)
-				assert.Equal(t, FootprintFromResource(tt.event.Snapshot.Resource), got.Footprint)
+				assert.Equal(t, tt.event.Snapshot.AllocationID, got.LockString)
+				assert.Equal(t, FootprintFromResources(tt.event.Snapshot.Resources), got.Footprint)
 				assert.Equal(t, scopesForTestSnapshot(tt.event.Snapshot), got.Scopes)
 				assert.False(t, got.Enforce)
 			}
@@ -1056,30 +1057,30 @@ func limitedSubject(user string) quotaspec.Subject {
 	}
 }
 
-func runningSnapshot(owner, lock string, cpuMilli, memoryMi int64, paused bool) infra.QuotaSandboxSnapshot {
+func runningSnapshot(owner, allocationID string, cpuMilli, memoryMi int64, paused bool) infra.QuotaSandboxSnapshot {
 	return infra.QuotaSandboxSnapshot{
-		Owner:      owner,
-		LockString: lock,
-		Resource: infra.SandboxResource{Limits: infra.ResourceList{
-			CPUMilli: cpuMilli,
-			MemoryMB: memoryMi,
-		}},
+		Owner:        owner,
+		AllocationID: allocationID,
+		Resources: []sandboxresource.ResourceUnit{{Limits: sandboxresource.ResourceAmounts{
+			CPUMilli:    cpuMilli,
+			MemoryBytes: memoryMi << 20,
+		}}},
 		Live:    true,
 		Running: !paused,
 	}
 }
 
-func deadSnapshot(owner, lock string) infra.QuotaSandboxSnapshot {
+func deadSnapshot(owner, allocationID string) infra.QuotaSandboxSnapshot {
 	return infra.QuotaSandboxSnapshot{
-		Owner:      owner,
-		LockString: lock,
-		Live:       false,
+		Owner:        owner,
+		AllocationID: allocationID,
+		Live:         false,
 	}
 }
 
 func entryForTestSnapshot(snapshot infra.QuotaSandboxSnapshot) Entry {
 	return Entry{
-		Footprint: FootprintFromResource(snapshot.Resource),
+		Footprint: FootprintFromResources(snapshot.Resources),
 		Scopes:    scopesForTestSnapshot(snapshot),
 	}
 }
