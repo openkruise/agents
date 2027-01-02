@@ -177,6 +177,56 @@ func TestNeedsRefreshPredicate(t *testing.T) {
 	t.Run("lose serving runtime (serving -> none) with unchanged annotation is dropped", func(t *testing.T) {
 		assert.False(t, p.Update(event.UpdateEvent{ObjectOld: serving, ObjectNew: notServing}))
 	})
+
+	// Post-resume transition edges for #799: entering Running with
+	// RuntimeInitialized=False(Pending) must re-enqueue so the reconciler can
+	// arm its bounded fallback timer even when the prior schedule was dropped
+	// during pause; subsequent status churn while still Pending stays dropped.
+	resuming := newSandbox("a", true, sampleStatus, false)
+	resuming.Status.Phase = agentsv1alpha1.SandboxResuming
+
+	pendingInit := newSandbox("a", true, sampleStatus, false)
+	pendingInit.Status.Phase = agentsv1alpha1.SandboxRunning
+	pendingInit.Status.Conditions = []metav1.Condition{{
+		Type:    string(agentsv1alpha1.RuntimeInitialized),
+		Status:  metav1.ConditionFalse,
+		Reason:  agentsv1alpha1.SandboxConditionRuntimeInitReasonPending,
+		Message: "Waiting for pod ready before initialization",
+	}}
+
+	pendingInitChurn := pendingInit.DeepCopy()
+	pendingInitChurn.Status.Message = "unrelated status churn"
+
+	pendingInitWebhook := pendingInit.DeepCopy()
+	pendingInitWebhook.Annotations[agentsv1alpha1.AnnotationExternalSandboxWebhook] = agentsv1alpha1.True
+
+	rejectedInit := pendingInit.DeepCopy()
+	rejectedInit.Status.Conditions[0].Reason = agentsv1alpha1.SandboxConditionRuntimeInitReasonExternalWebhookRejected
+
+	paused := newSandbox("a", true, sampleStatus, false)
+	paused.Status.Phase = agentsv1alpha1.SandboxPaused
+
+	t.Run("resuming -> running with pending init re-enqueues", func(t *testing.T) {
+		assert.True(t, p.Update(event.UpdateEvent{ObjectOld: resuming, ObjectNew: pendingInit}))
+	})
+	t.Run("pending init -> pending init status churn is dropped", func(t *testing.T) {
+		assert.False(t, p.Update(event.UpdateEvent{ObjectOld: pendingInit, ObjectNew: pendingInitChurn}))
+	})
+	t.Run("pending init -> serving runtime re-enqueues", func(t *testing.T) {
+		assert.True(t, p.Update(event.UpdateEvent{ObjectOld: pendingInit, ObjectNew: serving}))
+	})
+	t.Run("resuming -> running with pending init and external webhook armed is dropped", func(t *testing.T) {
+		assert.False(t, p.Update(event.UpdateEvent{ObjectOld: resuming, ObjectNew: pendingInitWebhook}))
+	})
+	t.Run("resuming -> running with external webhook rejected is dropped", func(t *testing.T) {
+		assert.False(t, p.Update(event.UpdateEvent{ObjectOld: resuming, ObjectNew: rejectedInit}))
+	})
+	t.Run("paused -> resuming is dropped", func(t *testing.T) {
+		assert.False(t, p.Update(event.UpdateEvent{ObjectOld: paused, ObjectNew: resuming}))
+	})
+	t.Run("pending init -> paused is dropped", func(t *testing.T) {
+		assert.False(t, p.Update(event.UpdateEvent{ObjectOld: pendingInit, ObjectNew: paused}))
+	})
 }
 
 // sampleServingStatus is a valid token-status annotation reused by the
@@ -252,6 +302,105 @@ func TestHasServingRuntime(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			assert.Equal(t, tt.want, hasServingRuntime(tt.obj))
+		})
+	}
+}
+
+func TestCanRecoverUninitRuntime(t *testing.T) {
+	withCond := func(phase agentsv1alpha1.SandboxPhase, status metav1.ConditionStatus, reason string, mutate func(*agentsv1alpha1.Sandbox)) *agentsv1alpha1.Sandbox {
+		s := newSandbox("a", true, sampleServingStatus, false)
+		s.Status.Phase = phase
+		s.Status.Conditions = []metav1.Condition{{
+			Type:   string(agentsv1alpha1.RuntimeInitialized),
+			Status: status,
+			Reason: reason,
+		}}
+		if mutate != nil {
+			mutate(s)
+		}
+		return s
+	}
+	runningNoCond := newSandbox("a", true, sampleServingStatus, false)
+	runningNoCond.Status.Phase = agentsv1alpha1.SandboxRunning
+
+	tests := []struct {
+		name string
+		obj  client.Object
+		want bool
+	}{
+		{
+			name: "running with RuntimeInitialized False(Pending) -> recoverable",
+			obj:  withCond(agentsv1alpha1.SandboxRunning, metav1.ConditionFalse, agentsv1alpha1.SandboxConditionRuntimeInitReasonPending, nil),
+			want: true,
+		},
+		{
+			name: "running with RuntimeInitialized False(Failed) -> recoverable",
+			obj:  withCond(agentsv1alpha1.SandboxRunning, metav1.ConditionFalse, agentsv1alpha1.SandboxConditionRuntimeInitReasonFailed, nil),
+			want: true,
+		},
+		{
+			name: "running with RuntimeInitialized False(empty reason) -> recoverable",
+			obj:  withCond(agentsv1alpha1.SandboxRunning, metav1.ConditionFalse, "", nil),
+			want: true,
+		},
+		{
+			name: "running with RuntimeInitialized True -> not uninitialized",
+			obj:  withCond(agentsv1alpha1.SandboxRunning, metav1.ConditionTrue, agentsv1alpha1.SandboxConditionRuntimeInitReasonSucceeded, nil),
+			want: false,
+		},
+		{
+			name: "running with RuntimeInitialized absent -> already serving",
+			obj:  runningNoCond,
+			want: false,
+		},
+		{
+			name: "running with external webhook annotation armed -> not recoverable",
+			obj: withCond(agentsv1alpha1.SandboxRunning, metav1.ConditionFalse, agentsv1alpha1.SandboxConditionRuntimeInitReasonPending, func(s *agentsv1alpha1.Sandbox) {
+				s.Annotations[agentsv1alpha1.AnnotationExternalSandboxWebhook] = agentsv1alpha1.True
+			}),
+			want: false,
+		},
+		{
+			name: "running with external webhook label armed -> not recoverable",
+			obj: withCond(agentsv1alpha1.SandboxRunning, metav1.ConditionFalse, agentsv1alpha1.SandboxConditionRuntimeInitReasonPending, func(s *agentsv1alpha1.Sandbox) {
+				s.Labels[agentsv1alpha1.AnnotationExternalSandboxWebhook] = agentsv1alpha1.True
+			}),
+			want: false,
+		},
+		{
+			name: "running with ExternalWebhookRejected -> not recoverable",
+			obj:  withCond(agentsv1alpha1.SandboxRunning, metav1.ConditionFalse, agentsv1alpha1.SandboxConditionRuntimeInitReasonExternalWebhookRejected, nil),
+			want: false,
+		},
+		{
+			name: "running with ExternalWebhookInvalidMetadata -> not recoverable",
+			obj:  withCond(agentsv1alpha1.SandboxRunning, metav1.ConditionFalse, agentsv1alpha1.SandboxConditionRuntimeInitReasonExternalWebhookInvalidMetadata, nil),
+			want: false,
+		},
+		{
+			name: "paused phase with Pending init -> not recoverable",
+			obj:  withCond(agentsv1alpha1.SandboxPaused, metav1.ConditionFalse, agentsv1alpha1.SandboxConditionRuntimeInitReasonPending, nil),
+			want: false,
+		},
+		{
+			name: "resuming phase with Pending init -> not recoverable",
+			obj:  withCond(agentsv1alpha1.SandboxResuming, metav1.ConditionFalse, agentsv1alpha1.SandboxConditionRuntimeInitReasonPending, nil),
+			want: false,
+		},
+		{
+			name: "upgrading phase with Pending init -> not recoverable",
+			obj:  withCond(agentsv1alpha1.SandboxUpgrading, metav1.ConditionFalse, agentsv1alpha1.SandboxConditionRuntimeInitReasonPending, nil),
+			want: false,
+		},
+		{
+			name: "non-Sandbox object -> not recoverable",
+			obj:  &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p"}},
+			want: false,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, canRecoverUninitRuntime(tt.obj))
 		})
 	}
 }
