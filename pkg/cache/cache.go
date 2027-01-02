@@ -509,10 +509,15 @@ func (c *Cache) CountActiveSandboxes(ctx context.Context, opts ListSandboxesOpti
 		// unclaimed pool stock (available) hold their slot; one past its shutdown
 		// deadline (expired) or a terminal one (dead) leaves it to be refilled.
 		// A claimed instance already running but not ready is provisioning and
-		// does not hold a slot, unlike a pending one, which is creating.
+		// does not hold a slot, unlike a pending one, which is creating. An
+		// upgrading instance was already delivered, so it keeps its slot.
 		switch state, _ := utils.GetSandboxState(&list.Items[i]); state {
 		case sandboxstate.Creating, sandboxstate.Available, sandboxstate.Running, sandboxstate.Paused:
 			cnt++
+		case sandboxstate.Provisioning:
+			if list.Items[i].Status.Phase == agentsv1alpha1.SandboxUpgrading {
+				cnt++
+			}
 		}
 	}
 	return cnt, nil

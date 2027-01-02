@@ -91,6 +91,15 @@ func TestFromSandboxDerivation(t *testing.T) {
 		assert.Empty(t, route.IP)
 		assert.False(t, route.CanRouteTraffic())
 	})
+	t.Run("upgrading sandbox is not projected as paused", func(t *testing.T) {
+		upgrading := sandbox.DeepCopy()
+		upgrading.Status.Phase = agentsv1alpha1.SandboxUpgrading
+		upgrading.Status.Conditions[0].Status = metav1.ConditionFalse
+		route, err := FromSandbox(upgrading)
+		require.NoError(t, err)
+		assert.Equal(t, sandboxstate.Provisioning, route.State)
+		assert.False(t, route.CanRouteTraffic())
+	})
 	t.Run("retained failure projects dead with or without an address", func(t *testing.T) {
 		for _, ip := range []string{"10.0.0.1", ""} {
 			retained := sandbox.DeepCopy()

@@ -720,7 +720,23 @@ func TestCache_CountActiveSandboxes(t *testing.T) {
 		},
 	}
 
-	c, _, err := cachetest.NewTestCache(t, sbx1, sbx2, sbx3, sbx4, sbx5, sbx6, sbx7)
+	// Claimed and upgrading (provisioning): was already delivered, keeps its slot
+	sbx8 := &agentsv1alpha1.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "sbx-8", Namespace: "default",
+			Annotations: map[string]string{agentsv1alpha1.AnnotationOwner: "user-5"},
+			Labels:      map[string]string{agentsv1alpha1.LabelSandboxIsClaimed: agentsv1alpha1.True},
+		},
+		Status: agentsv1alpha1.SandboxStatus{
+			Phase: agentsv1alpha1.SandboxUpgrading,
+			Conditions: []metav1.Condition{
+				{Type: string(agentsv1alpha1.SandboxConditionReady), Status: metav1.ConditionFalse},
+			},
+			PodInfo: agentsv1alpha1.PodInfo{PodIP: "10.0.0.8"},
+		},
+	}
+
+	c, _, err := cachetest.NewTestCache(t, sbx1, sbx2, sbx3, sbx4, sbx5, sbx6, sbx7, sbx8)
 	require.NoError(t, err)
 
 	tests := []struct {
@@ -752,6 +768,11 @@ func TestCache_CountActiveSandboxes(t *testing.T) {
 			name:        "sandbox past its shutdown deadline is not counted",
 			opts:        cache.ListSandboxesOptions{User: "user-4"},
 			expectCount: 0,
+		},
+		{
+			name:        "upgrading sandbox is counted",
+			opts:        cache.ListSandboxesOptions{User: "user-5"},
+			expectCount: 1,
 		},
 	}
 

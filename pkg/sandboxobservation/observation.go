@@ -60,6 +60,8 @@ const (
 	sandboxStateReasonClaimedAndReady     = "RunningResourceClaimedAndReady"
 	sandboxStateReasonClaimedButNotReady  = "RunningResourceClaimedButNotReady"
 	sandboxStateReasonNotRunningClaimed   = "NotRunningResourceClaimed"
+	sandboxStateReasonUpgradingAndPaused  = "UpgradingResourceClaimedAndPaused"
+	sandboxStateReasonUpgrading           = "UpgradingResourceClaimed"
 )
 
 // LifecycleState maps a native observation to a lifecycle state and diagnostic reason.
@@ -89,6 +91,14 @@ func LifecycleState(sbx *agentsv1alpha1.Sandbox, now time.Time) (state string, r
 			return sandboxstate.Available, sandboxStateReasonSbsReady
 		}
 		return sandboxstate.Creating, sandboxStateReasonSbsNotReady
+	}
+	if sbx.Status.Phase == agentsv1alpha1.SandboxUpgrading {
+		// An upgrade keeps spec.paused: a paused Sandbox is re-paused after
+		// it, and a running one is only temporarily unavailable.
+		if sbx.Spec.Paused {
+			return sandboxstate.Paused, sandboxStateReasonUpgradingAndPaused
+		}
+		return sandboxstate.Provisioning, sandboxStateReasonUpgrading
 	}
 	if sbx.Status.Phase != agentsv1alpha1.SandboxRunning {
 		// Paused and Resuming phases are both treated as paused state
